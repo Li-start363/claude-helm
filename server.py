@@ -9,6 +9,7 @@ import argparse
 import json
 import os
 import re
+import sys
 import time
 import threading
 import subprocess
@@ -29,7 +30,7 @@ SESS_DIR = HOME / '.claude' / 'sessions'
 JOBS_DIR = HOME / '.claude' / 'jobs'
 HOOKS_DIR = HOME / '.claude' / 'hooks'
 SETTINGS_PATH = HOME / '.claude' / 'settings.json'
-HERE = Path(__file__).resolve().parent
+HERE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent)))
 STATIC = HERE / 'static'
 VENDOR = HERE / 'vendor'
 CLAUDE_BIN = str(HOME / '.local' / 'bin' / 'claude') if (HOME / '.local' / 'bin' / 'claude').is_file() else (shutil.which('claude') or 'claude')
@@ -3352,17 +3353,55 @@ class Handler(BaseHTTPRequestHandler):
                 pass
 
 
+def _open_browser(url):
+    try:
+        import webbrowser
+        webbrowser.open(url)
+    except Exception:
+        pass
+
+
+def _say(msg):
+    try:
+        if sys.stdout is not None:
+            print(msg, flush=True)
+    except Exception:
+        pass
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8765)
+    ap.add_argument('--open', action='store_true', help='启动后自动在默认浏览器打开界面')
     a = ap.parse_args()
+    want_open = bool(a.open or (getattr(sys, 'frozen', False) and not os.environ.get('CCVIEW_NO_OPEN')))
+    base_url = f'http://127.0.0.1:{a.port}'
     if not PROJECTS.is_dir():
         raise SystemExit(f'找不到 {PROJECTS}')
-    srv = ThreadingHTTPServer(('127.0.0.1', a.port), Handler)
+    try:
+        srv = ThreadingHTTPServer(('127.0.0.1', a.port), Handler)
+    except OSError as e:
+        # 端口已被占用：若已有本软件在运行，则直接打开它的页面；否则报错
+        if want_open:
+            try:
+                import urllib.request
+                with urllib.request.urlopen(base_url + '/api/diagnostics', timeout=1.5) as r:
+                    if r.status == 200:
+                        _open_browser(base_url)
+                        return
+            except Exception:
+                pass
+        _say(f'无法监听 127.0.0.1:{a.port}：{e}')
+        raise SystemExit(1)
     srv.daemon_threads = True
     _start_switchkit_server()
     _start_custom_scheduler()
-    print(f'Claude Code 本地视图 v1.0.0 → http://127.0.0.1:{a.port}', flush=True)
+    _say(f'Claude Code 本地视图 v1.0.0 → {base_url}')
+    if want_open:
+        def _delayed_open():
+            time.sleep(0.6)
+            _open_browser(base_url)
+        threading.Thread(target=_delayed_open, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

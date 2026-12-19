@@ -10,6 +10,15 @@
 
 当前版本：**v1.0.0**（首个公开版本，详见 [CHANGELOG.md](CHANGELOG.md)）。
 
+## 下载安装（macOS Apple Silicon）
+
+1. 到 [Releases](https://github.com/Li-start363/claude-code-local-view/releases/tag/v1.0.0) 下载 `Claude Code 本地视图-1.0.0-arm64.dmg`。
+2. 双击打开 DMG，把「Claude Code 本地视图.app」拖到 `Applications`。
+3. 首次打开若提示“无法验证开发者”，请右键 App → 打开（或在 系统设置 → 隐私与安全性 中允许）；本地构建仅做了 ad-hoc 签名，未做 Apple 公证。
+4. 双击 App：会自动启动本地服务并打开默认浏览器 `http://127.0.0.1:8765`。App 已内置 Python 运行时，无需额外安装 Python；但仍要求本机已安装并登录 **Claude Code CLI**。
+
+> 目前 DMG 为 Apple Silicon（arm64）版本；Intel Mac 请用下方源码方式运行（Python 3.9+）。
+
 ---
 
 ## 特性
@@ -64,13 +73,13 @@
 
 ## 环境要求
 
-- **macOS**（当前仅在此环境实测；未验证 Linux / Windows）
-- **Python 3.9+**（在 macOS + Python 3.13 实测；仅用标准库；`certifi` 为可选依赖，用于 HTTPS 证书，缺省走系统证书）
+- **macOS 11+**（当前仅在此环境实测；DMG 为 Apple Silicon / arm64；未验证 Linux / Windows）
+- 源码方式运行需要 **Python 3.9+**（在 macOS + Python 3.13 实测；仅用标准库；`certifi` 为可选依赖，用于 HTTPS 证书，缺省走系统证书）；DMG 中已内置 Python，无需安装
 - 已安装并登录 **Claude Code CLI**（默认读取 `~/.local/bin/claude` 或 PATH 中的 `claude`）
 - 可用的模型 API（通过 Claude Code 现有配置，或在本工具「路由 → 直通」中添加供应商）
 - 可选：本机装有 CC Switch（可只读导入其供应商）
 
-## 快速开始
+## 从源码运行
 
 ```bash
 git clone https://github.com/Li-start363/claude-code-local-view.git
@@ -115,7 +124,7 @@ macOS 也可以直接双击 `start.command`（等价于 `python3 -I server.py --
 
 ## 已知边界 / 未覆盖
 
-- 主要验证于 macOS；未提供安装包 / 开机自启 / Windows 适配。
+- 主要验证于 macOS；DMG 仅 Apple Silicon（arm64）、ad-hoc 签名未公证；未做 Intel / Windows / Linux 安装包与开机自启。
 - 外部终端窗口的权限确认弹窗不能在网页里点击（CLI 限制）；网页发消息依赖跨会话投递设置；`/compact` 只能在外部终端手动输入。
 - 外部窗口「清理后接续」会结束该 CLI 进程（转录保留，有二次确认）；视图内窗口关闭只结束其进程。
 - 双层路由与自定义定时任务依赖本软件持续运行；软件关闭后 8787 代理不可用（可切回直通直连），到点的自定义任务不会触发。

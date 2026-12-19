@@ -21,6 +21,9 @@
 - 发送/接续/压缩校验目标窗口 `sessionId + pid`；同会话多窗口时不猜测、不广播。
 - 不修改全局 `CLAUDE.md`；不自动安装 hooks；不删除任何会话/记忆。
 
+### 安装包
+- 提供 macOS Apple Silicon DMG：`Claude Code 本地视图-1.0.0-arm64.dmg`；App 内置 Python 运行时，双击自动启动服务并打开浏览器（`--open`；源码运行仍默认手动打开）。
+
 ### 已知限制
 - 仅在 macOS 实测；无打包安装器；未适配 Windows/Linux。
 - 外部窗口权限确认无法从网页操作；外部 `/compact` 需终端手动输入。
