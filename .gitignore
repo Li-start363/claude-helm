@@ -1,0 +1,14 @@
+# local cache / bytecode
+__pycache__/
+*.pyc
+*.pyo
+
+# internal review artifacts & local screenshots
+review/
+screenshot_*.png
+GITHUB_简介.md
+.playwright-mcp/
+
+# local runtime files
+*.log
+.DS_Store

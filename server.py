@@ -1,0 +1,3373 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Claude Code 本地视图 v1.0.0
+- 本机可视化工作台：只读 ~/.claude 会话转录展示；仅在用户操作时写配置（写前留快照）
+- 只用 Python 标准库；默认只监听 127.0.0.1:8765
+用法: python3 -I server.py [--port 8765]
+"""
+import argparse
+import json
+import os
+import re
+import time
+import threading
+import subprocess
+import uuid
+import socket
+import shutil
+import sqlite3
+import shlex
+import importlib.util
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse, unquote, parse_qs
+
+HOME = Path.home()
+PROJECTS = HOME / '.claude' / 'projects'
+SESS_DIR = HOME / '.claude' / 'sessions'
+JOBS_DIR = HOME / '.claude' / 'jobs'
+HOOKS_DIR = HOME / '.claude' / 'hooks'
+SETTINGS_PATH = HOME / '.claude' / 'settings.json'
+HERE = Path(__file__).resolve().parent
+STATIC = HERE / 'static'
+VENDOR = HERE / 'vendor'
+CLAUDE_BIN = str(HOME / '.local' / 'bin' / 'claude') if (HOME / '.local' / 'bin' / 'claude').is_file() else (shutil.which('claude') or 'claude')
+HOME_PROJECT_KEY = '-' + re.sub(r'[^A-Za-z0-9]+', '-', str(HOME).strip('/')).strip('-')
+MEMORY_DIR = PROJECTS / HOME_PROJECT_KEY / 'memory'
+SWITCHKIT_PORT = 8787
+DIRECT_CFG = HOME / '.config' / 'claude-local-view' / 'direct.json'
+PREFS_CFG = HOME / '.config' / 'claude-local-view' / 'prefs.json'
+CCSWITCH_DB = HOME / '.cc-switch' / 'cc-switch.db'
+LIVE_SETTINGS = HOME / '.claude' / 'ccswitch-live' / 'settings.json'
+MCP_DESC_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_desc.json'
+MCP_CATALOG_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_catalog_cache.json'
+MCP_BUILTIN_DESC = {
+    'tavily': '联网搜索与网页内容抓取（Tavily API），给模型查资料用。',
+    'mac-gui': '操作 macOS 桌面应用与界面（激活窗口、点击、输入等）。',
+    'arxiv': '检索、下载并读取 arXiv 论文。',
+    'peekaboo': '截屏与 macOS 界面视觉操作（GUI 自动化）。',
+    'playwright': '浏览器自动化（打开网页、点击、填表、截图与页面分析）。',
+}
+SKILLS_DIR = HOME / '.claude' / 'skills'
+CUSTOM_TASKS = HOME / '.config' / 'claude-local-view' / 'custom_tasks.json'
+
+MANAGED = {}            # sid -> {proc, pid, cwd, model, name, started, stdout_tail, stderr_tail}
+MANAGED_LOCK = threading.Lock()
+SWITCHKIT = None
+PROXY_STATE = {'ok': False, 'error': '未启动', 'port': SWITCHKIT_PORT}
+
+META_CACHE = {}
+DETAIL_CACHE = {}
+ACTIVITY_CACHE = {}
+LOCK = threading.Lock()
+INTERACTIVE_TOOLS = {'AskUserQuestion', 'ExitPlanMode'}   # 卡住等用户操作的交互工具
+STATE_LABELS = {'running': '运行中', 'waiting': '静默等待', 'needs_user': '需要你操作',
+                'done': '已完成', 'unknown': '未知'}
+STATE_PRIORITY = {'needs_user': 0, 'running': 1, 'waiting': 2, 'done': 3, 'unknown': 4}
+MAX_TEXT = 30000
+MAX_THINK = 24000
+MAX_RESULT = 30000
+MAX_INPUT = 20000
+
+BAD_TYPES = {'api-request-blob', 'api-request', 'api-request-shape', 'api-request-route',
+             'mode', 'file-history-snapshot', 'file-history-delta', 'queue-operation',
+             'atis-latch', 'tools-used', 'last-prompt', 'attachment'}
+
+
+def _clip(s, n):
+    if s is None:
+        return ''
+    s = str(s)
+    return s if len(s) <= n else s[:n] + f'\n…（截断，共 {len(s)} 字符）'
+
+
+def _read_jsonl_lines(path):
+    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                yield json.loads(line)
+            except Exception:
+                continue
+
+
+def _scan_meta(path, st):
+    key = (path, st.st_mtime_ns, st.st_size)
+    with LOCK:
+        if path in META_CACHE and META_CACHE[path][0] == key:
+            return META_CACHE[path][1]
+    cwd = title = first_user = None
+    sidechain = False
+    last_ts = None
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(65536).decode('utf-8', 'ignore')
+            if st.st_size > 65536:
+                f.seek(max(0, st.st_size - 32768))
+                tail = f.read().decode('utf-8', 'ignore')
+            else:
+                tail = ''
+    except Exception:
+        head = tail = ''
+    for chunk, is_tail in ((head, False), (tail, True)):
+        for raw in chunk.splitlines():
+            try:
+                o = json.loads(raw)
+            except Exception:
+                continue
+            if not cwd and o.get('cwd'):
+                cwd = o['cwd']
+            if o.get('type') == 'ai-title' and o.get('aiTitle'):
+                title = o['aiTitle']
+            if o.get('isSidechain'):
+                sidechain = True
+            if o.get('timestamp'):
+                last_ts = o['timestamp']
+            if (not is_tail) and (not first_user) and o.get('type') == 'user' and not o.get('isMeta'):
+                c = (o.get('message') or {}).get('content')
+                cand = None
+                if isinstance(c, str):
+                    cand = c.strip()
+                elif isinstance(c, list):
+                    for b in c:
+                        if isinstance(b, dict) and b.get('type') == 'text':
+                            cand = (b.get('text') or '').strip()
+                            break
+                if cand and not cand.startswith('<'):
+                    first_user = cand.replace('\n', ' ')[:100]
+    meta = {
+        'cwd': cwd,
+        'title': title or first_user or path.stem[:8],
+        'ts': last_ts,
+        'sidechain': sidechain,
+    }
+    with LOCK:
+        META_CACHE[path] = (key, meta)
+    return meta
+
+
+def list_sessions():
+    rows = []
+    if not PROJECTS.is_dir():
+        return rows
+    for proj in PROJECTS.iterdir():
+        if not proj.is_dir():
+            continue
+        for f in proj.glob('*.jsonl'):
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            if st.st_size <= 0:
+                continue
+            m = _scan_meta(f, st)
+            rows.append({
+                'id': f.stem,
+                'file': f.name,
+                'project_key': proj.name,
+                'project_path': m.get('cwd') or proj.name,
+                'title': m.get('title') or f.stem[:8],
+                'mtime': st.st_mtime,
+                'size': st.st_size,
+                'sidechain': bool(m.get('sidechain')),
+                'ts': m.get('ts'),
+            })
+    rows.sort(key=lambda r: r['mtime'], reverse=True)
+    return rows
+
+
+def _parse_events(path):
+    st = path.stat()
+    key = (st.st_mtime_ns, st.st_size)
+    with LOCK:
+        if path in DETAIL_CACHE and DETAIL_CACHE[path][0] == key:
+            return DETAIL_CACHE[path][1]
+    events = []
+    tool_by_id = {}
+    artifacts = []
+    seen_art = set()
+    title = None
+    cwd = None
+    version = None
+    git_branch = None
+    counts = {'user_text': 0, 'assistant_text': 0, 'thinking': 0, 'tools': 0, 'tool_error': 0}
+    ts_first = None
+    ts_last = None
+    last_model = None
+    last_requested_model = None
+    last_used = None
+    for o in _read_jsonl_lines(path):
+        typ = o.get('type')
+        if o.get('cwd') and not cwd:
+            cwd = o['cwd']
+        if o.get('version') and not version:
+            version = o['version']
+        if o.get('gitBranch') and not git_branch:
+            git_branch = o['gitBranch']
+        if typ == 'ai-title' and o.get('aiTitle'):
+            title = o['aiTitle']
+        if o.get('timestamp'):
+            ts_last = o['timestamp']
+            if ts_first is None:
+                ts_first = o['timestamp']
+        if typ not in ('assistant', 'user'):
+            continue
+        msg = o.get('message')
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get('content')
+        if typ == 'assistant':
+            if msg.get('model'):
+                last_model = msg.get('model')
+            if o.get('requestedModel'):
+                last_requested_model = o.get('requestedModel')
+            u = msg.get('usage')
+            if isinstance(u, dict):
+                used = (u.get('input_tokens') or 0) + (u.get('cache_read_input_tokens') or 0) + (u.get('cache_creation_input_tokens') or 0)
+                if used:
+                    last_used = used
+            blocks = content if isinstance(content, list) else ([{'type': 'text', 'text': content}] if isinstance(content, str) else [])
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                bt = b.get('type')
+                if bt == 'text':
+                    txt = b.get('text') or ''
+                    if txt.strip():
+                        events.append({'role': 'assistant', 'kind': 'text', 'text': _clip(txt, MAX_TEXT), 'ts': o.get('timestamp')})
+                        counts['assistant_text'] += 1
+                elif bt == 'thinking':
+                    txt = b.get('thinking') or b.get('text') or ''
+                    if txt.strip():
+                        events.append({'role': 'assistant', 'kind': 'thinking', 'text': _clip(txt, MAX_THINK),
+                                       'chars': len(txt), 'ts': o.get('timestamp')})
+                        counts['thinking'] += 1
+                elif bt == 'tool_use':
+                    inp = b.get('input') if isinstance(b.get('input'), dict) else {}
+                    ev = {
+                        'role': 'assistant', 'kind': 'tool', 'id': b.get('id'), 'name': b.get('name') or '?',
+                        'input': inp, 'input_json': _clip(json.dumps(inp, ensure_ascii=False, indent=2), MAX_INPUT),
+                        'result': None, 'is_error': False, 'ts': o.get('timestamp'),
+                    }
+                    tool_by_id[ev['id']] = ev
+                    events.append(ev)
+                    counts['tools'] += 1
+                    if ev['name'] in ('Write', 'Edit', 'MultiEdit', 'NotebookEdit'):
+                        fp = inp.get('file_path') or inp.get('notebook_path')
+                        if fp and fp not in seen_art:
+                            seen_art.add(fp)
+                            artifacts.append({'path': fp, 'tools': [ev['name']]})
+                        elif fp:
+                            for a in artifacts:
+                                if a['path'] == fp and ev['name'] not in a['tools']:
+                                    a['tools'].append(ev['name'])
+        else:  # user
+            is_meta = bool(o.get('isMeta'))
+            blocks = content if isinstance(content, list) else ([{'type': 'text', 'text': content}] if isinstance(content, str) else [])
+            normal_blocks = []
+            for b in blocks:
+                if not isinstance(b, dict):
+                    continue
+                if b.get('type') == 'text':
+                    txt = b.get('text') or ''
+                    m_peer = re.search(r'<cross-session-message[^>]*>\s?(.*?)\s?</cross-session-message>', txt, re.S)
+                    if m_peer:
+                        body = (m_peer.group(1) or '').strip()
+                        if body:
+                            events.append({'role': 'user', 'kind': 'text', 'text': _clip(body, MAX_TEXT),
+                                           'ts': o.get('timestamp'), 'via': 'view'})
+                            counts['user_text'] += 1
+                        continue
+                if not is_meta:
+                    normal_blocks.append(b)
+            if is_meta:
+                continue
+            for b in normal_blocks:
+                bt = b.get('type')
+                if bt == 'tool_result':
+                    tid = b.get('tool_use_id')
+                    rc = b.get('content')
+                    if isinstance(rc, list):
+                        rc = '\n'.join(x.get('text', '') if isinstance(x, dict) else str(x) for x in rc)
+                    ev = tool_by_id.get(tid)
+                    if ev is not None:
+                        ev['result'] = _clip(rc if rc is not None else '', MAX_RESULT)
+                        ev['is_error'] = bool(b.get('is_error'))
+                        if ev['is_error']:
+                            counts['tool_error'] += 1
+                    else:
+                        events.append({'role': 'user', 'kind': 'tool_result_orphan',
+                                       'text': _clip(rc if rc is not None else '', MAX_RESULT),
+                                       'is_error': bool(b.get('is_error'))})
+                elif bt == 'text':
+                    txt = (b.get('text') or '').strip()
+                    if txt:
+                        events.append({'role': 'user', 'kind': 'text', 'text': _clip(txt, MAX_TEXT), 'ts': o.get('timestamp')})
+                        counts['user_text'] += 1
+    meta = _scan_meta(path, st)
+    res = {
+        'session': {
+            'id': path.stem, 'file': path.name, 'title': title or meta.get('title') or path.stem[:8],
+            'cwd': cwd or meta.get('cwd'), 'project_path': cwd or meta.get('cwd') or path.parent.name,
+            'mtime': st.st_mtime, 'size': st.st_size, 'version': version, 'gitBranch': git_branch,
+            'ts_first': ts_first, 'ts_last': ts_last,
+            'model': last_model or last_requested_model, 'requested_model': last_requested_model,
+            'context_used': last_used,
+            'context_limit': _context_limit(last_model or last_requested_model),
+            'context_pct': (round(min(100.0, last_used * 100.0 / _context_limit(last_model or last_requested_model)), 1)
+                            if last_used and _context_limit(last_model or last_requested_model) else None),
+        },
+        'counts': counts,
+        'artifacts': artifacts,
+        'events': events,
+    }
+    with LOCK:
+        DETAIL_CACHE[path] = (key, res)
+        if len(DETAIL_CACHE) > 6:
+            # 简单 LRU：丢最早插入的
+            old = next(iter(DETAIL_CACHE))
+            if old != path:
+                DETAIL_CACHE.pop(old, None)
+    return res
+
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _iso_age(s):
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(s).replace('Z', '+00:00'))
+        return (datetime.now(timezone.utc) - dt).total_seconds()
+    except Exception:
+        return None
+
+
+def _find_session_file(sid):
+    if not sid:
+        return None
+    for f in PROJECTS.glob('*/' + sid + '.jsonl'):
+        if f.is_file():
+            return f
+    return None
+
+
+def _tail_chunk(path, max_bytes=262144):
+    """读取文件尾部并按行拆开；若截断则丢掉第一行（可能不完整）。"""
+    st = path.stat()
+    with open(path, 'rb') as f:
+        if st.st_size > max_bytes:
+            f.seek(st.st_size - max_bytes)
+            data = f.read()
+        else:
+            data = f.read()
+    lines = data.decode('utf-8', 'ignore').splitlines()
+    if st.st_size > max_bytes and lines:
+        lines = lines[1:]
+    return lines
+
+
+def _transcript_activity(path):
+    """从会话 JSONL 尾部推断：最后一条活动时间 / 未返回结果的工具调用 / 是否在等用户操作。
+    只认「最后一条含 tool_use 的 assistant 消息」里尚未拿到结果、且其后没有新用户文本的调用，
+    防旧轮次取消/中断留下的未配对 tool_use 造成误报。"""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    key = (st.st_mtime_ns, st.st_size)
+    with LOCK:
+        if path in ACTIVITY_CACHE and ACTIVITY_CACHE[path][0] == key:
+            return ACTIVITY_CACHE[path][1]
+    results = set()
+    last_tool_uses = []          # 最后一条含 tool_use 的 assistant 消息
+    user_text_after = False      # 该消息之后是否出现新的用户文本（文本/命令/图片等非 tool_result）
+    last_ts = None
+    last_model = None
+    requested_model = None
+    last_used = None
+    for raw in _tail_chunk(path):
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        if o.get('timestamp'):
+            last_ts = o.get('timestamp')
+        typ = o.get('type')
+        if typ not in ('assistant', 'user'):
+            continue
+        msg = o.get('message') or {}
+        content = msg.get('content')
+        if isinstance(content, str):
+            content = [{'type': 'text', 'text': content}]
+        if not isinstance(content, list):
+            continue
+        if typ == 'assistant':
+            if msg.get('model'):
+                last_model = msg.get('model')
+            if o.get('requestedModel'):
+                requested_model = o.get('requestedModel')
+            u = msg.get('usage')
+            if isinstance(u, dict):
+                used = (u.get('input_tokens') or 0) + (u.get('cache_read_input_tokens') or 0) + (u.get('cache_creation_input_tokens') or 0)
+                if used:
+                    last_used = used
+            tus = [(b.get('id'), b.get('name') or '?') for b in content
+                   if isinstance(b, dict) and b.get('type') == 'tool_use']
+            if tus:
+                last_tool_uses = tus
+                user_text_after = False
+        else:
+            if o.get('isMeta'):
+                continue
+            for b in content:
+                if not isinstance(b, dict):
+                    continue
+                if b.get('type') == 'tool_result':
+                    results.add(b.get('tool_use_id'))
+                elif b.get('type') in ('text', 'image', 'document'):
+                    txt = b.get('text')
+                    if b.get('type') != 'text' or (isinstance(txt, str) and txt.strip()):
+                        user_text_after = True
+    pending = []
+    if last_tool_uses and not user_text_after:
+        pending = [name for tid, name in last_tool_uses if tid not in results]
+    info = {
+        'last_ts': last_ts,
+        'pending': pending,
+        'pending_user': [n for n in pending if n in INTERACTIVE_TOOLS],
+        'model': last_model, 'requested_model': requested_model,
+        'context_used': last_used,
+    }
+    with LOCK:
+        ACTIVITY_CACHE[path] = (key, info)
+        if len(ACTIVITY_CACHE) > 40:
+            old = next(iter(ACTIVITY_CACHE))
+            if old != path:
+                ACTIVITY_CACHE.pop(old, None)
+    return info
+
+
+def _iso_to_epoch(s):
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(str(s).replace('Z', '+00:00')).timestamp()
+    except Exception:
+        return None
+
+
+def _subagent_tail(jf):
+    """子代理转录尾部的最后动作（一句话），用于窗口下方子代理块展示。"""
+    out = {'last_ts': None, 'last': ''}
+    try:
+        if not jf.is_file() or jf.stat().st_size <= 0:
+            return out
+        lines = _tail_chunk(jf, 131072)
+    except OSError:
+        return out
+    for raw in lines:
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        if o.get('timestamp'):
+            out['last_ts'] = o.get('timestamp')
+        if o.get('type') != 'assistant':
+            continue
+        content = (o.get('message') or {}).get('content')
+        if not isinstance(content, list):
+            continue
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if b.get('type') == 'tool_use':
+                nm = b.get('name') or '?'
+                inp = b.get('input') if isinstance(b.get('input'), dict) else {}
+                hint = ''
+                if nm == 'Bash':
+                    hint = str(inp.get('command') or '').split('\n')[0][:70]
+                elif nm in ('Read', 'Write', 'Edit', 'MultiEdit'):
+                    hint = str(inp.get('file_path') or '')
+                elif nm in ('Task', 'Agent'):
+                    hint = str(inp.get('description') or inp.get('subagent_type') or '')
+                elif nm in ('WebFetch', 'WebSearch'):
+                    hint = str(inp.get('url') or inp.get('query') or '')
+                elif nm.startswith('mcp__'):
+                    hint = nm.replace('mcp__', '')[:50]
+                out['last'] = ('调用 ' + nm + (' · ' + hint if hint else ''))[:140]
+            elif b.get('type') == 'text':
+                t = (b.get('text') or '').strip()
+                if t:
+                    out['last'] = t.replace('\n', ' ')[:140]
+    return out
+
+
+def _list_subagents(session_id, project_key=None):
+    """枚举某会话下的子代理（~/.claude/projects/<proj>/<sid>/subagents/agent-*.jsonl + meta）。
+    可信度分层：finished=false→active(确认)；无 finished 且 120s 内有更新→probing(推测)；
+    无 finished 且 15 分钟内→uncertain；finished=true 且 15 分钟内→done（完成时间取 meta mtime）。"""
+    empty = {'active': [], 'recent': []}
+    if not session_id:
+        return empty
+    base = None
+    if project_key:
+        cand = PROJECTS / project_key / session_id / 'subagents'
+        if cand.is_dir():
+            base = cand
+    if base is None:
+        for cand in PROJECTS.glob('*/' + session_id + '/subagents'):
+            if cand.is_dir():
+                base = cand
+                break
+    if base is None:
+        return empty
+    now = time.time()
+    active, recent = [], []
+    try:
+        metas = sorted(base.glob('*.meta.json'))
+    except OSError:
+        return empty
+    for mf in metas:
+        stem = mf.name[:-len('.meta.json')]
+        try:
+            meta = json.loads(mf.read_text(encoding='utf-8'))
+        except Exception:
+            meta = {}
+        jf = base / (stem + '.jsonl')
+        try:
+            meta_st = mf.stat()
+            jst = jf.stat() if jf.is_file() else meta_st
+        except OSError:
+            continue
+        meta_mtime = meta_st.st_mtime
+        activity_mtime = max(jst.st_mtime, meta_mtime)
+        age = max(0.0, now - activity_mtime)
+        finished = meta.get('finished')
+        if finished is False:
+            st, cert = 'active', 'confirmed'
+        elif finished is True:
+            st, cert = ('done', 'confirmed') if now - meta_mtime <= 900 else (None, None)
+        elif age <= 120:
+            st, cert = 'probing', 'inferred'
+        elif age <= 900:
+            st, cert = 'uncertain', 'inferred'
+        else:
+            st, cert = None, None
+        if st is None:
+            continue
+        tail = _subagent_tail(jf) if jf.is_file() else {'last_ts': None, 'last': ''}
+        item = {
+            'id': stem,
+            'description': meta.get('description') or meta.get('agentType') or stem,
+            'agentType': meta.get('agentType') or '',
+            'model': meta.get('model') or '',
+            'spawnDepth': meta.get('spawnDepth') or 1,
+            'toolUseId': meta.get('toolUseId') or '',
+            'status': st, 'certainty': cert, 'active': st in ('active', 'probing'),
+            'mtime': activity_mtime, 'jsonl_mtime': jst.st_mtime, 'meta_mtime': meta_mtime,
+            'age_s': round(age, 1), 'size': jst.st_size,
+            'lastTs': tail.get('last_ts'), 'last': tail.get('last') or '',
+        }
+        if st in ('active', 'probing'):
+            active.append(item)
+        else:
+            recent.append(item)
+    active.sort(key=lambda x: x['mtime'], reverse=True)
+    recent.sort(key=lambda x: x['mtime'], reverse=True)
+    return {'active': active, 'recent': recent[:6]}
+
+
+WAITING_FOR_LABELS = {
+    'input needed': '等待你输入 / 回答问题',
+    'dialog open': '有对话框等你处理',
+    'worker request': '等待处理 worker 请求',
+    'sandbox request': '等待沙箱权限请求',
+}
+
+
+def _classify_interactive(raw_status, act, waiting_for=None):
+    """判定顺序：明确等待证据(waiting / waitingFor) → 当前状态(busy/shell/idle)
+    → 经核对的转录兜底(未返回 AskUserQuestion/ExitPlanMode) → unknown（保留原值）。"""
+    pending_user = (act or {}).get('pending_user') or []
+    pending = (act or {}).get('pending') or []
+    rs = (raw_status or '').lower()
+    if rs == 'waiting':
+        wf = waiting_for or 'input needed'
+        return 'needs_user', WAITING_FOR_LABELS.get(wf, '等待你操作：' + wf)
+    if waiting_for and rs != 'busy':
+        return 'needs_user', WAITING_FOR_LABELS.get(waiting_for, '等待你操作：' + waiting_for)
+    if rs == 'busy':
+        why = '会话 busy'
+        if waiting_for:
+            why += f'（waitingFor 残留：{waiting_for}）'
+        if pending:
+            why += ' · 正在执行 ' + ', '.join(pending[:2])
+        return 'running', why
+    if rs == 'shell':
+        return 'running', '会话处于 shell 状态（后台命令是否仍在执行未确认）'
+    if rs == 'idle':
+        if pending_user:
+            return 'needs_user', '等待你回应：' + ' / '.join(pending_user[:2]) + '（转录兜底）'
+        return 'waiting', '会话 idle · 静默等待下一条输入'
+    return 'unknown', '未识别状态：' + (raw_status or '空') + (f' · waitingFor={waiting_for}' if waiting_for else '')
+
+
+def _classify_job(d):
+    raw = (d.get('state') or '').lower()
+    inflight = d.get('inFlight') or {}
+    tasks = (inflight.get('tasks') or 0) + (inflight.get('queued') or 0)
+    if raw == 'done':
+        return 'done', '后台任务已完成'
+    if raw in ('error', 'failed'):
+        return 'unknown', '后台任务 ' + raw
+    if tasks > 0 or raw in ('running', 'active', 'queued', 'pending', 'in_progress'):
+        return 'running', f'后台任务 {raw or "running"}' + (f' · {tasks} 个进行中' if tasks else '')
+    return 'waiting', '后台任务 ' + (raw or '?')
+
+
+def list_windows():
+    """当前打开的窗口：交互会话(~/.claude/sessions) + 活跃/近期后台任务(jobs)。只读。
+    每个窗口附带 state/state_label/state_reason 与 active 子代理列表。"""
+    now = time.time()
+    wins = []
+    with MANAGED_LOCK:
+        managed_pids = {v.get('pid'): v for v in MANAGED.values() if v.get('proc') is not None and v['proc'].poll() is None}
+    if SESS_DIR.is_dir():
+        for f in sorted(SESS_DIR.glob('*.json')):
+            try:
+                d = json.loads(f.read_text(encoding='utf-8'))
+            except Exception:
+                continue
+            pid = d.get('pid')
+            if not pid or not _pid_alive(pid):
+                continue
+            sid = d.get('sessionId') or ''
+            sf = _find_session_file(sid)
+            meta = _scan_meta(sf, sf.stat()) if sf else {}
+            act = _transcript_activity(sf) if sf else None
+            raw_status = d.get('status') or 'idle'
+            waiting_for = d.get('waitingFor') or None
+            st, reason = _classify_interactive(raw_status, act, waiting_for)
+            mtime = sf.stat().st_mtime if sf else None
+            size = sf.stat().st_size if sf else 0
+            updated_ms = d.get('updatedAt')
+            updated_ts = updated_ms / 1000.0 if isinstance(updated_ms, (int, float)) else None
+            last_ts = _iso_to_epoch((act or {}).get('last_ts'))
+            activity_ts = max([x for x in (mtime, updated_ts, last_ts) if x is not None], default=None)
+            subs = _list_subagents(sid, sf.parent.name if sf else None)
+            minfo = managed_pids.get(pid)
+            model = (act or {}).get('model') or (act or {}).get('requested_model') or (minfo.get('model') if minfo else '') or ''
+            limit = _context_limit(model)
+            used = (act or {}).get('context_used')
+            pct = round(min(100.0, used * 100.0 / limit), 1) if (used and limit) else None
+            wins.append({
+                'kind': 'interactive', 'label': d.get('name') or sid[:8],
+                'key': (str(sid) + ':' + str(pid)) if sid else str(pid),
+                'sessionId': sid, 'pid': pid,
+                'status': raw_status, 'waitingFor': waiting_for,
+                'shell_flag': (raw_status or '').lower() == 'shell',
+                'state': st, 'state_label': STATE_LABELS.get(st, st),
+                'state_reason': reason,
+                'cwd': d.get('cwd') or '', 'startedAt': d.get('startedAt'),
+                'updatedAt': updated_ms, 'updated_ts': updated_ts,
+                'title': meta.get('title') or (minfo.get('name') if minfo else '') or d.get('name') or sid[:8],
+                'responsibility': meta.get('title') or meta.get('first_user') or (minfo.get('name') if minfo else '') or d.get('name') or '',
+                'project_key': sf.parent.name if sf else None,
+                'file_id': sf.stem if sf else None,
+                'mtime': mtime, 'size': size, 'activity_ts': activity_ts,
+                'managed': bool(minfo),
+                'via_router': bool(minfo.get('via_router')) if minfo else False,
+                'model': model, 'context_used': used, 'context_limit': limit, 'context_pct': pct,
+                'subagents': subs,
+            })
+    if JOBS_DIR.is_dir():
+        for jd in sorted(JOBS_DIR.iterdir()):
+            sf = jd / 'state.json'
+            if not sf.is_file():
+                continue
+            try:
+                d = json.loads(sf.read_text(encoding='utf-8'))
+            except Exception:
+                continue
+            state = d.get('state') or ''
+            age = _iso_age(d.get('updatedAt'))
+            if state == 'done' and (age is None or age > 86400):
+                continue
+            sid = d.get('sessionId') or ''
+            pj = _find_session_file(sid)
+            meta = _scan_meta(pj, pj.stat()) if pj else {}
+            intent = (d.get('intent') or '').strip().split('\n')[0][:140]
+            st, reason = _classify_job(d)
+            updated_ts = _iso_to_epoch(d.get('updatedAt'))
+            mtime = pj.stat().st_mtime if pj else None
+            subs = _list_subagents(sid, pj.parent.name if pj else None)
+            wins.append({
+                'kind': 'background', 'id': jd.name, 'key': jd.name,
+                'label': d.get('name') or jd.name,
+                'sessionId': sid, 'status': state or 'unknown',
+                'state': st, 'state_label': STATE_LABELS.get(st, st), 'state_reason': reason,
+                'cwd': d.get('cwd') or '', 'startedAt': None, 'updatedAt': d.get('updatedAt'),
+                'updated_ts': updated_ts,
+                'title': d.get('name') or d.get('detail') or '',
+                'responsibility': d.get('detail') or intent,
+                'job_detail': d.get('detail') or '', 'in_flight': d.get('inFlight') or {},
+                'project_key': pj.parent.name if pj else None,
+                'file_id': pj.stem if pj else None,
+                'mtime': mtime, 'size': pj.stat().st_size if pj else 0,
+                'activity_ts': updated_ts, 'pid': None,
+                'subagents': subs,
+            })
+    # 后台任务若与某个交互窗口同 sessionId，标出关联（只并列展示，不算成第二个窗口）
+    by_sid = {w.get('sessionId'): w.get('label') for w in wins if w.get('kind') == 'interactive' and w.get('sessionId')}
+    for w in wins:
+        if w.get('kind') == 'background':
+            w['linked_label'] = by_sid.get(w.get('sessionId'))
+    wins.sort(key=lambda w: (STATE_PRIORITY.get(w.get('state'), 9), -(w.get('activity_ts') or 0), -(w.get('mtime') or 0)))
+    n_inter = sum(1 for w in wins if w.get('kind') == 'interactive')
+    n_bg = sum(1 for w in wins if w.get('kind') == 'background')
+    return {'windows': wins, 'interactive_count': n_inter, 'background_count': n_bg, 'ts': now}
+
+
+def _beat_info(stem):
+    bf = HOOKS_DIR / '.beat' / stem
+    if not bf.is_file():
+        return None
+    try:
+        txt = bf.read_text(encoding='utf-8', errors='ignore').strip().splitlines()[-1]
+    except Exception:
+        return None
+    parts = txt.split()
+    ts = parts[0] if parts else ''
+    exit_code = None
+    end = None
+    for x in parts[1:]:
+        if x.startswith('exit='):
+            try:
+                exit_code = int(x[5:])
+            except Exception:
+                pass
+        if x.startswith('end='):
+            end = x[4:]
+    age_min = None
+    try:
+        dt = datetime.fromisoformat(ts)
+        age_min = round((datetime.now() - dt).total_seconds() / 60.0, 1)
+    except Exception:
+        pass
+    # 状态口径(已核 ~/.claude/hooks 源码)：active=15 分钟内成功且 end=yes；idle=成功但超 15 分钟无心跳
+    #（低频未触发，不等于失效）；error=非零退出；unknown=心跳文件存在但解析不到 exit；
+    # no_end_mark=exit=0 但 end!=yes（实核：writing-mech-card / mech-decide-flag / longtask-schedule-guard
+    # 三个脚本从未调用 _beat_ok，属正常旧写法，不能当成超时/异常）。
+    if exit_code is None:
+        status = 'unknown'
+    elif exit_code != 0:
+        status = 'error'
+    elif end != 'yes':
+        status = 'no_end_mark'
+    elif age_min is not None and age_min <= 15:
+        status = 'active'
+    else:
+        status = 'idle'
+    return {'ts': ts, 'exit': exit_code, 'end': end, 'age_min': age_min, 'status': status}
+
+
+def _parse_cmd_script(cmd):
+    for tok in str(cmd or '').replace('"', ' ').replace("'", ' ').split():
+        if tok.endswith('.sh') or tok.endswith('.py'):
+            return os.path.expanduser(tok)
+    return ''
+
+
+def _md_title(path):
+    try:
+        with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+            for _ in range(6):
+                line = f.readline()
+                if not line:
+                    break
+                t = line.strip().lstrip('#').strip()
+                if t:
+                    return t[:120]
+    except OSError:
+        pass
+    return ''
+
+
+def _decision_exec():
+    """决策层 / 执行层：只展示有实据的字段，不做时间配对猜测。"""
+    dd = HOME / 'Desktop' / 'gpt_handoff'
+    packages, receipts = [], []
+    if dd.is_dir():
+        for f in sorted(dd.glob('决策包_*.md'), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            suffix = f.name[len('决策包_'):]
+            rcp = dd / ('回执_' + suffix)
+            packages.append({
+                'name': f.name, 'path': str(f), 'mtime': st.st_mtime, 'size': st.st_size,
+                'title': _md_title(f),
+                'counterpart': rcp.name if rcp.is_file() else None,
+            })
+        for f in sorted(dd.glob('回执_*.md'), key=lambda p: p.stat().st_mtime, reverse=True)[:8]:
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            suffix = f.name[len('回执_'):]
+            pkg = dd / ('决策包_' + suffix)
+            receipts.append({
+                'name': f.name, 'path': str(f), 'mtime': st.st_mtime, 'size': st.st_size,
+                'title': _md_title(f),
+                'counterpart': pkg.name if pkg.is_file() else None,
+            })
+    jobs = []
+    if JOBS_DIR.is_dir():
+        for jd in JOBS_DIR.iterdir():
+            sf = jd / 'state.json'
+            if not sf.is_file():
+                continue
+            try:
+                d = json.loads(sf.read_text(encoding='utf-8'))
+            except Exception:
+                continue
+            state = d.get('state') or ''
+            age = _iso_age(d.get('updatedAt'))
+            if state == 'done' and (age is None or age > 86400):
+                continue
+            updated_ts = _iso_to_epoch(d.get('updatedAt'))
+            inflight = d.get('inFlight') or {}
+            jobs.append({
+                'id': jd.name, 'name': d.get('name') or jd.name,
+                'state': state or 'unknown', 'detail': (d.get('detail') or '')[:140],
+                'updatedAt': d.get('updatedAt'), 'updated_ts': updated_ts,
+                'tasks': (inflight.get('tasks') or 0) + (inflight.get('queued') or 0),
+                'sessionId': d.get('sessionId') or '',
+            })
+    jobs.sort(key=lambda j: j.get('updated_ts') or 0, reverse=True)
+    return {
+        'dir': str(dd),
+        'packages': packages, 'receipts': receipts, 'jobs': jobs[:5],
+        'pair_note': '仅按文件名精确配对（决策包_<后缀> ↔ 回执_<后缀>）；未匹配=未关联，不做时间猜测',
+    }
+
+
+HOOK_META = {
+    'session-health': ('会话健康体检', '会话启动时检查各 hooks 是否存活/心跳是否正常，只在异常时提示'),
+    'task-due-guard': ('到期任务补跑提醒', '会话启动时检查每日情报/周评是否到期或错过，只提醒、不自动跑'),
+    'context-status': ('状态栏上下文显示', '状态栏显示当前上下文用量百分比'),
+    'context-warn': ('上下文用量提醒', '上下文接近上限时提醒你落盘/重开窗口'),
+    'preplan-remind': ('事前方案提醒', '非平凡任务先出自己的执行方案再动手'),
+    'writing-mech-card': ('写作机制卡注入', '写稿/改稿类任务自动加载写作机制卡'),
+    'mech-decide-flag': ('机制状态框注入', '非平凡任务在回复开头注入机制状态框'),
+    'direction-guard': ('方向三问守卫', '方向类任务提醒先过三问（闸门校准/换轴/资源门）'),
+    'longtask-schedule-guard': ('长任务守则注入', '定时/自动任务注入自行推进与决策点守则'),
+    'gpt-task-guard': ('GPT 任务执行守卫', '执行 GPT 下发的任务清单期间注入约束'),
+    'gpt-package-guard': ('GPT 任务书包首守卫', '拦截缺少「包首三段」的 GPT 创作/评审任务书'),
+    'guard-training': ('上机/训练守卫', '工具调用前拦截涉及上机/训练的危险动作'),
+    'stop-remind-landfile': ('收尾落盘提醒', '每轮结束提醒把产物落盘并给出路径/字节数'),
+}
+EVENT_CN = {'SessionStart': '会话启动', 'UserPromptSubmit': '你发送消息时', 'PreToolUse': '工具调用前',
+            'PostToolUse': '工具调用后', 'Stop': '回合结束时', 'SubagentStop': '子代理结束时',
+            'Notification': '通知时', 'PreCompact': '压缩上下文前', 'SessionEnd': '会话结束时'}
+
+
+def list_mechanisms():
+    now = time.time()
+    hooks = []
+    try:
+        settings = json.loads((HOME / '.claude' / 'settings.json').read_text(encoding='utf-8'))
+        hk = settings.get('hooks') or {}
+        for ev, arr in hk.items():
+            for grp in arr or []:
+                matcher = grp.get('matcher') or ''
+                for h in grp.get('hooks') or []:
+                    cmd = h.get('command', '')
+                    sp = _parse_cmd_script(cmd)
+                    stem = Path(sp).stem if sp else ''
+                    beat = _beat_info(stem) if stem else None
+                    stem_base = Path(sp).stem if sp else ''
+                    cn, desc = HOOK_META.get(stem_base, (stem_base or '未命名模块', '（暂无中文说明）'))
+                    hooks.append({
+                        'event': ev, 'event_cn': EVENT_CN.get(ev, ev), 'matcher': matcher, 'cmd': cmd, 'script': sp,
+                        'name_cn': cn, 'desc': desc,
+                        'script_exists': bool(sp and os.path.isfile(sp)), 'timeout': h.get('timeout'),
+                        'beat': beat,
+                    })
+    except Exception:
+        pass
+    # 激活标志
+    flags = []
+    for name in ('.mech_active', '.longtask_active', '.exec_active'):
+        fp = HOOKS_DIR / name
+        if not fp.is_file():
+            continue
+        raw = fp.read_text(encoding='utf-8', errors='ignore').strip()
+        ts = None
+        val = raw
+        if '|' in raw:
+            a, b = raw.split('|', 1)
+            ts, val = a, b
+        age_s = None
+        try:
+            age_s = round(now - float(ts), 1)
+        except Exception:
+            pass
+        threshold = 7200 if name == '.mech_active' else 86400
+        val_clean = val.strip()
+        linked_file = None
+        mpath = re.match(r'^((?:~|/)[^\s]*?\.(?:md|json|txt|py|sh|jsonl))', val_clean)
+        if mpath:
+            lp = Path(os.path.expanduser(mpath.group(1)))
+            try:
+                lst = lp.stat()
+                linked_file = {'path': str(lp), 'exists': lp.is_file(),
+                               'size': lst.st_size if lp.is_file() else 0, 'mtime': lst.st_mtime}
+            except OSError:
+                linked_file = {'path': str(lp), 'exists': False}
+        active = bool(age_s is not None and age_s <= threshold)
+        flag_meta = {
+            '.mech_active': ('写作/决策机制激活标志', '2 小时窗口（最近触发过写作/决策类机制）'),
+            '.longtask_active': ('长任务守则激活标志', '24 小时窗口（最近触发过长任务守则）'),
+            '.exec_active': ('GPT 任务执行激活标志', '24 小时窗口（最近触发过 GPT 任务执行）'),
+        }.get(name, (name, '24 小时窗口'))
+        flags.append({
+            'file': name, 'name_cn': flag_meta[0], 'raw': raw[:200], 'value': val_clean[:160],
+            'age_s': age_s, 'active': active,
+            'note': flag_meta[1],
+            'linked_file': linked_file,
+            'flag_only': active,   # 仅有激活标志，执行情况未确认（除非另有 jobs 证据）
+            'explain': {
+                '.mech_active': '2 小时内「写作/决策」类 UserPrompt 机制被触发过（最后一次触发的打点，不代表正在执行）',
+                '.longtask_active': '24 小时内「长任务守则」机制被触发过（最后一次触发的打点，不代表任务成功）',
+                '.exec_active': '24 小时内「GPT 任务执行」机制被触发过（最后一次触发的打点）',
+            }.get(name, '对应机制最近被触发的打点（不代表正在执行或已成功）'),
+        })
+    # 定时任务
+    tasks = []
+    try:
+        st = json.loads((HOME / '.claude' / 'scheduled_tasks.json').read_text(encoding='utf-8'))
+        for t in st.get('tasks', []):
+            tasks.append({
+                'id': t.get('id'), 'cron': t.get('cron'), 'recurring': bool(t.get('recurring')),
+                'prompt': (t.get('prompt') or '')[:150], 'lastFiredAt': t.get('lastFiredAt'),
+                'createdBySessionId': t.get('createdBySessionId'),
+            })
+    except Exception:
+        pass
+    task_state = None
+    try:
+        task_state = json.loads((HOME / 'Desktop/gpt_handoff/每日情报/.task_state.json').read_text(encoding='utf-8'))
+    except Exception:
+        pass
+    docs = []
+    for name, rel, desc in [
+        ('CLAUDE.md', '~/CLAUDE.md', '项目索引 / 常用约定'),
+        ('写作机制卡', '~/.claude/hooks/写作机制卡.md', '写作机制五层'),
+        ('写作硬门清单', '~/.claude/hooks/写作机制卡_硬门清单.md', '外发前硬门'),
+        ('每日情报/周评', '~/Desktop/gpt_handoff/规则库/每日情报任务_v1.md', '每日情报 + 周评流程'),
+        ('累犯榜', '~/Desktop/gpt_handoff/规则库/累犯榜.md', '累犯加权'),
+        ('R1 唯一校验器', '~/.claude/hooks/gpt_pkg_validate.py', 'GPT 任务书包首三段校验'),
+        ('GPT 闸门契约', '~/.claude/hooks/gpt_gate_contracts.json', '非任务书调用登记'),
+    ]:
+        pp = Path(os.path.expanduser(rel))
+        if pp.is_file():
+            st = pp.stat()
+            docs.append({'name': name, 'path': str(pp), 'desc': desc, 'exists': True,
+                         'size': st.st_size, 'mtime': st.st_mtime})
+        else:
+            docs.append({'name': name, 'path': str(pp), 'desc': desc, 'exists': False})
+    valid_log = None
+    vl = HOOKS_DIR / '.gpt_pkg_validate.log'
+    if vl.is_file():
+        try:
+            last = vl.read_text(encoding='utf-8', errors='ignore').strip().splitlines()[-1]
+            valid_log = {'lines': len(vl.read_text(encoding='utf-8', errors='ignore').splitlines()),
+                         'last': last[:250], 'size': vl.stat().st_size}
+        except Exception:
+            pass
+    return {'ts': now, 'hooks': hooks, 'flags': flags, 'tasks': tasks,
+            'task_state': task_state, 'docs': docs, 'valid_log': valid_log,
+            'decision_exec': _decision_exec()}
+
+# ============ v2：交互、路由、MCP、记忆、定时任务 ============
+
+def _context_limit(model_hint=''):
+    try:
+        s = json.loads((HOME / '.claude' / 'ccswitch-live' / 'settings.json').read_text(encoding='utf-8'))
+        v = (s.get('env') or {}).get('CLAUDE_CODE_MAX_CONTEXT_TOKENS')
+        if v is not None and str(v).strip().isdigit():
+            return int(str(v).strip())
+    except Exception:
+        pass
+    if model_hint and '[1m]' in str(model_hint).lower():
+        return 1000000
+    return 200000
+
+
+# ---- 跨会话投递设置（~/.claude/settings.json 的 crossSessionInbound；改前留快照）----
+def _cross_session_mode():
+    try:
+        d = json.loads(SETTINGS_PATH.read_text(encoding='utf-8'))
+        return d.get('crossSessionInbound') or 'default'
+    except Exception:
+        return 'default'
+
+
+def _set_cross_session(value):
+    if value not in ('accept', 'default', 'hold', 'refuse'):
+        return {'ok': False, 'error': 'invalid value'}
+    try:
+        data = json.loads(SETTINGS_PATH.read_text(encoding='utf-8')) if SETTINGS_PATH.is_file() else {}
+    except Exception as e:
+        return {'ok': False, 'error': f'读取 settings.json 失败: {e}'}
+    backup = ''
+    try:
+        bdir = HOME / '.claude' / f'snapshot-{time.strftime("%Y%m%d-%H%M%S")}-crosssession'
+        bdir.mkdir(parents=True, exist_ok=True)
+        (bdir / 'settings.json').write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        backup = str(bdir / 'settings.json')
+    except Exception:
+        pass
+    data['crossSessionInbound'] = value
+    try:
+        SETTINGS_PATH.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception as e:
+        return {'ok': False, 'error': f'写入 settings.json 失败: {e}'}
+    return {'ok': True, 'value': value, 'backup': backup}
+
+
+# ---- 视图内托管窗口（claude -p --input-format stream-json 常驻进程）----
+def _active_provider_env():
+    """为视图内新窗口构造 CLI 可用的环境变量（独立于用户是否装了 CC Switch）。"""
+    try:
+        data = _direct_store()
+        provs = [x for x in (data.get('providers') or []) if x.get('base_url') and x.get('model')]
+    except Exception:
+        provs = []
+    ch = _current_channel_full()
+    pick = None
+    if provs:
+        for x in provs:
+            if ch.get('base_url') and str(x.get('base_url') or '').rstrip('/') == str(ch['base_url']).rstrip('/') and                (not ch.get('model') or str(x.get('model') or '') == str(ch['model'])):
+                pick = x
+                break
+        if pick is None:
+            pick = provs[0]
+    if pick:
+        env = {}
+        base = str(pick.get('base_url') or '').strip()
+        key = str(pick.get('api_key') or '').strip()
+        main = str(pick.get('model') or '').strip()
+        any_1m = bool(pick.get('support_1m')) or any((pick.get('role_1m') or {}).values())
+        def w1(v):
+            v = str(v or '').strip()
+            if not v:
+                return v
+            if any_1m:
+                return v if re.search(r'\[1m\]$', v, re.I) else v + '[1M]'
+            return re.sub(r'\[1m\]$', '', v, flags=re.I)
+        if base:
+            env['ANTHROPIC_BASE_URL'] = base
+        if key:
+            env['ANTHROPIC_AUTH_TOKEN'] = key
+        if main:
+            env['ANTHROPIC_MODEL'] = w1(main)
+        roles = pick.get('role_models') or {}
+        for rk, envk in (('sonnet', 'ANTHROPIC_DEFAULT_SONNET_MODEL'), ('opus', 'ANTHROPIC_DEFAULT_OPUS_MODEL'),
+                         ('fable', 'ANTHROPIC_DEFAULT_FABLE_MODEL'), ('haiku', 'ANTHROPIC_DEFAULT_HAIKU_MODEL'),
+                         ('subagent', 'CLAUDE_CODE_SUBAGENT_MODEL')):
+            if roles.get(rk):
+                env[envk] = w1(roles[rk])
+        if any_1m:
+            env['CLAUDE_CODE_MAX_CONTEXT_TOKENS'] = '1000000'
+        return env
+    env = {}
+    if ch.get('base_url'):
+        env['ANTHROPIC_BASE_URL'] = ch['base_url']
+    if ch.get('token'):
+        env['ANTHROPIC_AUTH_TOKEN'] = ch['token']
+    if ch.get('model'):
+        env['ANTHROPIC_MODEL'] = ch['model']
+    return env
+
+
+def _default_skip_perms():
+    try:
+        out = subprocess.run(['ps', '-axo', 'command'], capture_output=True, text=True, timeout=3).stdout
+        return ('claude' in out and '--dangerously-skip-permissions' in out)
+    except Exception:
+        return False
+
+
+def _proxy_ok():
+    return bool(PROXY_STATE.get('ok'))
+
+
+def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None):
+    sid = str(uuid.uuid4())
+    cwd = str(cwd) if cwd else str(HOME)
+    if not os.path.isdir(cwd):
+        cwd = str(HOME)
+    cmd = [CLAUDE_BIN, '-p', '--input-format', 'stream-json', '--output-format', 'stream-json',
+           '--verbose', '--session-id', sid]
+    if skip_perms is None:
+        skip_perms = _default_skip_perms()
+    if skip_perms:
+        cmd += ['--dangerously-skip-permissions']
+    if model:
+        cmd += ['--model', str(model)]
+    if name:
+        cmd += ['-n', str(name)]
+    env = os.environ.copy()
+    cli_env = _active_provider_env()
+    if via_router and not _proxy_ok():
+        return {'ok': False, 'error': f'路由代理不可用：{PROXY_STATE.get("error") or "8787 未就绪"}，无法创建经双层路由的窗口'}
+    if via_router:
+        # 仅本子进程：把 Anthropic 协议端点指到内置 switchkit 代理（决策/执行双层由路由层决定）
+        cli_env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
+        env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
+    if cli_env:
+        cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, bufsize=1)
+    except Exception as e:
+        return {'ok': False, 'error': f'启动 CLI 失败: {e}'}
+    info = {'sid': sid, 'proc': proc, 'pid': proc.pid, 'cwd': cwd, 'model': model or '',
+            'name': name or '', 'via_router': bool(via_router), 'skip_perms': bool(skip_perms),
+            'started': time.time(), 'out_tail': [], 'err_tail': []}
+    with MANAGED_LOCK:
+        MANAGED[sid] = info
+        # 清理已退出的旧条目
+        for k in [k for k, v in MANAGED.items() if v['proc'].poll() is not None]:
+            if k != sid and time.time() - v.get('started', 0) > 60:
+                MANAGED.pop(k, None)
+
+    def drain(stream, buf):
+        try:
+            for line in stream:
+                buf.append(line.rstrip('\n')[:300])
+                if len(buf) > 30:
+                    del buf[:-30]
+        except Exception:
+            pass
+    threading.Thread(target=drain, args=(proc.stdout, info['out_tail']), daemon=True).start()
+    threading.Thread(target=drain, args=(proc.stderr, info['err_tail']), daemon=True).start()
+    if text:
+        res = _managed_send(sid, text)
+        if not res.get('ok'):
+            return res
+    return {'ok': True, 'sessionId': sid, 'pid': proc.pid, 'cwd': cwd}
+
+
+def _managed_send(sid, text):
+    with MANAGED_LOCK:
+        info = MANAGED.get(sid)
+    if not info or info['proc'].poll() is not None:
+        return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
+    payload = {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': text}]}}
+    try:
+        info['proc'].stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        info['proc'].stdin.flush()
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+    return {'ok': True, 'via': 'stdin'}
+
+
+def _live_records_for_sid(sid):
+    out = []
+    if not sid or not SESS_DIR.is_dir():
+        return out
+    for f in sorted(SESS_DIR.glob('*.json')):
+        try:
+            d = json.loads(f.read_text(encoding='utf-8'))
+        except Exception:
+            continue
+        if d.get('sessionId') == sid and _pid_alive(d.get('pid')):
+            out.append(d)
+    return out
+
+
+def _find_live_record_by_sid(sid, pid=None):
+    recs = _live_records_for_sid(sid)
+    if pid not in (None, ''):
+        recs = [r for r in recs if str(r.get('pid')) == str(pid)]
+    if len(recs) == 1:
+        return recs[0]
+    if len(recs) > 1:
+        # 不猜：同一 sessionId 有多个存活进程时，调用方必须指定 pid（或先让用户选定窗口）
+        return None
+    return None
+
+
+def _uds_send(rec, text):
+    sock_path = rec.get('messagingSocketPath') or ''
+    pid = rec.get('pid')
+    if not sock_path or not os.path.exists(sock_path):
+        return {'ok': False, 'code': 'no_socket', 'error': '该窗口没有可用的消息套接字'}
+    token = ''
+    for kf in sorted(SESS_DIR.glob(f'{pid}.*.key')):
+        try:
+            token = json.loads(kf.read_text(encoding='utf-8')).get('peerToken') or ''
+            if token:
+                break
+        except Exception:
+            continue
+    if not token:
+        return {'ok': False, 'code': 'no_token', 'error': '读取窗口口令失败'}
+    content = '<cross-session-message> ' + text + ' </cross-session-message>'
+    msg = {'msgV': 1, 'msg_id': str(uuid.uuid4()), 'type': 'user',
+           'message': {'role': 'user', 'content': content}, 'priority': 'next'}
+    auth_line = json.dumps({'type': 'auth', 'token': token}, separators=(',', ':')) + '\n'
+    data = (auth_line + json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8')
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(3)
+    try:
+        s.connect(sock_path)
+        s.sendall(data)
+        time.sleep(0.08)
+    except Exception as e:
+        return {'ok': False, 'code': 'send_error', 'error': f'发送失败: {e}'}
+    finally:
+        try:
+            s.close()
+        except Exception:
+            pass
+    return {'ok': True, 'via': 'uds'}
+
+
+def send_to_session(sid, text, pid=None):
+    sid = str(sid or '')
+    text = (text or '').strip()
+    if not text:
+        return {'ok': False, 'error': '消息为空'}
+    if not sid:
+        return {'ok': False, 'error': '缺少目标窗口'}
+    with MANAGED_LOCK:
+        minfo = MANAGED.get(sid)
+        minfo = dict(minfo) if minfo else None
+    if minfo is not None:
+        if minfo['proc'].poll() is not None:
+            return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
+        if pid not in (None, '') and str(minfo.get('pid')) != str(pid):
+            return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消发送'}
+        return _managed_send(sid, text)
+    if _cross_session_mode() != 'accept':
+        return {'ok': False, 'code': 'needs_cross_session_setting',
+                'error': '需要先在设置里允许跨会话消息自动投递'}
+    recs = _live_records_for_sid(sid)
+    if pid not in (None, ''):
+        recs = [r for r in recs if str(r.get('pid')) == str(pid)]
+    if len(recs) > 1:
+        return {'ok': False, 'code': 'ambiguous',
+                'error': '该会话有多个运行中的窗口进程，无法确定发送对象；请从左侧选择具体窗口后重试'}
+    if not recs:
+        return {'ok': False, 'code': 'not_running', 'error': '该会话窗口未在运行'}
+    return _uds_send(recs[0], text)
+
+
+def close_session(sid):
+    with MANAGED_LOCK:
+        info = MANAGED.get(sid)
+    if not info:
+        if _find_live_record_by_sid(sid):
+            return {'ok': False, 'code': 'external', 'error': '外部 CLI 窗口不能从视图关闭'}
+        return {'ok': False, 'code': 'not_found', 'error': '窗口不存在'}
+    p = info['proc']
+    try:
+        p.terminate()
+        try:
+            p.wait(timeout=2)
+        except Exception:
+            p.kill()
+    except Exception:
+        pass
+    with MANAGED_LOCK:
+        MANAGED.pop(sid, None)
+    return {'ok': True}
+
+
+# ---- MCP ----
+def _mcp_desc_cache_load():
+    try:
+        d = json.loads(MCP_DESC_CACHE.read_text(encoding='utf-8'))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _mcp_desc_cache_save(d):
+    try:
+        MCP_DESC_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        MCP_DESC_CACHE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception:
+        pass
+
+
+def _mcp_query_for(s):
+    for a in (s.get('args') or []):
+        a = str(a or '').strip()
+        if not a or a.startswith('-'):
+            continue
+        base = a.split('/')[-1].split('@')[0]
+        if len(base) < 3 or base in ('mcp', 'server'):
+            continue
+        return base
+    return (s.get('name') or '') + ' mcp'
+
+
+def _mcp_builtin_for(s):
+    nm = (s.get('name') or '').lower()
+    if nm in MCP_BUILTIN_DESC:
+        return MCP_BUILTIN_DESC[nm]
+    hay = (nm + ' ' + ' '.join(str(a) for a in (s.get('args') or [])) + ' ' + str(s.get('command') or '')).lower()
+    for k, v in MCP_BUILTIN_DESC.items():
+        if k in hay:
+            return v
+    return ''
+
+
+def _mcp_read_servers():
+    try:
+        cj = json.loads((HOME / '.claude.json').read_text(encoding='utf-8'))
+    except Exception as e:
+        return None, None, f'读不到 ~/.claude.json: {e}'
+    proj = (cj.get('projects') or {}).get(str(HOME)) or {}
+    servers = {}
+    for name, cfg in (cj.get('mcpServers') or {}).items():
+        if not isinstance(cfg, dict):
+            continue
+        servers[name] = {'name': name, 'scope': 'user', 'type': cfg.get('type') or ('stdio' if cfg.get('command') else 'http'),
+                         'command': cfg.get('command') or '', 'args': cfg.get('args') or [],
+                         'url': cfg.get('url') or '', 'disabled': False}
+    for name, cfg in (proj.get('mcpServers') or {}).items():
+        if isinstance(cfg, dict) and name not in servers:
+            servers[name] = {'name': name, 'scope': 'project', 'type': cfg.get('type') or ('stdio' if cfg.get('command') else 'http'),
+                             'command': cfg.get('command') or '', 'args': cfg.get('args') or [],
+                             'url': cfg.get('url') or '', 'disabled': False}
+    return cj, servers, None
+
+
+def _mcp_list():
+    cj, servers, err = _mcp_read_servers()
+    if err:
+        return {'servers': [], 'error': err}
+    proj = (cj.get('projects') or {}).get(str(HOME)) or {}
+    disabled = set(proj.get('disabledMcpjsonServers') or [])
+    psout = ''
+    try:
+        psout = subprocess.run(['ps', '-axo', 'command'], capture_output=True, text=True, timeout=4).stdout
+    except Exception:
+        pass
+    cache = _mcp_desc_cache_load()
+    for s in servers.values():
+        toks = []
+        for a in s.get('args') or []:
+            a = str(a)
+            if a.startswith('-') or len(a) < 4:
+                continue
+            toks.append(a.replace('@latest', ''))
+            base = a.split('/')[-1].replace('@latest', '')
+            if base:
+                toks.append(base)
+        if s.get('command'):
+            toks.append(str(s.get('command')))
+        hit = any(t and t in psout for t in toks)
+        s['running'] = bool(hit)
+        s['disabled'] = s['name'] in disabled
+        s['active'] = s['running'] and not s['disabled']
+        q = _mcp_query_for(s)
+        builtin = _mcp_builtin_for(s)
+        gh = (cache.get(q) or {})
+        desc = builtin or str(gh.get('description') or '')
+        src = ('内置' + (' + GitHub' if gh.get('repo') else '')) if builtin else ('GitHub' if gh.get('description') else '')
+        s['desc'] = desc
+        s['desc_source'] = src
+        s['repo'] = gh.get('repo') or ''
+        s['query'] = q
+    out = sorted(servers.values(), key=lambda x: (not x.get('running'), x['name']))
+    return {'servers': out, 'count': len(out), 'running': sum(1 for x in out if x.get('running')), 'ts': time.time()}
+
+
+def _mcp_refresh():
+    cj, servers, err = _mcp_read_servers()
+    if err:
+        return {'ok': False, 'error': err}
+    cache = _mcp_desc_cache_load()
+    results = []
+
+    def lookup(name, q):
+        try:
+            import urllib.request
+            import urllib.parse
+            import ssl
+            url = 'https://api.github.com/search/repositories?per_page=1&q=' + urllib.parse.quote(q)
+            req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-local-view', 'Accept': 'application/vnd.github+json'})
+            ctx = ssl.create_default_context()
+            try:
+                import certifi
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                pass
+            with urllib.request.urlopen(req, timeout=6, context=ctx) as r:
+                d = json.loads(r.read())
+            items = d.get('items') or []
+            if items:
+                it = items[0]
+                cache[q] = {'description': it.get('description') or '', 'repo': it.get('full_name') or '',
+                            'url': it.get('html_url') or '', 'ts': time.time()}
+                results.append({'name': name, 'ok': True, 'repo': cache[q]['repo'], 'desc': cache[q]['description']})
+            else:
+                results.append({'name': name, 'ok': False, 'error': 'GitHub 无结果'})
+        except Exception as e:
+            results.append({'name': name, 'ok': False, 'error': str(e)[:80]})
+
+    threads = []
+    for s in servers.values():
+        q = _mcp_query_for(s)
+        t = threading.Thread(target=lookup, args=(s['name'], q))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(timeout=8)
+    _mcp_desc_cache_save(cache)
+    return {'ok': True, 'results': results, 'ts': time.time()}
+
+
+def _mcp_add(d):
+    name = str(d.get('name') or '').strip()
+    cmd = str(d.get('command') or '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,40}', name or ''):
+        return {'ok': False, 'error': '名称只能包含字母数字._-（1-40 字符）'}
+    if not cmd:
+        return {'ok': False, 'error': '命令不能为空'}
+    args_raw = d.get('args')
+    if isinstance(args_raw, str):
+        try:
+            args = shlex.split(args_raw)
+        except Exception:
+            args = args_raw.split()
+    elif isinstance(args_raw, list):
+        args = [str(x) for x in args_raw]
+    else:
+        args = []
+    try:
+        cj = json.loads((HOME / '.claude.json').read_text(encoding='utf-8'))
+    except Exception as e:
+        return {'ok': False, 'error': f'读不到 ~/.claude.json: {e}'}
+    mcp = cj.setdefault('mcpServers', {})
+    existed = name in mcp
+    mcp[name] = {'type': 'stdio', 'command': cmd, 'args': args, 'env': (mcp.get(name) or {}).get('env') or {}}
+    backup = ''
+    try:
+        bdir = HOME / '.claude' / f'snapshot-{time.strftime("%Y%m%d-%H%M%S")}-mcp-add'
+        bdir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(str(HOME / '.claude.json'), str(bdir / 'claude.json'))
+        backup = str(bdir / 'claude.json')
+    except Exception:
+        pass
+    try:
+        (HOME / '.claude.json').write_text(json.dumps(cj, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    except Exception as e:
+        return {'ok': False, 'error': f'写入失败: {e}'}
+    return {'ok': True, 'name': name, 'updated': existed, 'backup': backup}
+
+
+# ---- MCP 推荐目录（精选已知来源；GitHub 元数据 24h 缓存） ----
+MCP_RECOMMENDED = [
+    {'id': 'memory', 'name': 'memory', 'title': '记忆知识图谱',
+     'desc': '官方 MCP：保存跨会话的实体与关系知识图谱，让 Claude 记住项目事实与偏好。',
+     'repo': 'modelcontextprotocol/servers', 'package': '@modelcontextprotocol/server-memory',
+     'command': 'npx', 'args': ['-y', '@modelcontextprotocol/server-memory']},
+    {'id': 'sequential-thinking', 'name': 'sequential-thinking', 'title': '分步推理',
+     'desc': '官方 MCP：提供可修订的分步思考工具，适合拆解复杂问题与方案检查。',
+     'repo': 'modelcontextprotocol/servers', 'package': '@modelcontextprotocol/server-sequential-thinking',
+     'command': 'npx', 'args': ['-y', '@modelcontextprotocol/server-sequential-thinking']},
+    {'id': 'filesystem', 'name': 'filesystem', 'title': '文件系统',
+     'desc': '官方 MCP：在授权目录内读写、检索文件；默认授权主目录 ~（可在 ~/.claude.json 改路径）。',
+     'repo': 'modelcontextprotocol/servers', 'package': '@modelcontextprotocol/server-filesystem',
+     'command': 'npx', 'args': ['-y', '@modelcontextprotocol/server-filesystem'], 'dir_arg': True},
+    {'id': 'fetch', 'name': 'fetch', 'title': '网页抓取',
+     'desc': '官方 MCP：抓取网页并转成 Markdown 文本，便于阅读文档与资料。',
+     'repo': 'modelcontextprotocol/servers', 'package': 'mcp-server-fetch',
+     'command': 'uvx', 'args': ['mcp-server-fetch']},
+    {'id': 'time', 'name': 'time', 'title': '时间与时区',
+     'desc': '官方 MCP：查询当前时间与不同时区换算，避免日期计算出错。',
+     'repo': 'modelcontextprotocol/servers', 'package': 'mcp-server-time',
+     'command': 'uvx', 'args': ['mcp-server-time']},
+    {'id': 'playwright', 'name': 'playwright', 'title': 'Playwright 浏览器自动化',
+     'desc': '微软官方 MCP：打开网页、点击、填表、截图与页面分析（无头模式）。',
+     'repo': 'microsoft/playwright-mcp', 'package': '@playwright/mcp',
+     'command': 'npx', 'args': ['-y', '@playwright/mcp@latest', '--headless']},
+    {'id': 'context7', 'name': 'context7', 'title': 'Context7 文档检索',
+     'desc': 'Upstash 出品：按库名检索最新官方文档片段，减少过时 API 写法。',
+     'repo': 'upstash/context7', 'package': '@upstash/context7-mcp',
+     'command': 'npx', 'args': ['-y', '@upstash/context7-mcp']},
+    {'id': 'chrome-devtools', 'name': 'chrome-devtools', 'title': 'Chrome DevTools',
+     'desc': 'Google 官方 MCP：控制 Chrome 做性能追踪、DOM/网络检查与页面调试。',
+     'repo': 'ChromeDevTools/chrome-devtools-mcp', 'package': 'chrome-devtools-mcp',
+     'command': 'npx', 'args': ['-y', 'chrome-devtools-mcp@latest']},
+    {'id': 'arxiv', 'name': 'arxiv', 'title': 'arXiv 论文检索',
+     'desc': '按关键词检索、下载并读取 arXiv 论文，适合查文献。',
+     'repo': 'blazickjp/arxiv-mcp-server', 'package': 'arxiv-mcp-server',
+     'command': 'uvx', 'args': ['arxiv-mcp-server']},
+]
+
+
+def _mcp_catalog_cache_load():
+    try:
+        d = json.loads(MCP_CATALOG_CACHE.read_text(encoding='utf-8'))
+        return d if isinstance(d, dict) else {}
+    except Exception:
+        return {}
+
+
+def _mcp_catalog_cache_save(d):
+    try:
+        MCP_CATALOG_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        MCP_CATALOG_CACHE.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception:
+        pass
+
+
+def _mcp_catalog_gh(force=False):
+    cache = _mcp_catalog_cache_load()
+    now = time.time()
+    repos = sorted({e['repo'] for e in MCP_RECOMMENDED})
+    fresh = all(isinstance(cache.get(r), dict) and (now - float(cache[r].get('ts') or 0) < 86400) for r in repos)
+    if fresh and not force:
+        return cache, '', False
+    errors = []
+
+    def fetch(repo):
+        try:
+            import urllib.request
+            import ssl
+            ctx = None
+            try:
+                import certifi
+                ctx = ssl.create_default_context(cafile=certifi.where())
+            except Exception:
+                ctx = ssl.create_default_context()
+            url = 'https://api.github.com/repos/' + repo
+            req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-local-view',
+                                                       'Accept': 'application/vnd.github+json'})
+            with urllib.request.urlopen(req, timeout=7, context=ctx) as r:
+                d = json.loads(r.read())
+            cache[repo] = {
+                'stars': d.get('stargazers_count'),
+                'description': d.get('description') or '',
+                'pushed_at': d.get('pushed_at') or '',
+                'archived': bool(d.get('archived')),
+                'html_url': d.get('html_url') or ('https://github.com/' + repo),
+                'ts': now,
+            }
+        except Exception as e:
+            errors.append(repo + ': ' + str(e)[:70])
+
+    threads = []
+    for repo in repos:
+        t = threading.Thread(target=fetch, args=(repo,))
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(timeout=9)
+    _mcp_catalog_cache_save(cache)
+    return cache, '；'.join(errors), True
+
+
+def _mcp_catalog_state(force=False):
+    cache, gh_error, refreshed = _mcp_catalog_gh(force=force)
+    cj, servers, err = _mcp_read_servers()
+    servers = servers or {}
+    blobs = []
+    for nm, cfg in servers.items():
+        blob = (str(nm) + ' ' + str(cfg.get('command') or '') + ' ' + ' '.join(str(a) for a in (cfg.get('args') or []))).lower()
+        blobs.append((nm, blob))
+    items = []
+    for e in MCP_RECOMMENDED:
+        meta = cache.get(e['repo']) if isinstance(cache.get(e['repo']), dict) else {}
+        pkg = e['package'].lower()
+        installed_as = ''
+        for nm, blob in blobs:
+            if pkg in blob:
+                installed_as = nm
+                break
+        args = list(e['args']) + (['~'] if e.get('dir_arg') else [])
+        items.append({
+            'id': e['id'], 'name': e['name'], 'title': e['title'], 'desc': e['desc'],
+            'repo': e['repo'], 'package': e['package'], 'command': e['command'], 'args': args,
+            'repo_url': meta.get('html_url') or ('https://github.com/' + e['repo']),
+            'stars': meta.get('stars'), 'gh_desc': meta.get('description') or '',
+            'pushed_at': meta.get('pushed_at') or '', 'archived': bool(meta.get('archived')),
+            'gh_ts': meta.get('ts'),
+            'installed': bool(installed_as), 'installed_as': installed_as,
+            'name_conflict': (e['name'] in servers and not installed_as),
+        })
+    ts_list = [float(i['gh_ts']) for i in items if i.get('gh_ts')]
+    return {'ok': True, 'items': items, 'refreshed': refreshed, 'gh_error': gh_error,
+            'gh_checked_at': max(ts_list) if ts_list else None,
+            'servers_error': err or '', 'ts': time.time()}
+
+
+def _mcp_add_catalog(d):
+    cid = str(d.get('id') or '').strip()
+    e = next((x for x in MCP_RECOMMENDED if x['id'] == cid), None)
+    if not e:
+        return {'ok': False, 'error': '未知的推荐 MCP'}
+    cj, servers, err = _mcp_read_servers()
+    if err:
+        return {'ok': False, 'error': err}
+    pkg = e['package'].lower()
+    for nm, cfg in (servers or {}).items():
+        blob = (str(nm) + ' ' + str(cfg.get('command') or '') + ' ' + ' '.join(str(a) for a in (cfg.get('args') or []))).lower()
+        if pkg in blob:
+            return {'ok': True, 'already': True, 'name': nm, 'id': cid}
+    if e['name'] in (servers or {}):
+        return {'ok': False, 'error': f'已存在同名 MCP（{e["name"]}），但与推荐项不同，请先处理同名项'}
+    args = list(e['args']) + ([str(HOME)] if e.get('dir_arg') else [])
+    res = _mcp_add({'name': e['name'], 'command': e['command'], 'args': args})
+    if res.get('ok'):
+        res['id'] = cid
+    return res
+
+
+# ---- 记忆 ----
+def _memory_dir():
+    d = MEMORY_DIR
+    if (d / 'MEMORY.md').is_file() or d.is_dir():
+        return d
+    for cand in PROJECTS.glob('*/memory'):
+        if (cand / 'MEMORY.md').is_file():
+            return cand
+    return d
+
+
+def _memory_index():
+    d = _memory_dir()
+    items = []
+    if d.is_dir():
+        for f in sorted(d.glob('*.md')):
+            if f.name == 'MEMORY.md':
+                continue
+            try:
+                st = f.stat()
+                text = f.read_text(encoding='utf-8', errors='ignore')[:5000]
+            except OSError:
+                continue
+            name, desc, typ = f.stem, '', ''
+            body = text
+            m = re.match(r'^---\s*\n(.*?)\n---\s*\n?(.*)$', text, re.S)
+            if m:
+                fm, body = m.group(1), m.group(2)
+                nm = re.search(r'^name:\s*(.+)$', fm, re.M)
+                ds = re.search(r'^description:\s*(.+)$', fm, re.M)
+                tp = re.search(r'type:\s*(\w+)', fm)
+                if nm:
+                    name = nm.group(1).strip().strip('"\'')
+                if ds:
+                    desc = ds.group(1).strip().strip('"\'')
+                if tp:
+                    typ = tp.group(1)
+            items.append({'file': f.name, 'name': name, 'description': desc, 'type': typ,
+                          'mtime': st.st_mtime, 'size': st.st_size, 'preview': body.strip()[:260]})
+    items.sort(key=lambda x: x['mtime'], reverse=True)
+    idx = ''
+    idxp = d / 'MEMORY.md'
+    if idxp.is_file():
+        idx = idxp.read_text(encoding='utf-8', errors='ignore')[:20000]
+    skills = _skills_index()
+    return {'dir': str(d), 'index': idx, 'items': items, 'count': len(items), 'skills': skills, 'skill_count': len(skills), 'ts': time.time()}
+
+
+def _memory_item(fname):
+    if not re.fullmatch(r'[A-Za-z0-9._-]+\.md', fname or '') or '..' in fname:
+        return {'error': 'bad name'}
+    f = _memory_dir() / fname
+    if not f.is_file():
+        return {'error': 'not found'}
+    try:
+        st = f.stat()
+        return {'file': fname, 'path': str(f), 'size': st.st_size, 'mtime': st.st_mtime,
+                'content': f.read_text(encoding='utf-8', errors='ignore')[:20000]}
+    except OSError as e:
+        return {'error': str(e)}
+
+
+# ---- 定时任务 ----
+def _extract_refs(text):
+    refs = []
+    for m in re.finditer(r'(?:~/|/Users/|/Desktop/|/tmp/|/private/tmp/)[^\s`"\'()（）,，。;；]+?\.(?:md|py|sh|json|txt)', text or ''):
+        raw = m.group(0).rstrip('.,;:')
+        ep = os.path.expanduser(raw)
+        if any(x['path'] == ep for x in refs):
+            continue
+        r = {'raw': raw, 'path': ep, 'exists': os.path.isfile(ep)}
+        if r['exists']:
+            try:
+                st = os.stat(ep)
+                r['size'] = st.st_size
+                r['mtime'] = st.st_mtime
+            except OSError:
+                pass
+        refs.append(r)
+    return refs
+
+
+def _skill_frontmatter(text):
+    name, desc = '', ''
+    m = re.match(r'^---\s*\n(.*?)\n---\s*\n?(.*)$', text or '', re.S)
+    body = text or ''
+    if m:
+        fm, body = m.group(1), m.group(2)
+        nm = re.search(r'^name:\s*(.+)$', fm, re.M)
+        ds = re.search(r'^description:\s*(.+)$', fm, re.M)
+        if nm:
+            name = nm.group(1).strip().strip('"\'')
+        if ds:
+            desc = ds.group(1).strip().strip('"\'')
+    return name, desc, body
+
+
+def _skills_index():
+    out = []
+    if SKILLS_DIR.is_dir():
+        for d in sorted(SKILLS_DIR.iterdir()):
+            f = d / 'SKILL.md'
+            if not (d.is_dir() and f.is_file()):
+                continue
+            try:
+                st = f.stat()
+                text = f.read_text(encoding='utf-8', errors='ignore')[:4000]
+            except OSError:
+                continue
+            nm, ds, body = _skill_frontmatter(text)
+            out.append({'name': nm or d.name, 'dir': d.name, 'description': ds,
+                        'preview': re.sub(r'\s+', ' ', body).strip()[:260],
+                        'mtime': st.st_mtime, 'size': st.st_size})
+    return out
+
+
+def _skill_item(name):
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', name or '') or '..' in name:
+        return {'error': 'bad name'}
+    f = SKILLS_DIR / name / 'SKILL.md'
+    if not f.is_file():
+        return {'error': 'not found'}
+    try:
+        st = f.stat()
+        return {'name': name, 'file': str(f), 'size': st.st_size, 'mtime': st.st_mtime,
+                'content': f.read_text(encoding='utf-8', errors='ignore')[:20000]}
+    except OSError as e:
+        return {'error': str(e)}
+
+
+# ---- 本视图定时任务（发给指定窗口）----
+CTASK_LOCK = threading.Lock()
+
+
+def _custom_tasks_load():
+    try:
+        d = json.loads(CUSTOM_TASKS.read_text(encoding='utf-8'))
+        return d.get('tasks', []) if isinstance(d, dict) else []
+    except Exception:
+        return []
+
+
+def _custom_tasks_save(tasks):
+    try:
+        CUSTOM_TASKS.parent.mkdir(parents=True, exist_ok=True)
+        CUSTOM_TASKS.write_text(json.dumps({'tasks': tasks}, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception:
+        pass
+
+
+def _cron_field_match(field, value, min_v, max_v):
+    field = str(field or '*').strip()
+    for part in field.split(','):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r'^(\*|\d+(?:-\d+)?)(?:/(\d+))?$', part)
+        if not m:
+            return False
+        step = int(m.group(2)) if m.group(2) else 1
+        base = m.group(1)
+        if base == '*':
+            lo, hi = min_v, max_v
+        elif '-' in base:
+            a, b = base.split('-', 1)
+            lo, hi = int(a), int(b)
+        else:
+            lo = hi = int(base)
+        if lo <= value <= hi and (value - lo) % step == 0:
+            return True
+    return False
+
+
+def _cron_valid(expr):
+    parts = str(expr or '').strip().split()
+    if len(parts) != 5:
+        return False
+    lims = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
+    for part, (lo, hi) in zip(parts, lims):
+        for tok in part.split(','):
+            if not re.fullmatch(r'(\*|\d+(?:-\d+)?)(?:/\d+)?', tok.strip()):
+                return False
+            try:
+                mm = re.match(r'^(\*|\d+(?:-\d+)?)(?:/(\d+))?$', tok.strip())
+                base = mm.group(1)
+                step = int(mm.group(2) or '1')
+                if step <= 0:
+                    return False
+                if base == '*':
+                    continue
+                if '-' in base:
+                    a, b = map(int, base.split('-'))
+                    if a < lo or b > hi or a > b:
+                        return False
+                else:
+                    v = int(base)
+                    if v < lo or v > hi:
+                        return False
+            except Exception:
+                return False
+    return True
+
+
+def _cron_match(expr, dt):
+    parts = str(expr or '').strip().split()
+    if len(parts) != 5:
+        return False
+    minute, hour, dom, month, dow = parts
+    wd = (dt.weekday() + 1) % 7          # 0=Sunday
+    dow_ok = _cron_field_match(dow.replace('7', '0'), wd, 0, 6) or (str(dow).strip() == '7')
+    return (_cron_field_match(minute, dt.minute, 0, 59)
+            and _cron_field_match(hour, dt.hour, 0, 23)
+            and _cron_field_match(dom, dt.day, 1, 31)
+            and _cron_field_match(month, dt.month, 1, 12)
+            and dow_ok)
+
+
+def _compose_task_text(task):
+    title = str(task.get('title') or '').strip()
+    desc = str(task.get('description') or '').strip()
+    res = str(task.get('resources') or '').strip()
+    parts = []
+    parts.append('【定时任务】' + (title or '未命名任务'))
+    parts.append('【任务描述】\n' + desc)
+    if res:
+        parts.append('【可用资源 / 环境】\n' + res)
+    return '\n\n'.join(parts)
+
+
+def _custom_task_create(d):
+    desc = str(d.get('description') or '').strip()
+    cron = str(d.get('cron') or '').strip()
+    sid = str(d.get('windowSessionId') or '').strip()
+    title = str(d.get('title') or '').strip()
+    res = str(d.get('resources') or '').strip()
+    if not desc:
+        return {'ok': False, 'error': '定时任务描述不能为空'}
+    if not cron:
+        return {'ok': False, 'error': '定时规则不能为空'}
+    if not _cron_valid(cron):
+        return {'ok': False, 'error': 'cron 格式应为 5 段：分 时 日 月 周'}
+    if not sid:
+        return {'ok': False, 'error': '必须选择一个执行窗口'}
+    pid = d.get('windowPid')
+    pid_s = str(pid) if pid not in (None, '') else ''
+    wins = list_windows().get('windows') or []
+    matches = [x for x in wins if x.get('sessionId') == sid and (not pid_s or str(x.get('pid')) == pid_s)]
+    if len(matches) > 1:
+        return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，请从左栏重新选择具体窗口'}
+    w = matches[0] if matches else None
+    if not w:
+        return {'ok': False, 'error': '所选窗口当前不在运行'}
+    task = {
+        'id': 'c' + uuid.uuid4().hex[:8], 'title': title or desc.split('\n')[0][:40],
+        'cron': cron, 'description': desc, 'resources': res,
+        'windowSessionId': sid, 'windowPid': w.get('pid'), 'windowLabel': w.get('label') or '',
+        'createdAt': time.time(), 'enabled': True,
+        'lastFiredAt': None, 'lastFiredKey': '', 'lastResult': None, 'lastError': None,
+    }
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        tasks.append(task)
+        _custom_tasks_save(tasks)
+    return {'ok': True, 'id': task['id'], 'composed': _compose_task_text(task)}
+
+
+def _custom_task_run(task_id):
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        t = next((x for x in tasks if x.get('id') == task_id), None)
+        if not t:
+            return {'ok': False, 'error': '任务不存在'}
+        text = _compose_task_text(t)
+        res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'))
+        t['lastFiredAt'] = time.time()
+        t['lastResult'] = 'ok' if res.get('ok') else 'error'
+        t['lastError'] = None if res.get('ok') else (res.get('error') or res.get('code'))
+        _custom_tasks_save(tasks)
+    out = {'ok': bool(res.get('ok')), 'via': res.get('via'), 'result': res}
+    if not res.get('ok'):
+        out['error'] = res.get('error') or res.get('code')
+    return out
+
+
+def _start_custom_scheduler():
+    def loop():
+        while True:
+            try:
+                now = datetime.now()
+                key = now.strftime('%Y%m%d%H%M')
+                tasks = _custom_tasks_load()
+                changed = False
+                for t in tasks:
+                    if not t.get('enabled', True):
+                        continue
+                    if t.get('lastFiredKey') == key:
+                        continue
+                    if int(t.get('createdAt') or 0) // 60 == int(time.time()) // 60:
+                        continue
+                    if _cron_match(t.get('cron') or '', now):
+                        text = _compose_task_text(t)
+                        res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'))
+                        t['lastFiredAt'] = time.time()
+                        t['lastFiredKey'] = key
+                        t['lastResult'] = 'ok' if res.get('ok') else 'error'
+                        t['lastError'] = None if res.get('ok') else (res.get('error') or res.get('code'))
+                        changed = True
+                if changed:
+                    with CTASK_LOCK:
+                        cur = _custom_tasks_load()
+                        by_id = {x.get('id'): x for x in cur}
+                        for t in tasks:
+                            if t.get('id') in by_id:
+                                by_id[t['id']].update({k: t.get(k) for k in ('lastFiredAt', 'lastFiredKey', 'lastResult', 'lastError')})
+                        _custom_tasks_save(list(by_id.values()))
+            except Exception:
+                pass
+            time.sleep(20)
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def _tasks_list():
+    tasks = []
+    try:
+        d = json.loads((HOME / '.claude' / 'scheduled_tasks.json').read_text(encoding='utf-8'))
+        tasks = d.get('tasks') or []
+    except Exception:
+        tasks = []
+    state = None
+    try:
+        state = json.loads((HOME / 'Desktop' / 'gpt_handoff' / '每日情报' / '.task_state.json').read_text(encoding='utf-8'))
+    except Exception:
+        pass
+    hooks = []
+    for h in ('task-due-guard.sh', 'longtask-schedule-guard.sh', 'preplan-remind.sh'):
+        p = HOOKS_DIR / h
+        hooks.append({'name': h, 'exists': p.is_file()})
+    out = []
+    for t in tasks:
+        prompt = t.get('prompt') or ''
+        out.append({
+            'id': t.get('id'), 'cron': t.get('cron'), 'recurring': bool(t.get('recurring')),
+            'prompt': prompt, 'lastFiredAt': t.get('lastFiredAt'),
+            'createdAt': t.get('createdAt'), 'createdInProject': t.get('createdInProject'),
+            'maxAgeMs': t.get('maxAgeMs'), 'refs': _extract_refs(prompt),
+        })
+    custom = []
+    wins = list_windows().get('windows') or []
+    live_sids = {w.get('sessionId') for w in wins if w.get('sessionId')}
+    for t in _custom_tasks_load():
+        it = dict(t)
+        it['composed'] = _compose_task_text(t)
+        it['window_alive'] = bool(t.get('windowSessionId') in live_sids or t.get('windowSessionId') in MANAGED)
+        custom.append(it)
+    return {'tasks': out, 'custom': custom, 'task_state': state, 'hooks': hooks, 'ts': time.time()}
+
+
+TASK_RUNS = {}
+
+
+def _run_task(task_id):
+    try:
+        d = json.loads((HOME / '.claude' / 'scheduled_tasks.json').read_text(encoding='utf-8'))
+        tasks = d.get('tasks') or []
+    except Exception:
+        tasks = []
+    task = next((t for t in tasks if t.get('id') == task_id), None)
+    if not task:
+        return {'ok': False, 'error': '任务不存在'}
+    prompt = task.get('prompt') or ''
+    if not prompt.strip():
+        return {'ok': False, 'error': '任务 prompt 为空'}
+    with MANAGED_LOCK:
+        prev = TASK_RUNS.get(task_id)
+        if prev and prev in MANAGED and MANAGED[prev]['proc'].poll() is None:
+            return {'ok': False, 'code': 'already_running', 'sessionId': prev,
+                    'error': '该任务已有运行中的实例'}
+        res = _spawn_managed(text=prompt, cwd=task.get('createdInProject') or str(HOME),
+                             name='定时-' + task_id)
+        if res.get('ok') and res.get('sessionId'):
+            TASK_RUNS[task_id] = res['sessionId']
+    return res
+
+
+def _read_doc(path):
+    if not path:
+        return {'error': 'missing path'}
+    ep = Path(os.path.expanduser(str(path))).resolve()
+    try:
+        ep.relative_to(HOME.resolve())
+    except Exception:
+        return {'error': '路径不在主目录内'}
+    if not ep.is_file():
+        return {'error': '文件不存在'}
+    try:
+        st = ep.stat()
+        if st.st_size > 2_000_000:
+            return {'error': '文件过大'}
+        return {'path': str(ep), 'name': ep.name, 'size': st.st_size, 'mtime': st.st_mtime,
+                'content': ep.read_text(encoding='utf-8', errors='ignore')[:20000]}
+    except Exception as e:
+        return {'error': str(e)}
+
+
+# ---- 决策/执行双层路由（复用 vendor/switchkit.py）----
+def _load_switchkit():
+    global SWITCHKIT
+    if SWITCHKIT is not None:
+        return SWITCHKIT
+    try:
+        spec = importlib.util.spec_from_file_location('view_switchkit', VENDOR / 'switchkit.py')
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        SWITCHKIT = m
+    except Exception:
+        SWITCHKIT = None
+    return SWITCHKIT
+
+
+def _start_switchkit_server():
+    m = _load_switchkit()
+    if not m:
+        return
+
+    class GuardedHandler(m.Handler):
+        def do_POST(self):
+            if not _origin_ok(self):
+                self.send_response(403)
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+                return
+            return super().do_POST()
+
+    def run():
+        try:
+            srv = ThreadingHTTPServer(('127.0.0.1', SWITCHKIT_PORT), GuardedHandler)
+            srv.daemon_threads = True
+            PROXY_STATE.update(ok=True, error='')
+            srv.serve_forever()
+        except OSError:
+            # 端口已被占用：只有确认是本工具 switchkit 的 /api/state 才允许复用
+            try:
+                import urllib.request
+                with urllib.request.urlopen(f'http://127.0.0.1:{SWITCHKIT_PORT}/api/state', timeout=1.5) as r:
+                    d = json.loads(r.read())
+                if isinstance(d, dict) and isinstance(d.get('dual'), dict):
+                    PROXY_STATE.update(ok=True, error='')
+                else:
+                    PROXY_STATE.update(ok=False, error=f'{SWITCHKIT_PORT} 被其他服务占用（非 switchkit）')
+            except Exception:
+                PROXY_STATE.update(ok=False, error=f'{SWITCHKIT_PORT} 被其他服务占用（无法确认是 switchkit）')
+        except Exception as e:
+            PROXY_STATE.update(ok=False, error=str(e)[:120])
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _current_channel_full():
+    """当前通道完整信息（含明文 token，仅服务端内部使用）：ccswitch-live → 环境变量 → 直通供应商。"""
+    out = {'model': '', 'base_url': '', 'token': '', 'source': ''}
+    try:
+        env = json.loads(LIVE_SETTINGS.read_text(encoding='utf-8')).get('env') or {}
+    except Exception:
+        env = {}
+    def pick(k):
+        return str(env.get(k) or '').strip()
+    model = pick('ANTHROPIC_MODEL')
+    base = pick('ANTHROPIC_BASE_URL')
+    tok = pick('ANTHROPIC_AUTH_TOKEN') or pick('ANTHROPIC_API_KEY')
+    src = 'ccswitch-live' if (model and base and tok) else ''
+    if not (model and base and tok):
+        em = str(os.environ.get('ANTHROPIC_MODEL') or '').strip()
+        eb = str(os.environ.get('ANTHROPIC_BASE_URL') or '').strip()
+        et = str(os.environ.get('ANTHROPIC_AUTH_TOKEN') or os.environ.get('ANTHROPIC_API_KEY') or '').strip()
+        if em:
+            model = model or em
+        if eb:
+            base = base or eb
+        if et:
+            tok = tok or et
+        if (em or eb) and not src:
+            src = 'env'
+    if not (model and base and tok):
+        try:
+            data = _direct_store()
+            provs = [x for x in (data.get('providers') or []) if x.get('base_url') and x.get('model')]
+            cand = None
+            for x in provs:
+                if x.get('api_key') and base and str(x.get('base_url') or '').rstrip('/') == base.rstrip('/'):
+                    cand = x
+                    break
+            if cand is None:
+                for x in provs:
+                    if x.get('api_key'):
+                        cand = x
+                        break
+            if cand:
+                model = model or str(cand.get('model') or '')
+                base = base or str(cand.get('base_url') or '')
+                tok = tok or str(cand.get('api_key') or '')
+                src = src or ('provider:' + str(cand.get('name') or ''))
+        except Exception:
+            pass
+    out.update(model=model, base_url=base, token=tok, source=src)
+    return out
+
+
+def _channel_info():
+    """当前通道的展示用脱敏信息（ccswitch-live → 环境变量 → 直通供应商）。"""
+    p = LIVE_SETTINGS
+    full = _current_channel_full()
+    out = {'model': full['model'], 'base_url': full['base_url'], 'source': full['source'],
+           'models': [], 'token_masked': _mask_secret(full['token']), 'exists': p.is_file(),
+           'source_file': str(p)}
+    vals = []
+    env = {}
+    try:
+        env = json.loads(p.read_text(encoding='utf-8')).get('env') or {}
+    except Exception:
+        pass
+    for k in ('ANTHROPIC_MODEL', 'ANTHROPIC_DEFAULT_FABLE_MODEL', 'ANTHROPIC_DEFAULT_OPUS_MODEL',
+              'ANTHROPIC_DEFAULT_SONNET_MODEL', 'ANTHROPIC_DEFAULT_HAIKU_MODEL'):
+        v = env.get(k)
+        if v and v not in vals:
+            vals.append(v)
+    if not vals and out['model']:
+        vals = [out['model']]
+    out['models'] = vals
+    return out
+
+
+def _route_state():
+    m = _load_switchkit()
+    out = {'ok': bool(m), 'proxy_url': f'http://127.0.0.1:{SWITCHKIT_PORT}/v1',
+           'proxy_root': f'http://127.0.0.1:{SWITCHKIT_PORT}',
+           'decision': {}, 'execution': {}, 'proxy_mode': 'split',
+           'datalist': [], 'rules': [], 'log': [], 'channel': _channel_info(),
+           'router_default': bool(_read_prefs().get('router_default')),
+           'injected': bool(_read_prefs().get('mechanism_injected')),
+           'proxy_ok': _proxy_ok(), 'proxy_error': PROXY_STATE.get('error') or ''}
+    if not m:
+        out['error'] = 'switchkit 模块加载失败'
+        return out
+    def _mask(cfg):
+        cfg = dict(cfg or {})
+        k = str(cfg.get('key_file') or '')
+        cfg['key_file_set'] = bool(k)
+        cfg['key_file_masked'] = ((k[:4] + '…' + k[-4:]) if len(k) > 10 else ('***' if k else ''))
+        cfg.pop('key_file', None)
+        return cfg
+    try:
+        dual = m.load_dual()
+        out['decision'] = _mask(dual.get('decision'))
+        out['execution'] = _mask(dual.get('execution'))
+        out['proxy_mode'] = dual.get('proxy_mode') or 'split'
+    except Exception as e:
+        out['error'] = str(e)
+    models = []
+    try:
+        prof = json.loads((m.CFG / 'profiles.json').read_text(encoding='utf-8'))
+        for v in (prof.values() if isinstance(prof, dict) else []):
+            for x in (v.get('models') or []) if isinstance(v, dict) else []:
+                if x not in models:
+                    models.append(x)
+    except Exception:
+        pass
+    for lay in ('decision', 'execution'):
+        mm = out[lay].get('model') if isinstance(out[lay], dict) else ''
+        if mm and mm not in models:
+            models.append(mm)
+    ch = out.get('channel') or {}
+    for mm in ([ch.get('model')] + list(ch.get('models') or [])):
+        if not mm:
+            continue
+        for cand in (mm, re.sub(r'\[[^\]]*\]$', '', str(mm))):
+            if cand and cand not in models:
+                models.append(cand)
+    out['datalist'] = models
+    try:
+        rec = json.loads((m.CFG / 'routes.json').read_text(encoding='utf-8'))
+        rows = rec.get('rows') or []
+        out['rules'] = [{'key': r.get('key'), 'choice': r.get('choice'), 'gain': r.get('gain'),
+                         'enabled': bool(r.get('enabled', True)), 'fresh': bool(m._score_fresh(r))} for r in rows]
+    except Exception:
+        pass
+    try:
+        rows = m.read_jsonl(m.DLOG, 12)
+        out['log'] = list(reversed(rows[-12:]))
+    except Exception:
+        pass
+    return out
+
+
+def _route_save(payload):
+    m = _load_switchkit()
+    if not m:
+        return {'ok': False, 'error': 'switchkit 不可用'}
+    try:
+        cur = m.load_dual()
+        for lay in ('decision', 'execution'):
+            src = payload.get(lay) or {}
+            dst = cur.setdefault(lay, {})
+            for k in ('model', 'base_url'):
+                if k in src:
+                    dst[k] = str(src.get(k) or '').strip()
+            if src.get('key_file'):
+                dst['key_file'] = str(src.get('key_file') or '').strip()
+        pm = payload.get('proxy_mode')
+        if pm in ('split', 'decision', 'execution'):
+            cur['proxy_mode'] = pm
+        try:
+            m.CFG.mkdir(parents=True, exist_ok=True)
+            if m.DUAL.is_file():
+                shutil.copy2(str(m.DUAL), str(m.DUAL) + '.bak-' + time.strftime('%Y%m%d-%H%M%S'))
+        except Exception:
+            pass
+        m.save_dual(cur)
+        return {'ok': True}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
+# ---- 直通供应商（CC Switch 风格列表 + 编辑）----
+def _mask_secret(k):
+    k = str(k or '')
+    if not k:
+        return ''
+    return (k[:4] + '…' + k[-4:]) if len(k) > 10 else '***'
+
+
+def _read_prefs():
+    try:
+        return json.loads(PREFS_CFG.read_text(encoding='utf-8'))
+    except Exception:
+        return {}
+
+
+def _write_prefs(d):
+    try:
+        PREFS_CFG.parent.mkdir(parents=True, exist_ok=True)
+        PREFS_CFG.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception:
+        pass
+
+
+def _ccswitch_import():
+    """从 CC Switch SQLite（只读）导入 claude 供应商。"""
+    out = []
+    if not CCSWITCH_DB.is_file():
+        return out
+    try:
+        con = sqlite3.connect('file:' + str(CCSWITCH_DB) + '?mode=ro', uri=True)
+        con.row_factory = sqlite3.Row
+        rows = con.execute("SELECT id,name,website_url,notes,settings_config FROM providers WHERE app_type='claude' ORDER BY sort_index, created_at").fetchall()
+        con.close()
+    except Exception:
+        return out
+    for r in rows:
+        name = str(r['name'] or '').strip()
+        if not name or name.startswith('⚠'):
+            continue
+        try:
+            sc = json.loads(r['settings_config'] or '{}')
+        except Exception:
+            continue
+        env = sc.get('env') or {}
+        base = str(env.get('ANTHROPIC_BASE_URL') or '').strip()
+        key = str(env.get('ANTHROPIC_AUTH_TOKEN') or env.get('ANTHROPIC_API_KEY') or '').strip()
+        if not base and name != 'Claude Official':
+            continue
+        if name == 'Claude Official' and not base:
+            base = 'https://api.anthropic.com'
+        main = str(env.get('ANTHROPIC_MODEL') or sc.get('model') or '').strip()
+        roles = {
+            'sonnet': str(env.get('ANTHROPIC_DEFAULT_SONNET_MODEL') or main),
+            'opus': str(env.get('ANTHROPIC_DEFAULT_OPUS_MODEL') or main),
+            'fable': str(env.get('ANTHROPIC_DEFAULT_FABLE_MODEL') or main),
+            'haiku': str(env.get('ANTHROPIC_DEFAULT_HAIKU_MODEL') or main),
+            'subagent': str(env.get('CLAUDE_CODE_SUBAGENT_MODEL') or main),
+        }
+        role_1m = {rk: ('[1m]' in str(rv).lower()) for rk, rv in roles.items()}
+        out.append({
+            'id': str(r['id']), 'name': name, 'note': str(r['notes'] or ''),
+            'website': str(r['website_url'] or ''), 'base_url': base, 'api_key': key,
+            'model': main, 'role_models': roles, 'role_1m': role_1m,
+            'support_1m': bool(env.get('CLAUDE_CODE_MAX_CONTEXT_TOKENS') or '[1m]' in main.lower()),
+            'source': 'cc-switch',
+        })
+    return out
+
+
+def _live_env():
+    try:
+        s = json.loads(LIVE_SETTINGS.read_text(encoding='utf-8'))
+        return s, (s.get('env') or {})
+    except Exception:
+        return {}, {}
+
+
+def _direct_store():
+    data = None
+    if DIRECT_CFG.is_file():
+        try:
+            data = json.loads(DIRECT_CFG.read_text(encoding='utf-8'))
+        except Exception:
+            data = None
+    if not isinstance(data, dict) or not isinstance(data.get('providers'), list) or not data.get('providers'):
+        provs = _ccswitch_import()
+        if not provs:
+            _, env = _live_env()
+            if env.get('ANTHROPIC_MODEL'):
+                main = str(env.get('ANTHROPIC_MODEL'))
+                provs = [{
+                    'id': 'current', 'name': '当前通道', 'note': '', 'website': '',
+                    'base_url': str(env.get('ANTHROPIC_BASE_URL') or ''),
+                    'api_key': str(env.get('ANTHROPIC_AUTH_TOKEN') or env.get('ANTHROPIC_API_KEY') or ''),
+                    'model': main,
+                    'role_models': {
+                        'sonnet': str(env.get('ANTHROPIC_DEFAULT_SONNET_MODEL') or main),
+                        'opus': str(env.get('ANTHROPIC_DEFAULT_OPUS_MODEL') or main),
+                        'fable': str(env.get('ANTHROPIC_DEFAULT_FABLE_MODEL') or main),
+                        'haiku': str(env.get('ANTHROPIC_DEFAULT_HAIKU_MODEL') or main),
+                        'subagent': str(env.get('CLAUDE_CODE_SUBAGENT_MODEL') or main),
+                    },
+                    'support_1m': True, 'source': 'live',
+                }]
+        data = {'providers': provs}
+        try:
+            DIRECT_CFG.parent.mkdir(parents=True, exist_ok=True)
+            DIRECT_CFG.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        except Exception:
+            pass
+    return data
+
+
+def _providers_state():
+    data = _direct_store()
+    _, env = _live_env()
+    live_base = str(env.get('ANTHROPIC_BASE_URL') or '').rstrip('/')
+    live_model = str(env.get('ANTHROPIC_MODEL') or '')
+    live_key = str(env.get('ANTHROPIC_AUTH_TOKEN') or env.get('ANTHROPIC_API_KEY') or '')
+    out = []
+    active_id = None
+    for p in data.get('providers', []):
+        k = str(p.get('api_key') or '')
+        active = bool(live_base and str(p.get('base_url') or '').rstrip('/') == live_base and k and k == live_key and str(p.get('model') or '') == live_model)
+        if active:
+            active_id = p.get('id')
+        out.append({
+            'id': p.get('id'), 'name': p.get('name') or '', 'note': p.get('note') or '',
+            'website': p.get('website') or '', 'base_url': p.get('base_url') or '',
+            'key_set': bool(k), 'key_masked': _mask_secret(k),
+            'model': p.get('model') or '', 'role_models': p.get('role_models') or {},
+            'role_1m': p.get('role_1m') or {},
+            'support_1m': bool(p.get('support_1m')), 'source': p.get('source') or 'local',
+            'active': active,
+        })
+    return {'providers': out, 'active_id': active_id, 'live': {'base_url': live_base, 'model': live_model, 'key_masked': _mask_secret(live_key)}, 'ts': time.time()}
+
+
+def _provider_models(payload):
+    """查询某个供应商 API 的可用模型列表（/v1/models）。"""
+    import ssl
+    import urllib.request
+    pid = str(payload.get('id') or '')
+    if not pid and not str(payload.get('base_url') or '').strip():
+        try:
+            pid = str(_providers_state().get('active_id') or '')
+        except Exception:
+            pid = ''
+    p = None
+    if pid:
+        data = _direct_store()
+        p = next((x for x in (data.get('providers') or []) if x.get('id') == pid), None)
+    base = str(payload.get('base_url') or (p or {}).get('base_url') or '').strip().rstrip('/')
+    key = str(payload.get('api_key') or (p or {}).get('api_key') or '').strip()
+    if not base or not key:
+        try:
+            ch = _current_channel_full()
+            base = base or str(ch.get('base_url') or '').strip().rstrip('/')
+            key = key or str(ch.get('token') or '').strip()
+        except Exception:
+            pass
+    if not base:
+        return {'ok': False, 'error': '请求地址为空'}
+    if not key:
+        return {'ok': False, 'error': '缺少 API Key'}
+    prov_name = str((p or {}).get('name') or '')
+    bases = [base]
+    if base.endswith('/anthropic'):
+        bases.append(base[:-len('/anthropic')].rstrip('/'))
+    urls = []
+    for b in bases:
+        if not b:
+            continue
+        u1 = b + ('/models' if b.endswith('/v1') else '/v1/models')
+        if u1 not in urls:
+            urls.append(u1)
+        if not b.endswith('/v1'):
+            u2 = b + '/models'
+            if u2 not in urls:
+                urls.append(u2)
+    last = ''
+    for url in urls:
+        for hdr in ({'Authorization': 'Bearer ' + key}, {'x-api-key': key, 'anthropic-version': '2023-06-01'}):
+            try:
+                req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-local-view', **hdr})
+                ctx = ssl.create_default_context()
+                try:
+                    import certifi
+                    ctx = ssl.create_default_context(cafile=certifi.where())
+                except Exception:
+                    pass
+                with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
+                    d = json.loads(r.read())
+                arr = d.get('data') or d.get('models') or (d if isinstance(d, list) else [])
+                ids = []
+                for x in arr:
+                    if isinstance(x, dict):
+                        mid = x.get('id') or x.get('name') or x.get('model')
+                    else:
+                        mid = str(x)
+                    if mid and mid not in ids:
+                        ids.append(str(mid))
+                if ids:
+                    ids.sort()
+                    return {'ok': True, 'models': ids, 'count': len(ids), 'provider_id': pid or '',
+                            'provider_name': prov_name, 'base_url': base}
+                last = '响应里没有模型列表'
+            except Exception as e:
+                last = str(e)[:120]
+    return {'ok': False, 'error': last or '获取模型列表失败'}
+
+
+def _provider_save(payload):
+    data = _direct_store()
+    provs = data.get('providers') or []
+    pid = str(payload.get('id') or '').strip() or ('p' + uuid.uuid4().hex[:8])
+    cur = next((x for x in provs if x.get('id') == pid), None)
+    if cur is None:
+        cur = {'id': pid, 'api_key': '', 'source': 'local'}
+        provs.append(cur)
+    for k in ('name', 'note', 'website', 'base_url', 'model'):
+        if k in payload:
+            cur[k] = str(payload.get(k) or '').strip()
+    if payload.get('api_key'):
+        cur['api_key'] = str(payload.get('api_key')).strip()
+    if isinstance(payload.get('role_models'), dict):
+        r = cur.get('role_models') or {}
+        for rk in ('sonnet', 'opus', 'fable', 'haiku', 'subagent'):
+            v = str(payload['role_models'].get(rk) or '').strip()
+            r[rk] = v
+        cur['role_models'] = r
+    if isinstance(payload.get('role_1m'), dict):
+        r1 = cur.get('role_1m') or {}
+        for rk in ('sonnet', 'opus', 'fable', 'haiku', 'subagent'):
+            if rk in payload['role_1m']:
+                r1[rk] = bool(payload['role_1m'].get(rk))
+        cur['role_1m'] = r1
+    if 'support_1m' in payload:
+        cur['support_1m'] = bool(payload.get('support_1m'))
+    if not cur.get('name'):
+        return {'ok': False, 'error': '名称不能为空'}
+    try:
+        data['providers'] = provs
+        DIRECT_CFG.parent.mkdir(parents=True, exist_ok=True)
+        DIRECT_CFG.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        try:
+            os.chmod(DIRECT_CFG, 0o600)
+        except Exception:
+            pass
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+    return {'ok': True, 'id': pid}
+
+
+def _provider_apply(pid):
+    data = _direct_store()
+    p = next((x for x in (data.get('providers') or []) if x.get('id') == pid), None)
+    if not p:
+        return {'ok': False, 'error': '供应商不存在'}
+    if not p.get('base_url'):
+        return {'ok': False, 'error': '请求地址为空'}
+    try:
+        live, env = _live_env()
+        if not isinstance(live, dict):
+            live = {}
+        use_ccswitch = LIVE_SETTINGS.parent.is_dir()
+        target_file = LIVE_SETTINGS if use_ccswitch else SETTINGS_PATH
+        if not use_ccswitch:
+            try:
+                live = json.loads(SETTINGS_PATH.read_text(encoding='utf-8')) if SETTINGS_PATH.is_file() else {}
+            except Exception:
+                live = {}
+            env = dict(live.get('env') or {})
+        backup = ''
+        try:
+            bdir = HOME / '.claude' / f'snapshot-{time.strftime("%Y%m%d-%H%M%S")}-provider-apply'
+            bdir.mkdir(parents=True, exist_ok=True)
+            if target_file.is_file():
+                shutil.copy2(str(target_file), str(bdir / 'settings.json'))
+                backup = str(bdir / 'settings.json')
+        except Exception:
+            pass
+        env = dict(env)
+        main = str(p.get('model') or '')
+        roles = p.get('role_models') or {}
+        any_1m = bool(p.get('support_1m')) or any((p.get('role_1m') or {}).values())
+
+        def _with1m(v):
+            v = str(v or '').strip()
+            if not v:
+                return v
+            if any_1m:
+                return v if re.search(r'\[1m\]$', v, re.I) else v + '[1M]'
+            return re.sub(r'\[1m\]$', '', v, flags=re.I)
+        env['ANTHROPIC_BASE_URL'] = str(p.get('base_url') or '').strip()
+        if p.get('api_key'):
+            env['ANTHROPIC_AUTH_TOKEN'] = str(p.get('api_key'))
+            if env.get('ANTHROPIC_API_KEY'):
+                env['ANTHROPIC_API_KEY'] = str(p.get('api_key'))
+        if main:
+            mainv = _with1m(main)
+            env['ANTHROPIC_MODEL'] = mainv
+            live['model'] = mainv
+        for rk, envk in (('sonnet', 'ANTHROPIC_DEFAULT_SONNET_MODEL'), ('opus', 'ANTHROPIC_DEFAULT_OPUS_MODEL'),
+                         ('fable', 'ANTHROPIC_DEFAULT_FABLE_MODEL'), ('haiku', 'ANTHROPIC_DEFAULT_HAIKU_MODEL'),
+                         ('subagent', 'CLAUDE_CODE_SUBAGENT_MODEL')):
+            if roles.get(rk):
+                env[envk] = _with1m(roles[rk])
+        if any_1m:
+            env['CLAUDE_CODE_MAX_CONTEXT_TOKENS'] = '1000000'
+        live['env'] = env
+        target_file.parent.mkdir(parents=True, exist_ok=True)
+        target_file.write_text(json.dumps(live, ensure_ascii=False, indent=2), encoding='utf-8')
+        try:
+            import os as _os
+            _os.chmod(target_file, 0o600)
+        except Exception:
+            pass
+        return {'ok': True, 'id': pid, 'name': p.get('name'), 'backup': backup, 'target': str(target_file),
+                'note': '新开窗口生效，已开窗口不变'}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
+def _provider_test(payload):
+    """用最小请求测试供应商连通性（Anthropic Messages 格式）。"""
+    import ssl
+    import urllib.request
+    pid = str(payload.get('id') or '')
+    data = _direct_store()
+    p = next((x for x in (data.get('providers') or []) if x.get('id') == pid), None)
+    if not p:
+        return {'ok': False, 'error': '供应商不存在'}
+    base = str(p.get('base_url') or '').rstrip('/')
+    if not base:
+        return {'ok': False, 'error': '请求地址为空'}
+    key = str(p.get('api_key') or '')
+    if not key:
+        return {'ok': False, 'error': '未配置 API Key'}
+    model = re.sub(r'\[[^\]]*\]$', '', str(p.get('model') or '').strip())
+    if not model:
+        return {'ok': False, 'error': '未配置模型'}
+    url = base + ('/messages' if base.endswith('/v1') else '/v1/messages')
+    body = json.dumps({'model': model, 'max_tokens': 8, 'messages': [{'role': 'user', 'content': '只回复OK'}]}).encode()
+    req = urllib.request.Request(url, data=body, headers={
+        'content-type': 'application/json', 'x-api-key': key,
+        'anthropic-version': '2023-06-01', 'authorization': 'Bearer ' + key,
+    })
+    t0 = time.time()
+    try:
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            pass
+        with urllib.request.urlopen(req, timeout=30, context=ctx) as r:
+            d = json.loads(r.read())
+        txt = ''
+        for b in (d.get('content') or []):
+            if isinstance(b, dict) and b.get('type') == 'text':
+                txt = b.get('text') or ''
+                break
+        return {'ok': True, 'ms': int((time.time() - t0) * 1000), 'text': txt[:40], 'model': d.get('model') or model}
+    except Exception as e:
+        body = ''
+        code = getattr(e, 'code', None)
+        try:
+            body = e.read().decode('utf-8', 'ignore')[:200]
+        except Exception:
+            pass
+        return {'ok': False, 'ms': int((time.time() - t0) * 1000), 'error': str(e)[:120], 'status': code, 'detail': body}
+
+
+MECH_DIR = HOME / '.config' / 'claude-local-view' / 'mechanism'
+
+
+def _diagnostics():
+    items = []
+    try:
+        claude_ok = bool(CLAUDE_BIN and (os.path.isfile(CLAUDE_BIN) or shutil.which(CLAUDE_BIN)))
+    except Exception:
+        claude_ok = False
+    items.append({'key': 'cli', 'ok': claude_ok, 'label': 'Claude CLI',
+                  'detail': CLAUDE_BIN if claude_ok else '未找到 claude（请先安装 Claude Code CLI）'})
+    ch = _current_channel_full()
+    items.append({'key': 'provider', 'ok': bool(ch.get('model') and ch.get('base_url')), 'label': '供应商',
+                  'detail': ((ch.get('source') or '') + ' · ' + (ch.get('model') or '未配置')).strip(' ·')})
+    proxy_ok = bool(PROXY_STATE.get('ok'))
+    proxy_detail = (f'{SWITCHKIT_PORT} 在线' if proxy_ok else (PROXY_STATE.get('error') or f'{SWITCHKIT_PORT} 离线（需本软件运行）'))
+    items.append({'key': 'proxy', 'ok': proxy_ok, 'label': '路由代理', 'detail': proxy_detail})
+    inj = bool(_read_prefs().get('mechanism_injected'))
+    items.append({'key': 'inject', 'ok': inj, 'label': '双层机制',
+                  'detail': '已注入' if inj else '未注入（可在路由页一键注入）'})
+    try:
+        cfgdir = HOME / '.config' / 'claude-local-view'
+        cfgdir.mkdir(parents=True, exist_ok=True)
+        writable = os.access(cfgdir, os.W_OK)
+    except Exception:
+        writable = False
+    items.append({'key': 'storage', 'ok': writable, 'label': '配置目录', 'detail': str(HOME / '.config' / 'claude-local-view')})
+    hooks_info = {'total': 0, 'ok': 0, 'items': []}
+    try:
+        hs = json.loads(HOME.joinpath('.claude', 'settings.json').read_text(encoding='utf-8')).get('hooks') or {}
+        for ev, arr in hs.items():
+            for grp in arr or []:
+                for h in (grp.get('hooks') or []):
+                    sp = _parse_cmd_script(h.get('command', ''))
+                    ok = bool(sp and os.path.isfile(sp))
+                    hooks_info['total'] += 1
+                    if ok:
+                        hooks_info['ok'] += 1
+                    hooks_info['items'].append({'event': ev, 'script': os.path.basename(sp) if sp else (h.get('command') or '')[:60], 'ok': ok})
+    except Exception:
+        pass
+    return {'items': items, 'hooks': hooks_info, 'skip_perms_default': _default_skip_perms(),
+            'ok': all(i['ok'] for i in items if i['key'] in ('cli', 'provider')), 'ts': time.time()}
+
+
+def _undo_inject():
+    pf = _read_prefs()
+    pf['router_default'] = False
+    pf['mechanism_injected'] = False
+    pf.pop('injected_at', None)
+    _write_prefs(pf)
+    return {'ok': True, 'router_default': False, 'injected': False}
+
+
+def _inject_route():
+    """一键注入：把决策/执行双层机制的配置、提示词与说明写入本机（不动全局 CLAUDE.md）。"""
+    ch = _current_channel_full()
+    if not (ch.get('model') and ch.get('base_url')):
+        return {'ok': False, 'error': '未找到当前通道配置：请先在「直通」里选择或新增一个供应商（含模型 / 请求地址 / API Key）'}
+    r = _sync_route_channel()
+    if not r.get('ok'):
+        return r
+    m = _load_switchkit()
+    if not m:
+        return {'ok': False, 'error': 'switchkit 不可用'}
+    try:
+        cur = m.load_dual()
+        cur['proxy_mode'] = 'split'
+        m.save_dual(cur)
+    except Exception:
+        pass
+    pf = _read_prefs()
+    pf['router_default'] = True
+    pf['mechanism_injected'] = True
+    pf['injected_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
+    _write_prefs(pf)
+    wrote = []
+    try:
+        MECH_DIR.mkdir(parents=True, exist_ok=True)
+        decide = getattr(m, 'DECIDE_SYS', '') or ('你是决策层：先想后写。输出结构化执行规格，分四块：【目标】一句话；【前置】需要什么；【步骤】编号列出每步一句；【验收】怎么算完成。不写成品正文，≤200 字。')
+        execute = getattr(m, 'EXEC_SYS', '') or '你是执行层：严格按给定规格完成任务，不改规格、不自由发挥。直接输出成品。'
+        files = {
+            '决策层提示词.md': '# 决策层提示词\n\n' + decide + '\n',
+            '执行层提示词.md': '# 执行层提示词\n\n' + execute + '\n',
+            '机制说明.md': (
+                '# 角色分离 / 执行机制（由 Claude Code 本地视图注入）\n\n'
+                '- 决策层：先产出结构化执行规格（目标 / 前置 / 步骤 / 验收，≤200 字）。\n'
+                '- 执行层：严格按规格完成任务，不自由发挥。\n'
+                '- 分流：本地视图内置路由代理（http://127.0.0.1:8787）识别任务类型并按处理规则决定走「双层分工」或「沿用原方式」。\n'
+                '- 生效条件：必须保持本软件运行（代理在软件进程内）；新建窗口勾选/默认「经双层路由」，或把工具 base_url 指向代理。\n'
+                '- 已写入：双层路由配置（决策层/执行层模型与端点）、本说明与两份提示词；未修改你的全局 CLAUDE.md。\n'
+            ),
+            'config.json': json.dumps({
+                'injected_at': pf['injected_at'], 'model': r.get('model'), 'base_url': r.get('base_url'),
+                'proxy_url': f'http://127.0.0.1:{SWITCHKIT_PORT}/v1', 'proxy_mode': 'split', 'router_default': True,
+            }, ensure_ascii=False, indent=2),
+        }
+        for name, content in files.items():
+            fp = MECH_DIR / name
+            fp.write_text(content, encoding='utf-8')
+            wrote.append(str(fp))
+    except Exception as e:
+        return {'ok': False, 'error': f'写机制文件失败: {e}'}
+    return {'ok': True, 'model': r.get('model'), 'base_url': r.get('base_url'),
+            'proxy_url': f'http://127.0.0.1:{SWITCHKIT_PORT}/v1', 'router_default': True,
+            'wrote': wrote,
+            'steps': ['读取当前通道模型与 API', '写入决策层 / 执行层配置', '开启双层分工 + 新窗口默认经双层路由', '写入机制说明与两份提示词'],
+            'note': '已注入：决策层/执行层配置、机制说明与提示词已就绪；请保持本软件运行以提供路由分流'}
+
+
+def _sync_route_channel():
+    """把当前通道的模型/端点/key 填入决策层与执行层（写前备份 dual.json）。"""
+    ch = _current_channel_full()
+    m = _load_switchkit()
+    if not ch.get('model'):
+        return {'ok': False, 'error': '未找到当前通道模型：请先在「直通」里选择或新增供应商'}
+    if not m:
+        return {'ok': False, 'error': 'switchkit 不可用'}
+    model = re.sub(r'\[[^\]]*\]$', '', str(ch.get('model')).strip())
+    base = str(ch.get('base_url') or '').rstrip('/')
+    if base and not re.search(r'/v\d+$', base):
+        base = base + '/v1'
+    tok = str(ch.get('token') or '')
+    try:
+        cur = m.load_dual()
+        for lay in ('decision', 'execution'):
+            dst = cur.setdefault(lay, {})
+            dst['model'] = model
+            dst['base_url'] = base
+            if tok:
+                dst['key_file'] = tok
+        try:
+            m.CFG.mkdir(parents=True, exist_ok=True)
+            if m.DUAL.is_file():
+                shutil.copy2(str(m.DUAL), str(m.DUAL) + '.bak-' + time.strftime('%Y%m%d-%H%M%S'))
+        except Exception:
+            pass
+        m.save_dual(cur)
+        try: os.chmod(m.DUAL, 0o600)
+        except Exception: pass
+        return {'ok': True, 'model': model, 'base_url': base, 'key_saved': bool(tok)}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
+def _http_list_models(base, key):
+    import ssl
+    import urllib.request
+    base = str(base or '').strip().rstrip('/')
+    key = str(key or '').strip()
+    if not base:
+        return {'ok': False, 'error': 'API 地址为空'}
+    if not key:
+        return {'ok': False, 'error': '缺少 API Key'}
+    urls = [base + ('/models' if base.endswith('/v1') else '/v1/models')]
+    if not base.endswith('/v1'):
+        urls.append(base + '/models')
+    last = ''
+    for url in urls:
+        for hdr in ({'Authorization': 'Bearer ' + key}, {'x-api-key': key, 'anthropic-version': '2023-06-01'}):
+            try:
+                req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-local-view', **hdr})
+                ctx = ssl.create_default_context()
+                try:
+                    import certifi
+                    ctx = ssl.create_default_context(cafile=certifi.where())
+                except Exception:
+                    pass
+                with urllib.request.urlopen(req, timeout=20, context=ctx) as r:
+                    d = json.loads(r.read())
+                arr = d.get('data') or d.get('models') or (d if isinstance(d, list) else [])
+                ids = []
+                for x in arr:
+                    mid = (x.get('id') or x.get('name') or x.get('model')) if isinstance(x, dict) else str(x)
+                    if mid and str(mid) not in ids:
+                        ids.append(str(mid))
+                if ids:
+                    ids.sort()
+                    return {'ok': True, 'models': ids, 'count': len(ids)}
+                last = '响应里没有模型列表'
+            except Exception as e:
+                last = str(e)[:120]
+    return {'ok': False, 'error': last or '获取模型列表失败'}
+
+
+def _route_layer_models(payload):
+    layer = str(payload.get('layer') or 'decision')
+    if layer not in ('decision', 'execution'):
+        return {'ok': False, 'error': 'bad layer'}
+    m = _load_switchkit()
+    cur = {}
+    if m:
+        try:
+            cur = m.load_dual().get(layer) or {}
+        except Exception:
+            cur = {}
+    base = str(payload.get('base_url') or cur.get('base_url') or '').strip()
+    key = str(payload.get('api_key') or '').strip()
+    if not key and m and cur.get('key_file'):
+        try:
+            key = m.read_key(cur.get('key_file')) or ''
+        except Exception:
+            key = ''
+    return _http_list_models(base, key)
+
+
+def _route_ping(layer):
+    m = _load_switchkit()
+    if not m:
+        return {'ok': False, 'error': 'switchkit 不可用'}
+    if layer not in ('decision', 'execution'):
+        return {'ok': False, 'error': 'bad layer'}
+    try:
+        cfg = m.load_dual().get(layer, {})
+        r = m.call_layer(layer, cfg, '', '只回复两个字：通了', 'PING')
+        return {'ok': not r.get('error'), 'layer': layer, 'model': cfg.get('model', ''),
+                'content': (r.get('content') or '')[:200], 'error': r.get('error'), 'sec': r.get('sec')}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
+def _origin_ok(handler):
+    """写接口防跨站：Host 必须是本机回环；带 Origin 时也必须是本机回环。"""
+    try:
+        host = (handler.headers.get('Host') or '').lower()
+        if not (host.startswith('127.0.0.1') or host.startswith('localhost') or host.startswith('[::1]')):
+            return False
+        origin = handler.headers.get('Origin')
+        if origin and not (origin.startswith('http://127.0.0.1') or origin.startswith('http://localhost') or origin.startswith('http://[::1]')):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _llm_anthropic_call(messages, max_tokens=1200, timeout=60):
+    import ssl
+    import urllib.request
+    env = {}
+    try:
+        env = (json.loads(LIVE_SETTINGS.read_text(encoding='utf-8')).get('env') or {})
+    except Exception:
+        pass
+    ch = _channel_info()
+    base = str(env.get('ANTHROPIC_BASE_URL') or ch.get('base_url') or '').rstrip('/')
+    key = str(env.get('ANTHROPIC_AUTH_TOKEN') or env.get('ANTHROPIC_API_KEY') or '')
+    model = re.sub(r'\[[^\]]*\]$', '', str(env.get('ANTHROPIC_MODEL') or ch.get('model') or '').strip())
+    if not (base and key and model):
+        return {'ok': False, 'error': '当前通道缺少 API 配置'}
+    url = base + ('/messages' if base.endswith('/v1') else '/v1/messages')
+    body = json.dumps({'model': model, 'max_tokens': max_tokens, 'messages': messages,
+                       'system': '你是 Claude Code 会话接续助手。'}, ensure_ascii=False).encode()
+    req = urllib.request.Request(url, data=body, headers={
+        'content-type': 'application/json', 'x-api-key': key,
+        'anthropic-version': '2023-06-01', 'authorization': 'Bearer ' + key})
+    try:
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            pass
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            d = json.loads(r.read())
+        txt = ''.join(b.get('text', '') for b in (d.get('content') or []) if isinstance(b, dict) and b.get('type') == 'text').strip()
+        if not txt:
+            return {'ok': False, 'error': '模型返回空内容'}
+        return {'ok': True, 'text': txt, 'model': d.get('model') or model}
+    except Exception as e:
+        detail = ''
+        try:
+            detail = e.read().decode('utf-8', 'ignore')[:200]
+        except Exception:
+            pass
+        return {'ok': False, 'error': (str(e)[:120] + (' ' + detail if detail else ''))}
+
+
+def _session_continuation(sid):
+    sf = _find_session_file(sid)
+    wins = list_windows().get('windows') or []
+    w = next((x for x in wins if x.get('sessionId') == sid), None)
+    if not sf:
+        return {'ok': False, 'error': '找不到该窗口的会话转录'}
+    try:
+        d = _parse_events(sf)
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+    evs = d.get('events') or []
+    cwd = (w or {}).get('cwd') or (d.get('session') or {}).get('cwd') or ''
+    title = (d.get('session') or {}).get('title') or (w or {}).get('responsibility') or ''
+    ctx_pct = (w or {}).get('context_pct')
+    lines = []
+    total = 0
+    for ev in evs[-140:]:
+        k = ev.get('kind')
+        if k == 'text' and ev.get('role') == 'user':
+            t = '[用户] ' + re.sub(r'\s+', ' ', str(ev.get('text') or ''))[:500]
+        elif k == 'text' and ev.get('role') == 'assistant':
+            t = '[助手] ' + re.sub(r'\s+', ' ', str(ev.get('text') or ''))[:700]
+        elif k == 'thinking':
+            continue
+        elif k == 'tool':
+            inp = ev.get('input') or {}
+            hint = ''
+            for key in ('command', 'file_path', 'path', 'query', 'url', 'description', 'prompt'):
+                if isinstance(inp.get(key), str):
+                    hint = inp[key][:120].replace('\n', ' ')
+                    break
+            if not hint:
+                try:
+                    hint = json.dumps(inp, ensure_ascii=False)[:120]
+                except Exception:
+                    hint = ''
+            t = '[工具:' + str(ev.get('name') or '?') + '] ' + hint + (' ✗错误' if ev.get('is_error') else '')
+        else:
+            continue
+        if total + len(t) > 9000:
+            break
+        lines.append(t)
+        total += len(t)
+    digest = '\n'.join(lines)
+    if not digest.strip():
+        return {'ok': False, 'error': '该会话暂无可用于生成接续提示词的对话内容'}
+    meta = f'窗口任务：{title}\n工作目录：{cwd}\n上下文用量：{ctx_pct if ctx_pct is not None else "?"}%'
+    ask = (
+        '下面是一个 Claude Code 会话的最近记录。请为它写一段「接续提示词」，用于在新的 Claude Code 窗口里接着当前工作干。\n'
+        '要求：\n1. 用第一人称「请接续…」或中性任务书形式，中文；\n'
+        '2. 包含：任务目标 / 已完成与关键结论 / 关键文件或命令 / 接下来要做的事 / 约束与红线；\n'
+        '3. 只输出提示词正文，不要寒暄、不要解释，300-800 字左右，信息要能直接让新窗口上手。\n\n'
+        + meta + '\n\n=== 会话片段 ===\n' + digest + '\n=== 片段结束 ===\n'
+    )
+    res = _llm_anthropic_call([{'role': 'user', 'content': ask}], max_tokens=1400, timeout=90)
+    if res.get('ok') and res.get('text'):
+        return {'ok': True, 'prompt': res['text'].strip(), 'source': 'model', 'model': res.get('model'), 'context_pct': ctx_pct}
+    # 本地兜底：抽取最近用户请求与助手结论拼成接续提示词
+    last_user = next((re.sub(r'\s+', ' ', str(e.get('text') or ''))[:400] for e in reversed(evs) if e.get('kind') == 'text' and e.get('role') == 'user'), '')
+    last_asst = next((re.sub(r'\s+', ' ', str(e.get('text') or ''))[:500] for e in reversed(evs) if e.get('kind') == 'text' and e.get('role') == 'assistant'), '')
+    files = []
+    for e in evs[-120:]:
+        if e.get('kind') == 'tool':
+            inp = e.get('input') or {}
+            fp = inp.get('file_path') or inp.get('path')
+            if fp and fp not in files:
+                files.append(fp)
+    fallback = (f'请接续上一段 Claude Code 会话。\n\n【原任务 / 窗口】{title}\n【工作目录】{cwd}\n'
+                f'【上下文用量】{ctx_pct if ctx_pct is not None else "?"}%\n\n'
+                f'【最近一次用户要求】\n{last_user or "（见会话记录）"}\n\n'
+                f'【最近助手进展】\n{last_asst or "（无文本回复）"}\n\n'
+                + (('【涉及的文件】\n' + '\n'.join('- ' + f for f in files[:12]) + '\n\n') if files else '')
+                + '请在此基础上继续推进，不要重复已完成的工作；先核对当前状态，再继续执行。')
+    return {'ok': True, 'prompt': fallback, 'source': 'local', 'warning': res.get('error'),
+            'context_pct': ctx_pct}
+
+
+def _list_dirs(path):
+    raw = str(path or '').strip()
+    home = str(HOME)
+    p = os.path.abspath(os.path.expanduser(raw)) if raw else home
+    if not os.path.isdir(p):
+        p = home
+    dirs = []
+    try:
+        with os.scandir(p) as it:
+            for e in it:
+                try:
+                    if e.name.startswith('.'):
+                        continue
+                    if e.is_dir(follow_symlinks=True):
+                        dirs.append({'name': e.name, 'path': os.path.join(p, e.name)})
+                except Exception:
+                    continue
+    except Exception as ex:
+        return {'ok': False, 'error': f'无法读取该目录：{ex}', 'path': p, 'home': home}
+    dirs.sort(key=lambda x: x['name'].lower())
+    parent = os.path.dirname(p)
+    if parent == p:
+        parent = ''
+    return {'ok': True, 'path': p, 'parent': parent, 'home': home,
+            'desktop': str(HOME / 'Desktop'), 'dirs': dirs[:600], 'ts': time.time()}
+
+
+def _session_compact(sid, pid=None):
+    with MANAGED_LOCK:
+        info = MANAGED.get(sid)
+        info = dict(info) if info else None
+    if info is not None and pid not in (None, '') and str(info.get('pid')) != str(pid):
+        return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
+    if not info or info['proc'].poll() is not None:
+        if _live_records_for_sid(sid):
+            return {'ok': False, 'code': 'external',
+                    'error': '外部 CLI 窗口无法从视图代发斜杠命令：请在对应终端窗口输入 /compact（若不需要保留对话，也可用「清理后接续」）'}
+        return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
+    res = _managed_send(sid, '/compact')
+    if res.get('ok'):
+        res['compacting'] = True
+    return res
+
+
+def _continuation_apply(d):
+    sid = str(d.get('sessionId') or '')
+    pid = d.get('pid')
+    pid_s = str(pid) if pid not in (None, '') else ''
+    prompt = str(d.get('prompt') or '').strip()
+    mode = str(d.get('mode') or '')
+    if not prompt:
+        return {'ok': False, 'error': '接续提示词为空'}
+    wins = list_windows().get('windows') or []
+    matches = [x for x in wins if x.get('sessionId') == sid and (not pid_s or str(x.get('pid')) == pid_s)]
+    if len(matches) > 1:
+        return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，请从左侧选择具体窗口后重试'}
+    w = matches[0] if matches else None
+    if not w:
+        return {'ok': False, 'error': '找不到目标窗口'}
+    with MANAGED_LOCK:
+        minfo = MANAGED.get(sid)
+        minfo = dict(minfo) if minfo else None
+    if minfo is not None and pid_s and str(minfo.get('pid')) != pid_s:
+        return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
+    if mode == 'replace':
+        if minfo:
+            if minfo['proc'].poll() is not None:
+                return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
+            cwd = minfo.get('cwd') or w.get('cwd') or str(HOME)
+            model = minfo.get('model') or None
+            via = bool(minfo.get('via_router'))
+            name = minfo.get('name') or None
+            close_session(sid)
+            res = _spawn_managed(text=prompt, cwd=cwd, model=model, name=name, via_router=via)
+            if res.get('ok'):
+                res['replaced'] = sid
+            return res
+        # 外部 CLI 窗口：结束该会话进程（保留转录），在原工作目录新建承载接续提示词的窗口
+        recs = _live_records_for_sid(sid)
+        if pid_s:
+            recs = [r for r in recs if str(r.get('pid')) == pid_s]
+        if len(recs) > 1:
+            return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，无法确定要结束哪一个'}
+        if not recs:
+            return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
+        rec = recs[0]
+        tpid = rec.get('pid')
+        try:
+            os.kill(int(tpid), 15)
+        except Exception as e:
+            return {'ok': False, 'error': f'结束外部窗口进程失败: {e}'}
+        for _ in range(25):
+            if not _pid_alive(tpid):
+                break
+            time.sleep(0.1)
+        via = bool(_read_prefs().get('router_default'))
+        res = _spawn_managed(text=prompt, cwd=w.get('cwd') or str(HOME), model=None,
+                             name='续-' + str(w.get('label') or '')[:24], via_router=via)
+        if res.get('ok'):
+            res['replaced'] = sid
+            res['killed_external'] = True
+        return res
+    if mode == 'new_window':
+        cwd = w.get('cwd') or (minfo.get('cwd') if minfo else None) or str(HOME)
+        via = bool(minfo.get('via_router')) if minfo else bool(_read_prefs().get('router_default'))
+        res = _spawn_managed(text=prompt, cwd=cwd, model=None, name=None, via_router=via)
+        if res.get('ok'):
+            res['from'] = sid
+        return res
+    return {'ok': False, 'error': '未知 mode'}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = 'CCLocalView/0.1'
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype='application/json; charset=utf-8'):
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body, ensure_ascii=False).encode('utf-8')
+        elif isinstance(body, str):
+            body = body.encode('utf-8')
+        self.send_response(code)
+        self.send_header('Content-Type', ctype)
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        try:
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            if path == '/api/sessions':
+                self._send(200, {'sessions': list_sessions(), 'ts': time.time()})
+                return
+            if path == '/api/windows':
+                self._send(200, list_windows())
+                return
+            if path == '/api/mechanisms':
+                self._send(200, list_mechanisms())
+                return
+            if path == '/api/route':
+                self._send(200, _route_state())
+                return
+            if path == '/api/providers':
+                self._send(200, _providers_state())
+                return
+            if path == '/api/mcp':
+                self._send(200, _mcp_list())
+                return
+            if path == '/api/mcp/catalog':
+                qs = parse_qs(parsed.query)
+                self._send(200, _mcp_catalog_state(force=((qs.get('refresh') or [''])[0] in ('1', 'true'))))
+                return
+            if path == '/api/memory':
+                self._send(200, _memory_index())
+                return
+            if path.startswith('/api/skill/'):
+                self._send(200, _skill_item(unquote(path[len('/api/skill/'):])))
+                return
+            if path.startswith('/api/memory/'):
+                self._send(200, _memory_item(unquote(path[len('/api/memory/'):])))
+                return
+            if path == '/api/tasks':
+                self._send(200, _tasks_list())
+                return
+            if path == '/api/doc':
+                qs = parse_qs(parsed.query)
+                self._send(200, _read_doc((qs.get('path') or [''])[0]))
+                return
+            if path == '/api/settings/cross_session':
+                self._send(200, {'value': _cross_session_mode()})
+                return
+            if path == '/api/diagnostics':
+                self._send(200, _diagnostics())
+                return
+            if path == '/api/fs/dirs':
+                qs = parse_qs(parsed.query)
+                self._send(200, _list_dirs((qs.get('path') or [''])[0]))
+                return
+            if path.startswith('/api/subagent/'):
+                rest = path[len('/api/subagent/'):]
+                parts = rest.split('/')
+                if len(parts) != 3 or not all(
+                        re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*', p) and '..' not in p for p in parts):
+                    self._send(400, {'error': 'bad subagent path'})
+                    return
+                pk, sid, aid = parts
+                base = PROJECTS / pk / sid / 'subagents'
+                jf = base / (aid + '.jsonl')
+                if not jf.is_file():
+                    self._send(404, {'error': 'subagent not found'})
+                    return
+                meta = {}
+                mf = base / (aid + '.meta.json')
+                if mf.is_file():
+                    try:
+                        meta = json.loads(mf.read_text(encoding='utf-8'))
+                    except Exception:
+                        meta = {}
+                res = _parse_events(jf)
+                res['subagent'] = {
+                    'id': aid,
+                    'agentType': meta.get('agentType') or '',
+                    'description': meta.get('description') or '',
+                    'model': meta.get('model') or '',
+                    'spawnDepth': meta.get('spawnDepth') or 1,
+                    'toolUseId': meta.get('toolUseId') or '',
+                    'finished': meta.get('finished'),
+                    'parent_session': sid, 'project_key': pk,
+                }
+                self._send(200, res)
+                return
+            if path.startswith('/api/session/'):
+                rest = path[len('/api/session/'):]
+                parts = rest.split('/', 1)
+                if len(parts) != 2 or not all(re.fullmatch(r'[A-Za-z0-9._-]+', p) for p in parts):
+                    self._send(400, {'error': 'bad session path'})
+                    return
+                pk, sid = parts
+                f = PROJECTS / pk / (sid + '.jsonl')
+                if not f.is_file():
+                    self._send(404, {'error': 'session not found'})
+                    return
+                self._send(200, _parse_events(f))
+                return
+            # static
+            if path == '/':
+                rel = 'index.html'
+            elif path.startswith('/static/'):
+                rel = path[len('/static/'):]
+            else:
+                self._send(404, {'error': 'not found'})
+                return
+            target = (STATIC / rel).resolve()
+            if not str(target).startswith(str(STATIC.resolve()) + '/') and target != STATIC.resolve():
+                self._send(403, {'error': 'forbidden'})
+                return
+            if not target.is_file():
+                self._send(404, {'error': 'not found'})
+                return
+            ctype = 'text/html; charset=utf-8' if target.suffix == '.html' else \
+                    'application/javascript; charset=utf-8' if target.suffix == '.js' else \
+                    'text/css; charset=utf-8' if target.suffix == '.css' else 'application/octet-stream'
+            self._send(200, target.read_bytes(), ctype)
+        except BrokenPipeError:
+            pass
+        except Exception as e:
+            try:
+                self._send(500, {'error': str(e)})
+            except Exception:
+                pass
+
+
+    def _read_body(self):
+        try:
+            n = int(self.headers.get('Content-Length') or 0)
+            raw = self.rfile.read(n) if n > 0 else b''
+            return json.loads(raw.decode('utf-8') or '{}') if raw else {}
+        except Exception:
+            return {}
+
+    def do_POST(self):
+        try:
+            if not _origin_ok(self):
+                self._send(403, {'ok': False, 'error': 'forbidden origin'})
+                return
+            parsed = urlparse(self.path)
+            path = unquote(parsed.path)
+            d = self._read_body()
+            if path == '/api/session/new':
+                _sp = d.get('skip_perms')
+                self._send(200, _spawn_managed(text=d.get('text'), cwd=d.get('cwd'), model=d.get('model'),
+                                                name=d.get('name'), via_router=bool(d.get('via_router')),
+                                                skip_perms=(bool(_sp) if _sp is not None else None)))
+                return
+            if path == '/api/session/send':
+                self._send(200, send_to_session(d.get('sessionId') or '', d.get('text') or '', pid=d.get('pid')))
+                return
+            if path == '/api/session/close':
+                self._send(200, close_session(d.get('sessionId') or ''))
+                return
+            if path == '/api/session/continuation':
+                self._send(200, _session_continuation(d.get('sessionId') or ''))
+                return
+            if path == '/api/session/continuation/apply':
+                self._send(200, _continuation_apply(d))
+                return
+            if path == '/api/session/compact':
+                self._send(200, _session_compact(d.get('sessionId') or '', pid=d.get('pid')))
+                return
+            if path == '/api/settings/cross_session':
+                self._send(200, _set_cross_session(d.get('value') or ''))
+                return
+            if path == '/api/tasks/run':
+                self._send(200, _run_task(d.get('id') or ''))
+                return
+            if path == '/api/tasks/custom/create':
+                self._send(200, _custom_task_create(d))
+                return
+            if path == '/api/tasks/custom/run':
+                self._send(200, _custom_task_run(d.get('id') or ''))
+                return
+            if path == '/api/mcp/refresh':
+                self._send(200, _mcp_refresh())
+                return
+            if path == '/api/mcp/add':
+                self._send(200, _mcp_add(d))
+                return
+            if path == '/api/mcp/add_catalog':
+                self._send(200, _mcp_add_catalog(d))
+                return
+            if path == '/api/route/config':
+                self._send(200, _route_save(d))
+                return
+            if path == '/api/route/ping':
+                self._send(200, _route_ping(d.get('layer') or ''))
+                return
+            if path == '/api/route/sync_channel':
+                self._send(200, _sync_route_channel())
+                return
+            if path == '/api/route/layer_models':
+                self._send(200, _route_layer_models(d))
+                return
+            if path == '/api/route/inject':
+                self._send(200, _inject_route())
+                return
+            if path == '/api/route/undo_inject':
+                self._send(200, _undo_inject())
+                return
+            if path == '/api/providers/save':
+                self._send(200, _provider_save(d))
+                return
+            if path == '/api/providers/use':
+                self._send(200, _provider_apply(d.get('id') or ''))
+                return
+            if path == '/api/providers/test':
+                self._send(200, _provider_test(d))
+                return
+            if path == '/api/providers/models':
+                self._send(200, _provider_models(d))
+                return
+            self._send(404, {'error': 'not found'})
+        except BrokenPipeError:
+            pass
+        except Exception as e:
+            try:
+                self._send(500, {'error': str(e)})
+            except Exception:
+                pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--port', type=int, default=8765)
+    a = ap.parse_args()
+    if not PROJECTS.is_dir():
+        raise SystemExit(f'找不到 {PROJECTS}')
+    srv = ThreadingHTTPServer(('127.0.0.1', a.port), Handler)
+    srv.daemon_threads = True
+    _start_switchkit_server()
+    _start_custom_scheduler()
+    print(f'Claude Code 本地视图 v1.0.0 → http://127.0.0.1:{a.port}', flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == '__main__':
+    main()

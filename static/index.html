@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude Code 本地视图</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div id="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-row">
+        <div class="logo">◈</div>
+        <div class="brand-title">Claude Code 本地视图</div>
+      </div>
+    </div>
+    <div class="seg" id="side-seg" role="tablist">
+      <button class="seg-btn active" data-side="windows">当前窗口<span class="seg-n" id="win-count">0</span></button>
+      <button class="seg-btn" data-side="history">历史记录<span class="seg-n" id="hist-count">0</span></button>
+    </div>
+    <div id="route-strip" class="route-strip" title="决策层 / 执行层模型（点击打开路由）"></div>
+    <div id="diag-strip" class="diag-strip"></div>
+    <div id="hook-strip" class="hook-strip"></div>
+    <div id="side-windows" class="side-pane">
+      <div class="side-newbar"><button id="side-new-win" class="btn-new-win">＋ 新建窗口</button></div>
+      <div id="win-list" class="win-list"></div>
+    </div>
+    <div id="side-history" class="side-pane hidden">
+      <div class="search-wrap"><input id="q" type="search" placeholder="搜索会话…" autocomplete="off"></div>
+      <div id="sessions" class="sessions"></div>
+    </div>
+    <div class="side-foot">
+      <span id="stat" class="stat">加载中…</span>
+      <button id="refresh" class="btn-ghost" title="刷新">↻</button>
+    </div>
+  </aside>
+  <main class="main">
+    <nav class="topbar" id="topbar">
+      <button class="tab active" data-tab="overview">总览</button>
+      <button class="tab" data-tab="chat">会话</button>
+      <button class="tab" data-tab="route">路由</button>
+      <button class="tab" data-tab="tasks">定时</button>
+      <button class="tab" data-tab="mech">机制</button>
+      <button class="tab" data-tab="mcp">MCP</button>
+      <button class="tab" data-tab="memory">记忆与Skills</button>
+      <span class="topbar-spacer"></span>
+      <span class="live-dot" title="自动刷新中"></span>
+    </nav>
+    <div id="global-banner" class="global-banner hidden"></div>
+    <div id="refresh-warn" class="refresh-warn hidden"></div>
+
+    <div id="view-overview" class="view"></div>
+
+    <section id="view-chat" class="view chat hidden">
+      <header class="chat-head">
+        <div class="chat-head-left">
+          <h1 id="title"></h1>
+          <div id="meta" class="meta"></div>
+        </div>
+        <div class="chat-head-right">
+          <button id="reload" class="btn-ghost" title="重新读取">↻</button>
+        </div>
+      </header>
+      <div id="chat-winbar" class="chat-winbar hidden"></div>
+      <div id="artifacts" class="artifacts hidden"></div>
+      <div id="events" class="events"></div>
+      <footer class="composer" id="composer">
+        <div id="composer-note" class="composer-note hidden"></div>
+        <div class="composer-box">
+          <textarea id="composer-input" rows="2" placeholder="发消息…"></textarea>
+          <button id="composer-send" class="send-btn">发送</button>
+        </div>
+      </footer>
+    </section>
+
+    <div id="view-route" class="view hidden"></div>
+    <div id="view-tasks" class="view hidden"></div>
+    <div id="view-mech" class="view hidden"></div>
+    <div id="view-mcp" class="view hidden"></div>
+    <div id="view-memory" class="view hidden"></div>
+  </main>
+</div>
+<div id="doc-modal" class="modal hidden">
+  <div class="modal-box">
+    <div class="modal-head"><b id="doc-title"></b><button id="doc-close" class="btn-ghost">×</button></div>
+    <pre id="doc-body"></pre>
+  </div>
+</div>
+
+<div id="new-win-modal" class="modal hidden">
+  <div class="modal-box prov-modal-box">
+    <div class="modal-head"><b>新建窗口</b><button id="nw-close" class="btn-ghost">×</button></div>
+    <div class="prov-form">
+      <label>初始任务（可留空，留空则开一个空窗口等你说第一句话）<textarea id="nw-text" rows="3" placeholder="给新窗口的第一条消息…"></textarea></label>
+      <label>模型（可选，默认当前通道）<select id="nw-model"><option value="">默认（当前通道）</option></select></label>
+      <div id="nw-model-status" class="pf-status"></div>
+      <label>工作目录（可选，默认主目录）<span class="path-pick-wrap"><input id="nw-cwd" readonly placeholder="点击 📁 选择文件夹（留空 = 主目录）" title="点击选择工作目录"><button type="button" class="path-pick-btn" id="nw-cwd-pick" title="选择文件夹">📁</button></span></label>
+      <label class="chk"><input type="checkbox" id="nw-router"> 经双层路由</label>
+      <label class="chk" title="不勾选时遇到权限确认将按 CLI 默认权限处理（可能等待确认）"><input type="checkbox" id="nw-skip"> 跳过权限确认（自动执行工具，有风险）</label>
+      <div class="pf-actions"><button class="btn-primary" id="nw-create">创建窗口</button><button class="btn-ghost" id="nw-cancel">取消</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="dir-modal" class="modal dir-modal hidden">
+  <div class="modal-box prov-modal-box dir-modal-box">
+    <div class="modal-head"><b>选择工作目录</b><button id="dir-modal-close" class="btn-ghost">×</button></div>
+    <div class="dir-toolbar">
+      <button class="btn-ghost" id="dir-up" title="上一级">↑ 上一级</button>
+      <button class="btn-ghost" data-dir-jump="home">主目录</button>
+      <button class="btn-ghost" data-dir-jump="desktop">桌面</button>
+      <span id="dir-current" class="dir-current"></span>
+    </div>
+    <div id="dir-list" class="dir-list"></div>
+    <div class="pf-actions dir-actions"><span id="dir-status" class="pf-status"></span><span style="flex:1"></span><button class="btn-primary" id="dir-choose">选择此文件夹</button><button class="btn-ghost" id="dir-cancel">取消</button></div>
+  </div>
+</div>
+
+<div id="inject-modal" class="modal hidden">
+  <div class="modal-box prov-modal-box" style="width:min(600px,94vw)">
+    <div class="modal-head"><b>注入角色分离 / 执行机制</b><button id="inject-close" class="btn-ghost">×</button></div>
+    <div class="prov-form">
+      <div id="inject-intro">
+        <p class="inj-p">将把本工具内置的「决策层 / 执行层」双层分工机制写入本机，之后新建窗口默认经本机路由代理自动分流：</p>
+        <ul class="inj-ul">
+          <li><b>决策层</b>：先产出结构化执行规格（目标 / 前置 / 步骤 / 验收，≤200 字）</li>
+          <li><b>执行层</b>：严格按规格完成任务，不自由发挥</li>
+          <li><b>分流</b>：本软件内置代理（<code>127.0.0.1:8787</code>）按任务类型自动决定走双层分工或沿用原方式</li>
+          <li><b>需保持本软件运行</b>：关闭软件后路由不可用；已开窗口不变，新建窗口生效</li>
+        </ul>
+        <p class="inj-p">写入位置：<code>~/.config/claude-local-view/mechanism/</code>（机制说明 + 决策/执行提示词）与双层路由配置；不改你的全局 CLAUDE.md。</p>
+        <p class="inj-p inj-hint">第一次使用？请先在「直通」里选择或新增一个供应商（含模型 / 请求地址 / API Key），再回来点击注入。</p>
+      </div>
+      <div id="inject-progress" class="inject-progress hidden">
+        <div id="inject-spinner" class="spinner"></div>
+        <div id="inject-check" class="inj-check hidden">✓</div>
+        <div id="inject-status" class="inject-status">正在注入中…</div>
+        <div id="inject-steps" class="inject-steps"></div>
+      </div>
+      <div class="pf-actions" id="inject-actions">
+        <button class="btn-primary" id="inject-confirm">确认注入</button>
+        <button class="btn-ghost" id="inject-cancel">取消</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="prov-modal" class="modal hidden">
+  <div class="modal-box prov-modal-box">
+    <div class="modal-head"><b id="prov-modal-title">编辑供应商</b><button id="prov-modal-close" class="btn-ghost">×</button></div>
+    <div class="prov-form">
+      <div class="pf-row2">
+        <label>名称<input id="pf-name" placeholder="例如：我的供应商"></label>
+        <label>备注<input id="pf-note" placeholder="例如：Claude Code 使用"></label>
+      </div>
+      <label>请求地址<input id="pf-url" placeholder="https://api.example.com/anthropic"></label>
+      <label>API Key<input id="pf-key" type="password" autocomplete="off" placeholder="sk-...（留空不改）" title="鼠标悬停显示明文，移开恢复隐藏"></label>
+      <div class="pf-1m-row"><label class="chk"><input type="checkbox" id="pf-1m"> 声明支持 1M 上下文</label></div>
+      <div class="pf-section">
+        <div class="pf-section-title">模型映射</div>
+        <div class="pf-master-row">
+          <select id="pf-model-pick"><option value="">（总）选择要覆盖的模型…</option></select>
+          <button class="btn-ghost" id="pf-fetch">↻ 获取模型列表</button>
+          <button class="btn-line" id="pf-autofill">一键设置（覆盖 5 个角色）</button>
+        </div>
+        <div id="pf-model-status" class="pf-status"></div>
+        <div class="pf-role-row"><span class="pf-role-label">Sonnet</span><select id="pf-sel-sonnet"></select></div>
+        <div class="pf-role-row"><span class="pf-role-label">Opus</span><select id="pf-sel-opus"></select></div>
+        <div class="pf-role-row"><span class="pf-role-label">Fable</span><select id="pf-sel-fable"></select></div>
+        <div class="pf-role-row"><span class="pf-role-label">Haiku</span><select id="pf-sel-haiku"></select></div>
+        <div class="pf-role-row"><span class="pf-role-label">Subagent</span><select id="pf-sel-subagent"></select></div>
+        <div class="pf-role-row pf-default-row"><span class="pf-role-label">默认兜底</span><select id="pf-sel-model"></select></div>
+      </div>
+      <div class="pf-actions"><button class="btn-primary" id="pf-save">保存</button><button class="btn-ghost" id="pf-cancel">取消</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="emoji-picker" class="emoji-picker hidden"></div>
+
+<div id="task-modal" class="modal hidden">
+  <div class="modal-box prov-modal-box">
+    <div class="modal-head"><b>新增定时任务</b><button id="task-modal-close" class="btn-ghost">×</button></div>
+    <div class="prov-form">
+      <label>任务名称<input id="ct-title" placeholder="如：每日情报汇总（可留空）"></label>
+      <label>执行窗口（必选）<select id="ct-window"></select></label>
+      <label>定时规则（cron）<input id="ct-cron" placeholder="分 时 日 月 周，如 37 8 * * *（每天 08:37）"></label>
+      <label>定时任务描述（必选）<textarea id="ct-desc" rows="3" placeholder="要窗口做什么、怎么做…"></textarea></label>
+      <label>可用资源 / 环境（可选）<textarea id="ct-res" rows="2" placeholder="如：GPT 可用；当前正在科学上网；某目录可读…"></textarea></label>
+      <div class="inj-hint" style="font-size:11px">定时任务由本软件进程内调度：请保持本软件运行，关闭后到点不会触发。</div>
+      <div class="pf-sub">组合预览（到点发给所选窗口的消息）</div>
+      <pre id="ct-preview" class="compose-preview"></pre>
+      <div class="pf-actions"><button class="btn-primary" id="ct-save">保存定时任务</button><button class="btn-ghost" id="ct-cancel">取消</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="mcp-modal" class="modal hidden">
+  <div class="modal-box prov-modal-box mcp-modal-box">
+    <div class="modal-head"><b>新增 MCP · 推荐列表</b><button id="mcp-modal-close" class="btn-ghost">×</button></div>
+    <div class="mcp-rec-note">
+      <span>从 GitHub 精选的常用 MCP 插件，点「一键添加」自动写入 <code>~/.claude.json</code>（写前自动留快照）。星标/活跃度每 24 小时从 GitHub 刷新。</span>
+      <button class="btn-ghost" id="mcp-rec-refresh">↻ 刷新</button>
+    </div>
+    <div id="mcp-rec-status" class="pf-status"></div>
+    <div id="mcp-rec-list" class="mcp-rec-list"><div class="ov-empty">加载中…</div></div>
+  </div>
+</div>
+
+<div id="ctx-menu" class="ctx-menu hidden"></div>
+<div id="cont-modal" class="modal hidden">
+  <div class="modal-box prov-modal-box">
+    <div class="modal-head"><b id="cont-title">接续提示词</b><button id="cont-close" class="btn-ghost">×</button></div>
+    <div class="prov-form">
+      <div class="cont-tools"><div id="cont-info" class="route-note"></div><button class="btn-ghost" id="cont-copy">复制</button></div>
+      <textarea id="cont-text" rows="11" placeholder="生成的接续提示词"></textarea>
+      <div id="cont-source" class="route-note"></div>
+      <div class="pf-actions cont-actions">
+        <button class="btn-ghost" id="cont-cancel">取消</button>
+        <button class="btn-ghost" id="cont-replace">清理后接续…</button>
+        <button class="btn-primary" id="cont-new">发送到新窗口</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>
