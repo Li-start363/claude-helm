@@ -7,7 +7,7 @@ switchkit v0.7(2026-11-26,GPT 设计裁定落地)—— 决策/执行双层分�
 根据主要任务优化五步(输入→勾选→开始对比→挑路线→保存规则);规则键匹配;问号悬浮讲解。
 BYOK:key 只存文件路径;不代付;不宣称自动择优。
 """
-import argparse, json, os, re, shutil, socket, sys, threading, time, urllib.request, webbrowser
+import argparse, json, os, re, shutil, socket, sys, threading, time, urllib.error, urllib.request, webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs
@@ -1605,6 +1605,186 @@ def dispatch_text(user_text, source="proxy"):
               passthrough={"model": cfg.get("model", ""), "tok": 0, "answer": _digest(content, 300)})
     return content, f"直通{layer}层", f"强制 {mode} 模式", tag
 
+# ---- 原样透传:保留 tools / 完整历史 / system / 流式;双层分工只往 system 里注入决策层规格 ----
+def _exec_url(cfg, tail):
+    """某层端点 URL:base_url 归一化到 /v1 后拼 tail(如 /messages、/chat/completions)。"""
+    base = str(cfg.get("base_url") or "").rstrip("/")
+    if not re.search(r"/v\d+$", base):
+        base += "/v1"
+    return base + tail
+
+
+def _block_text(c):
+    """把一条消息的 content(str 或块列表)拍平成可读文本(兼容 text / input_text / output_text 块)。"""
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(str(b.get("text")) for b in c if isinstance(b, dict) and isinstance(b.get("text"), str))
+    return str(c or "")
+
+
+def _anthropic_turn(payload):
+    """返回 (user_text, is_new_turn)。is_new_turn=最后一条 user 是纯文本(非 tool_result 回执轮)。"""
+    msgs = payload.get("messages") or []
+    for m in reversed(msgs):
+        if isinstance(m, dict) and m.get("role") == "user":
+            c = m.get("content")
+            if isinstance(c, list):
+                has_tr = any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
+                txt = _block_text(c)
+                return txt, bool(txt.strip()) and not has_tr
+            txt = _block_text(c)
+            return txt, bool(txt.strip())
+    return "", False
+
+
+def _chat_turn(msgs):
+    """OpenAI chat messages:返回 (user_text, is_new_turn)。"""
+    last = None
+    for m in reversed(msgs or []):
+        if isinstance(m, dict):
+            last = m
+            break
+    if not last or last.get("role") != "user":
+        return "", False
+    txt = _block_text(last.get("content"))
+    return txt, bool(txt.strip())
+
+
+def _responses_turn(payload):
+    """OpenAI Responses(input):返回 (user_text, is_new_turn)。"""
+    inp = payload.get("input")
+    if isinstance(inp, str):
+        return inp, True
+    if not isinstance(inp, list):
+        return str(inp or ""), True
+    text, last_role = "", ""
+    for it in inp:
+        if isinstance(it, str):
+            text, last_role = it, "user"
+        elif isinstance(it, dict):
+            role = it.get("role") or ""
+            if role == "user":
+                txt = _block_text(it.get("content"))
+                if txt.strip():
+                    text, last_role = txt, "user"
+            elif role:
+                last_role = role
+            elif it.get("type"):
+                last_role = ""
+    return text, last_role == "user"
+
+
+def _inject_system(payload, extra_text):
+    """Anthropic:把一段说明追加进 system(字符串 / 块列表 / 缺省都兼容)。"""
+    sysv = payload.get("system")
+    if isinstance(sysv, list):
+        sysv.append({"type": "text", "text": extra_text})
+    elif isinstance(sysv, str) and sysv.strip():
+        payload["system"] = [{"type": "text", "text": sysv}, {"type": "text", "text": extra_text}]
+    else:
+        payload["system"] = extra_text
+    return payload
+
+
+def _inject_chat(payload, extra_text):
+    """OpenAI chat:追加进第一条 system 消息(没有就在最前面插一条)。"""
+    msgs = payload.get("messages")
+    if isinstance(msgs, list):
+        if msgs and isinstance(msgs[0], dict) and msgs[0].get("role") == "system":
+            c = msgs[0].get("content")
+            if isinstance(c, str):
+                msgs[0]["content"] = c + "\n\n" + extra_text
+            elif isinstance(c, list):
+                c.append({"type": "text", "text": extra_text})
+        else:
+            msgs.insert(0, {"role": "system", "content": extra_text})
+    return payload
+
+
+def _inject_responses(payload, extra_text):
+    """Codex Responses:追加进 instructions 字段。"""
+    ins = payload.get("instructions")
+    payload["instructions"] = (ins + "\n\n" + extra_text) if isinstance(ins, str) and ins else extra_text
+    return payload
+
+
+def _sse_summary(raw):
+    """从 SSE 流里摘出摘要(运行台日志用):文本增量、工具是否被调用、token 数。"""
+    parts, usage_in, usage_out, tool = [], 0, 0, False
+    for ln in raw.decode("utf-8", "ignore").splitlines():
+        ln = ln.strip()
+        if not ln.startswith("data:"):
+            continue
+        try:
+            ev = json.loads(ln[5:].strip())
+        except Exception:
+            continue
+        if not isinstance(ev, dict):
+            continue
+        t = ev.get("type")
+        if t == "content_block_start":
+            if (ev.get("content_block") or {}).get("type") == "tool_use":
+                tool = True
+        elif t == "content_block_delta":
+            d = ev.get("delta") or {}
+            if d.get("type") == "text_delta":
+                parts.append(str(d.get("text") or ""))
+        elif t == "message_start":
+            usage_in = ((ev.get("message") or {}).get("usage") or {}).get("input_tokens") or usage_in
+        elif t == "message_delta":
+            usage_out = (ev.get("usage") or {}).get("output_tokens") or usage_out
+        elif t == "response.output_text.delta":
+            parts.append(str(ev.get("delta") or ""))
+        elif t == "response.completed":
+            u = (ev.get("response") or {}).get("usage") or {}
+            usage_in = u.get("input_tokens") or usage_in
+            usage_out = u.get("output_tokens") or usage_out
+        if isinstance(ev.get("choices"), list):
+            for c in ev["choices"]:
+                d = (c or {}).get("delta") or {}
+                if isinstance(d.get("content"), str):
+                    parts.append(d["content"])
+            u = ev.get("usage") or {}
+            usage_in = u.get("prompt_tokens") or usage_in
+            usage_out = u.get("completion_tokens") or usage_out
+    ans = "".join(parts)
+    if not ans and tool:
+        ans = "[调用工具]"
+    return {"tok": int(usage_in or 0) + int(usage_out or 0), "answer": _digest(ans, 300)}
+
+
+def _json_summary(raw):
+    """非流式 JSON 响应的摘要(运行台日志用)。"""
+    try:
+        d = json.loads(raw.decode("utf-8", "ignore"))
+    except Exception:
+        return {"tok": 0, "answer": ""}
+    if not isinstance(d, dict):
+        return {"tok": 0, "answer": ""}
+    u = d.get("usage") or {}
+    tok = int(u.get("input_tokens") or u.get("prompt_tokens") or 0) + \
+        int(u.get("output_tokens") or u.get("completion_tokens") or u.get("total_tokens") or 0)
+    ans = ""
+    c = d.get("content")
+    if isinstance(c, list):
+        ans = "".join(str(b.get("text") or "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+        if not ans and any(isinstance(b, dict) and b.get("type") == "tool_use" for b in c):
+            ans = "[调用工具]"
+    elif isinstance(c, str):
+        ans = c
+    if not ans:
+        ch = (d.get("choices") or [{}])[0]
+        ans = str((ch.get("message") or {}).get("content") or "")
+    if not ans and isinstance(d.get("output"), list):
+        for it in d["output"]:
+            if isinstance(it, dict):
+                for b in (it.get("content") or []):
+                    if isinstance(b, dict) and isinstance(b.get("text"), str):
+                        ans += b["text"]
+    return {"tok": tok, "answer": _digest(_clean(ans), 300)}
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def _json(self, obj, code=200):
@@ -1693,7 +1873,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"ok": not r.get("error"), "latency_sec": r.get("sec"), "error": r.get("error"),
                         "model": cfg.get("model", "")})
         elif p == "/v1/chat/completions": self.proxy_chat(d)
-        elif p == "/v1/messages": self.proxy_anthropic(d)
+        elif p == "/v1/messages" or p.startswith("/v1/messages/"): self.proxy_anthropic(d, tail=p[len("/v1"):])
         elif p == "/v1/responses": self.proxy_responses(d)
         elif p.startswith("/v1beta/models/") and p.endswith(":streamGenerateContent"): self.proxy_gemini(d, True)
         elif p.startswith("/v1beta/models/") and p.endswith(":generateContent"): self.proxy_gemini(d, False)
@@ -1701,31 +1881,139 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"results": enable_clients(d.get("ids", []), f"http://127.0.0.1:{self.server.server_address[1]}")})
         elif p == "/api/clients/restore": self._json(restore_client(d.get("id", "")))
         else: self.send_response(404); self.end_headers()
-    def proxy_chat(self, payload):
-        msgs = payload.get("messages", [])
-        user_text = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
+    def _forward(self, payload, tail, layer="execution"):
+        """把请求原样转发到该层端点(只改 model、换成该层 key);保留 tools/历史/system/流式。
+        返回摘要 dict(status/tok/answer/error)供运行台日志用。"""
+        dual = load_dual()
+        cfg = (dual.get("execution") if layer == "execution" else dual.get("decision")) or {}
+        key = read_key(cfg.get("key_file", ""))
+        lname = "执行" if layer == "execution" else "决策"
+        if not key:
+            msg = f"{lname}层 API 未配置或不可读"
+            self._json({"type": "error", "error": {"type": "api_error", "message": msg}}, 502)
+            return {"status": "failed", "error": msg, "tok": 0, "answer": ""}
+        body = dict(payload)
+        if cfg.get("model"):
+            body["model"] = cfg["model"]
+        hdrs = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"}
+        for h in ("anthropic-version", "anthropic-beta", "openai-beta", "openai-organization"):
+            v = self.headers.get(h)
+            if v:
+                hdrs[h] = v
+        hdrs["x-api-key"] = key
+        hdrs["Authorization"] = "Bearer " + key
+        req = urllib.request.Request(_exec_url(cfg, tail),
+                                     data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                     headers=hdrs, method="POST")
+        try:
+            resp = urllib.request.urlopen(req, timeout=600, context=_ssl_ctx())
+        except urllib.error.HTTPError as e:
+            try:
+                eb = e.read()
+            except Exception:
+                eb = b""
+            try:
+                self.send_response(e.code)
+                self.send_header("Content-Type", e.headers.get("Content-Type") or "application/json")
+                self.send_header("Content-Length", str(len(eb)))
+                self.end_headers()
+                self.wfile.write(eb)
+            except Exception:
+                pass
+            return {"status": "failed", "error": f"HTTP {e.code} {eb[:200].decode('utf-8', 'ignore')}",
+                    "tok": 0, "answer": ""}
+        except Exception as e:
+            msg = f"{lname}层请求失败: {repr(e)[:160]}"
+            try:
+                self._json({"type": "error", "error": {"type": "api_error", "message": msg}}, 502)
+            except Exception:
+                pass
+            return {"status": "failed", "error": msg, "tok": 0, "answer": ""}
+        ctype = resp.headers.get("Content-Type") or "application/json"
+        stream = bool(body.get("stream")) and "event-stream" in ctype.lower()
+        raw = b""
+        try:
+            if stream:
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                while True:
+                    chunk = resp.read(4096)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    if len(raw) < 262144:
+                        raw += chunk
+            else:
+                raw = resp.read()
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+        except Exception as e:
+            return {"status": "failed", "error": f"回传中断: {repr(e)[:120]}", "tok": 0, "answer": ""}
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        out = _sse_summary(raw) if stream else _json_summary(raw)
+        out["status"] = "ok"
+        return out
+
+    def _proxy_passthrough(self, payload, tail, user_text, is_new_turn, inject, source):
+        """统一入口:分流判定 → 双层分工时决策层出规格并注入 → 原样透传到执行层。"""
         dual = load_dual(); mode = dual.get("proxy_mode", "split")
         tag = classify(user_text)
+        tid = "P" + str(int(time.time() * 1000) % 1000000)
+        log_stage(tid, source, "pass_received", tag=tag["label"], task=_digest(user_text, 150))
         if mode == "split":
             choice, reason = route_for_key(tag["key"])
-            if choice == "user" or choice == "passthrough":
-                r = run_passthrough(user_text, "proxy", reason); content = r.get("answer") or r.get("error") or ""
-            else:
-                r = run_split(user_text, "proxy"); content = r.get("answer") or r.get("error") or ""
+            layer = "execution"
+            route = "双层分工" if choice == "ours" else "沿用原方式"
         else:
-            layer = "执行" if mode == "execution" else "决策"
-            cfg = dual.get("execution" if layer == "执行" else "decision", {})
-            rr = call_layer(layer, cfg, "", user_text, "PROXY")
-            content = rr.get("content") or rr.get("error") or ""
-            log_stage("P" + str(int(time.time()) % 1000000), "proxy", "pass_done", tag=tag["label"],
-                      task=_digest(user_text, 150), route=f"直通{layer}层", route_reason=f"强制 {mode} 模式", status="ok",
-                      passthrough={"model": cfg.get("model", ""), "tok": 0, "answer": _digest(content, 300)})
-        self._json({"id": "chatcmpl-switchkit", "object": "chat.completion", "created": int(time.time()),
-                    "model": payload.get("model", "switchkit"),
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-                    "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}})
+            layer = "execution" if mode == "execution" else "decision"
+            reason = f"强制 {mode} 模式"
+            route = "直通执行层" if layer == "execution" else "直通决策层"
+        dmodel = str((dual.get("decision") or {}).get("model") or "")
+        plan = ""
+        if route == "双层分工" and is_new_turn:
+            log_stage(tid, source, "decision_started", tag=tag["label"], task=_digest(user_text, 150))
+            p = api_plan(user_text)
+            if "error" in p:
+                log_stage(tid, source, "decision_failed", tag=tag["label"], error=str(p.get("error"))[:80])
+            else:
+                plan = str(p.get("plan") or "")
+                dmodel = str(p.get("model") or dmodel)
+                log_stage(tid, source, "plan_ready", tag=tag["label"], task=_digest(user_text, 150),
+                          decision={"model": dmodel, "tok": p.get("tok", 0), "plan": _clean(_digest(plan, 200))})
+                if plan:
+                    inject(payload, "【决策层规格｜执行参考，不是用户原话】\n" + plan.strip())
+        r = self._forward(payload, tail, layer=layer)
+        emodel = str((load_dual().get(layer) or {}).get("model") or "")
+        if route == "双层分工" and plan:
+            log_stage(tid, source, "exec_done", tag=tag["label"], task=_digest(user_text, 150),
+                      status=r.get("status", "ok"),
+                      decision={"model": dmodel, "tok": 0, "plan": _digest(plan, 200)},
+                      execution={"model": emodel, "tok": r.get("tok", 0), "answer": r.get("answer", ""),
+                                 "steps": ["决策层规格已注入", "原样透传（工具/历史/流式保留）"]},
+                      route=route, route_reason=reason,
+                      summary=f"识别「{tag['label']}」→决策层出规格→注入→执行层原样透传")
+        else:
+            log_stage(tid, source, "pass_done", tag=tag["label"], task=_digest(user_text, 150),
+                      status=r.get("status", "ok"), route=route, route_reason=reason,
+                      passthrough={"model": emodel, "tok": r.get("tok", 0), "answer": r.get("answer", "")},
+                      summary=f"识别「{tag['label']}」→{reason}→原样透传{('执行' if layer == 'execution' else '决策')}层")
 
-    # ---- 协议适配:同一个分流内核,三种线格式(只转文本,工具调用不转) ----
+    def proxy_chat(self, payload):
+        """OpenAI /v1/chat/completions → 原样透传到执行层（保留 tools / 历史 / 流式）；双层分工时注入决策层规格。"""
+        user_text, is_new_turn = _chat_turn(payload.get("messages"))
+        self._proxy_passthrough(payload, "/chat/completions", user_text, is_new_turn, _inject_chat, "proxy")
+
+    # ---- 协议适配:同一个分流内核;三种线格式都原样透传(tools / 历史 / 流式不再丢) ----
     @staticmethod
     def _last_user_text(msgs, role_key="role", want="user", content_key="content"):
         for m in reversed(msgs or []):
@@ -1743,69 +2031,17 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(("event: %s\ndata: %s\n\n" % (name, json.dumps(obj, ensure_ascii=False))).encode())
             self.wfile.flush()
 
-    def proxy_anthropic(self, payload):
-        """Anthropic Messages(/v1/messages)→ 分流内核;Claude Code 走这条。"""
-        user_text = self._last_user_text(payload.get("messages", []))
-        content, route, reason, tag = dispatch_text(user_text, "anthropic")
-        model = payload.get("model", "switchkit")
-        head = {"id": "msg_switchkit", "type": "message", "role": "assistant", "model": model,
-                "content": [], "stop_reason": None, "usage": {"input_tokens": 0, "output_tokens": 0}}
-        if payload.get("stream"):
-            self._sse([
-                ("message_start", {"type": "message_start", "message": head}),
-                ("content_block_start", {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
-                ("content_block_delta", {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": content}}),
-                ("content_block_stop", {"type": "content_block_stop", "index": 0}),
-                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
-                                   "usage": {"output_tokens": 0}}),
-                ("message_stop", {"type": "message_stop"})])
-            return
-        self._json({"id": "msg_switchkit", "type": "message", "role": "assistant", "model": model,
-                    "content": [{"type": "text", "text": content}], "stop_reason": "end_turn", "stop_sequence": None,
-                    "usage": {"input_tokens": 0, "output_tokens": 0}})
+    def proxy_anthropic(self, payload, tail="/messages"):
+        """Anthropic Messages(/v1/messages)→ 原样透传到执行层（tools / 完整历史 / system / 流式保留）；
+        双层分工时把决策层规格注入 system。Claude Code 走这条。"""
+        user_text, is_new_turn = _anthropic_turn(payload)
+        self._proxy_passthrough(payload, tail, user_text, is_new_turn and tail == "/messages",
+                                _inject_system, "anthropic")
 
     def proxy_responses(self, payload):
-        """OpenAI Responses(/v1/responses)→ 分流内核;Codex 现行 wire_api 只认这个。"""
-        inp = payload.get("input", "")
-        if isinstance(inp, str):
-            user_text = inp
-        elif isinstance(inp, list):
-            user_text = ""
-            for it in inp:
-                if isinstance(it, str): user_text = it; continue
-                if isinstance(it, dict):
-                    c = it.get("content", "")
-                    if isinstance(c, list):
-                        c = " ".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("text"))
-                    if it.get("role") == "user" and (c or "").strip(): user_text = c
-            if not user_text:
-                user_text = " ".join(str(it) for it in inp)[:4000]
-        else:
-            user_text = str(inp)
-        content, route, reason, tag = dispatch_text(user_text, "responses")
-        model = payload.get("model", "switchkit")
-        msg = {"id": "msg_switchkit", "type": "message", "status": "completed", "role": "assistant",
-               "content": [{"type": "output_text", "text": content, "annotations": []}]}
-        resp = {"id": "resp_switchkit", "object": "response", "created_at": int(time.time()), "status": "completed",
-                "model": model, "output": [msg], "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}}
-        if payload.get("stream"):
-            self._sse([
-                ("response.created", {"type": "response.created", "response": {**resp, "output": []}}),
-                ("response.output_item.added", {"type": "response.output_item.added", "output_index": 0,
-                                                "item": {"id": "msg_switchkit", "type": "message", "role": "assistant", "status": "in_progress", "content": []}}),
-                ("response.content_part.added", {"type": "response.content_part.added", "item_id": "msg_switchkit",
-                                                 "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": []}}),
-                ("response.output_text.delta", {"type": "response.output_text.delta", "item_id": "msg_switchkit",
-                                                "output_index": 0, "content_index": 0, "delta": content}),
-                ("response.output_text.done", {"type": "response.output_text.done", "item_id": "msg_switchkit",
-                                               "output_index": 0, "content_index": 0, "text": content}),
-                ("response.content_part.done", {"type": "response.content_part.done", "item_id": "msg_switchkit",
-                                                "output_index": 0, "content_index": 0,
-                                                "part": {"type": "output_text", "text": content, "annotations": []}}),
-                ("response.output_item.done", {"type": "response.output_item.done", "output_index": 0, "item": msg}),
-                ("response.completed", {"type": "response.completed", "response": resp})])
-            return
-        self._json(resp)
+        """OpenAI Responses(/v1/responses)→ 原样透传到执行层（Codex 现行 wire_api 只认这个）。"""
+        user_text, is_new_turn = _responses_turn(payload)
+        self._proxy_passthrough(payload, "/responses", user_text, is_new_turn, _inject_responses, "responses")
 
     def proxy_gemini(self, payload, stream):
         """Gemini generateContent → 分流内核;Gemini CLI 走这条(只转文本)。"""

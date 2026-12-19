@@ -3193,7 +3193,9 @@ def _continuation_apply(d):
                 return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
             cwd = minfo.get('cwd') or w.get('cwd') or str(HOME)
             model = minfo.get('model') or None
-            via = bool(minfo.get('via_router'))
+            # 接续新建的窗口一律直连（不经双层路由）：8787 的 switchkit 适配器只转文本、
+            # 不转 tools/tool_use，经路由的窗口无法执行工具；与「新窗口默认不勾经双层路由」一致。
+            via = False
             name = minfo.get('name') or None
             close_session(sid)
             res = _spawn_managed(text=prompt, cwd=cwd, model=model, name=name, via_router=via)
@@ -3218,7 +3220,7 @@ def _continuation_apply(d):
             if not _pid_alive(tpid):
                 break
             time.sleep(0.1)
-        via = bool(_read_prefs().get('router_default'))
+        via = False  # 接续新窗一律直连（见 replace 分支注释）
         res = _spawn_managed(text=prompt, cwd=w.get('cwd') or str(HOME), model=None,
                              name='续-' + str(w.get('label') or '')[:24], via_router=via)
         if res.get('ok'):
@@ -3227,7 +3229,7 @@ def _continuation_apply(d):
         return res
     if mode == 'new_window':
         cwd = w.get('cwd') or (minfo.get('cwd') if minfo else None) or str(HOME)
-        via = bool(minfo.get('via_router')) if minfo else bool(_read_prefs().get('router_default'))
+        via = False  # 接续新窗一律直连（见 replace 分支注释）
         res = _spawn_managed(text=prompt, cwd=cwd, model=None, name=None, via_router=via)
         if res.get('ok'):
             res['from'] = sid
