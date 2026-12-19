@@ -1151,8 +1151,12 @@
     const logs = (r.log || []).map((x) => `<tr><td class="mono">${esc(String(x.ts || '').slice(11, 19))}</td><td>${esc(x.source || '')}</td><td>${esc(x.route || '')}</td><td>${esc(x.route_reason || '')}</td><td>${esc(String(x.task || '').slice(0, 24))}</td></tr>`).join('');
     const ch = r.channel || {};
     const chModel = shortModel(ch.model) || '—';
+    const rl = r.rules || [];
+    const freshOn = rl.filter((x) => x.enabled && x.fresh).length;
+    const staleWarn = (r.injected && freshOn === 0) ? '<div class="route-warn" style="border-color:var(--warn)">⚠ 处理规则当前没有「有效分 + 启用」的行（分数已过期，绑定的是旧两层模型）：双层分工暂不会触发，请求会按「沿用原方式」直通执行层。请点右侧调试台 →「处理规则」→「按当前模型打分(试跑对比)」后启用。</div>' : '';
     el.innerHTML = routeTabsHtml() + `<div class="ov-head"><div class="ov-title-row"><h2>双层路由 <span class="ov-count">${r.ok ? '决策 + 执行' : '未就绪'}</span></h2></div></div>
       <div class="route-warn"><b>⚠ 使用双层路由需要保持本软件运行</b>：请求经本软件内置代理 <code>http://127.0.0.1:8787</code> 自动分流到决策层 / 执行层；软件关闭后路由不可用（可切回「直通」直连）。新窗口默认不勾选「经双层路由」，需要路由时手动勾选。${r.proxy_ok === false ? `<br><b style="color:var(--err)">代理异常：${esc(r.proxy_error || '8787 不可用')}</b>` : ''}</div>
+      ${staleWarn}
       <div class="inject-bar">
         <button class="btn-primary" id="rt-inject">${r.injected ? '重新注入机制' : '注入角色分离 / 执行机制'}</button>
         ${r.injected ? '<button class="btn-ghost" id="rt-undo-inject">撤销注入</button>' : ''}
