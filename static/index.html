@@ -67,9 +67,13 @@
       <div id="events" class="events"></div>
       <footer class="composer" id="composer">
         <div id="composer-note" class="composer-note hidden"></div>
-        <div class="composer-box">
-          <textarea id="composer-input" rows="2" placeholder="发消息…"></textarea>
-          <button id="composer-send" class="send-btn">发送</button>
+        <div class="composer-box cli-style">
+          <div id="composer-attachments" class="composer-attachments hidden"></div>
+          <div class="composer-line">
+            <span class="composer-prompt" aria-hidden="true">&gt;</span>
+            <textarea id="composer-input" rows="2" placeholder="输入消息…（Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史 · Esc 撤回）"></textarea>
+            <button id="composer-send" class="send-btn">发送</button>
+          </div>
         </div>
       </footer>
     </section>

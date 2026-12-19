@@ -768,3 +768,20 @@ details.tool, details.thinking { margin-left: 35px; }
 .win-hooks.off { border-color: var(--line); background: #f4f1ea; color: var(--muted); cursor: pointer; }
 
 .mcp-rec-note .btn-ghost { white-space: nowrap !important; flex-shrink: 0; min-width: 62px; padding: 4px 8px; }
+
+/* v3 composer: CLI-style prompt box + image attachments */
+.composer-box.cli-style { display: flex; flex-direction: column; align-items: stretch; gap: 0; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 6px 12px 4px; }
+.composer-box.cli-style:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.composer-box.cli-style .composer-line { display: flex; gap: 8px; align-items: flex-end; }
+.composer-box.cli-style .composer-prompt { color: var(--accent); font-family: var(--mono); font-size: 14px; line-height: 1.5; padding: 7px 0; user-select: none; flex: none; }
+.composer-box.cli-style textarea { flex: 1; resize: none; padding: 7px 0; border: none; border-radius: 0; background: transparent; font-family: inherit; font-size: 13px; line-height: 1.5; outline: none; min-height: 36px; max-height: 160px; color: var(--text); box-shadow: none; }
+.composer-box.cli-style textarea:focus { border: none; box-shadow: none; }
+.composer-box.cli-style textarea:disabled { background: transparent; }
+.composer-box.cli-style .send-btn { height: 34px; padding: 0 14px; border-radius: 8px; }
+.composer-attachments { display: flex; flex-wrap: wrap; gap: 6px; padding: 2px 0 4px; }
+.composer-attachments.hidden { display: none; }
+.composer-att { position: relative; display: inline-flex; align-items: center; gap: 6px; border: 1px solid var(--line); border-radius: 8px; background: #f7f4ee; padding: 3px 6px 3px 3px; font-size: 11px; color: var(--muted); }
+.composer-att img { width: 46px; height: 46px; object-fit: cover; border-radius: 6px; display: block; }
+.composer-att .att-name { max-width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.composer-att .att-rm { border: 0; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; line-height: 1; padding: 2px 4px; border-radius: 4px; }
+.composer-att .att-rm:hover { color: var(--err); background: #fbeee9; }

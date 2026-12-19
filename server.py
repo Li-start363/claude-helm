@@ -682,18 +682,25 @@ def list_windows():
                 d = json.loads(f.read_text(encoding='utf-8'))
             except Exception:
                 continue
+            if not isinstance(d, dict):
+                continue
             pid = d.get('pid')
             if not pid or not _pid_alive(pid):
                 continue
             sid = d.get('sessionId') or ''
             sf = _find_session_file(sid)
-            meta = _scan_meta(sf, sf.stat()) if sf else {}
-            act = _transcript_activity(sf) if sf else None
+            try:
+                st_file = sf.stat() if sf else None
+                meta = _scan_meta(sf, st_file) if (sf and st_file) else {}
+                act = _transcript_activity(sf) if sf else None
+                mtime = st_file.st_mtime if st_file else None
+                size = st_file.st_size if st_file else 0
+            except Exception as e:
+                meta, act, mtime, size = {}, None, None, 0
+                _log_err('list_windows session file', e)
             raw_status = d.get('status') or 'idle'
             waiting_for = d.get('waitingFor') or None
             st, reason = _classify_interactive(raw_status, act, waiting_for)
-            mtime = sf.stat().st_mtime if sf else None
-            size = sf.stat().st_size if sf else 0
             updated_ms = d.get('updatedAt')
             updated_ts = updated_ms / 1000.0 if isinstance(updated_ms, (int, float)) else None
             last_ts = _iso_to_epoch((act or {}).get('last_ts'))
@@ -734,17 +741,25 @@ def list_windows():
                 d = json.loads(sf.read_text(encoding='utf-8'))
             except Exception:
                 continue
+            if not isinstance(d, dict):
+                continue
             state = d.get('state') or ''
             age = _iso_age(d.get('updatedAt'))
             if state == 'done' and (age is None or age > 86400):
                 continue
             sid = d.get('sessionId') or ''
             pj = _find_session_file(sid)
-            meta = _scan_meta(pj, pj.stat()) if pj else {}
+            try:
+                pj_st = pj.stat() if pj else None
+                meta = _scan_meta(pj, pj_st) if (pj and pj_st) else {}
+                mtime = pj_st.st_mtime if pj_st else None
+                pj_size = pj_st.st_size if pj_st else 0
+            except Exception as e:
+                meta, mtime, pj_size = {}, None, 0
+                _log_err('list_windows job file', e)
             intent = (d.get('intent') or '').strip().split('\n')[0][:140]
             st, reason = _classify_job(d)
             updated_ts = _iso_to_epoch(d.get('updatedAt'))
-            mtime = pj.stat().st_mtime if pj else None
             subs = _list_subagents(sid, pj.parent.name if pj else None)
             wins.append({
                 'kind': 'background', 'id': jd.name, 'key': jd.name,
@@ -758,7 +773,7 @@ def list_windows():
                 'job_detail': d.get('detail') or '', 'in_flight': d.get('inFlight') or {},
                 'project_key': pj.parent.name if pj else None,
                 'file_id': pj.stem if pj else None,
-                'mtime': mtime, 'size': pj.stat().st_size if pj else 0,
+                'mtime': mtime, 'size': pj_size,
                 'activity_ts': updated_ts, 'pid': None,
                 'hooks': dict(hooks_check),
                 'subagents': subs,
@@ -1175,7 +1190,163 @@ def _proxy_ok():
     return bool(PROXY_STATE.get('ok'))
 
 
+def _log_err(where, exc):
+    """把服务端异常写入 ~/.config/claude-local-view/errors.log（静默失败，>1MB 轮转）。"""
+    try:
+        p = HOME / '.config' / 'claude-local-view' / 'errors.log'
+        p.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if p.is_file() and p.stat().st_size > 1000000:
+                os.replace(str(p), str(p) + '.1')
+        except Exception:
+            pass
+        with open(p, 'a', encoding='utf-8') as f:
+            f.write('%s [%s] %s: %s\n' % (time.strftime('%Y-%m-%d %H:%M:%S'), where, type(exc).__name__, exc))
+    except Exception:
+        pass
+
+
+def _spawn_preflight(cwd, via_router):
+    """启动/替换窗口前的可用性检查；返回空串=通过。"""
+    if not cwd or not os.path.isdir(str(cwd)):
+        return f'工作目录不存在或不可用：{cwd}'
+    if via_router and not _proxy_ok():
+        return f'路由代理不可用：{PROXY_STATE.get("error") or "8787 未就绪"}，无法创建经双层路由的窗口'
+    if not (os.path.isfile(CLAUDE_BIN) or shutil.which(CLAUDE_BIN)):
+        return f'找不到 Claude CLI：{CLAUDE_BIN}'
+    return ''
+
+
+def _reap_proc(proc, timeout=2.0):
+    """结束子进程并确认退出；返回 {ok, error}。不要在持锁时调用。"""
+    try:
+        if proc is None:
+            return {'ok': False, 'error': '无进程对象'}
+        if proc.poll() is not None:
+            try:
+                for f in (proc.stdin, proc.stdout, proc.stderr):
+                    if f is not None:
+                        f.close()
+            except Exception:
+                pass
+            return {'ok': True}
+        try:
+            proc.terminate()
+        except Exception as e:
+            return {'ok': False, 'error': f'终止信号发送失败: {e}'}
+        try:
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except Exception as e:
+                return {'ok': False, 'error': f'强制结束失败: {e}'}
+            try:
+                proc.wait(timeout=2.0)
+            except Exception:
+                return {'ok': False, 'error': '强制结束后进程仍未退出'}
+        except Exception as e:
+            return {'ok': False, 'error': f'等待进程退出失败: {e}'}
+        try:
+            for f in (proc.stdin, proc.stdout, proc.stderr):
+                if f is not None:
+                    f.close()
+        except Exception:
+            pass
+        if proc.poll() is None:
+            return {'ok': False, 'error': '进程退出未确认'}
+        return {'ok': True}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
+def _managed_lookup(sid):
+    """取仍存活的托管窗口记录；若进程已退出则顺手移除死记录（返回 None），避免遮蔽同 SID 外部窗口。"""
+    with MANAGED_LOCK:
+        info = MANAGED.get(sid)
+    if info is None:
+        return None
+    try:
+        dead = info.get('proc') is None or info['proc'].poll() is not None
+    except Exception:
+        dead = True
+    if dead:
+        with MANAGED_LOCK:
+            if MANAGED.get(sid) is info:
+                MANAGED.pop(sid, None)
+        try:
+            if info.get('proc') is not None and info['proc'].stdin is not None:
+                info['proc'].stdin.close()
+        except Exception:
+            pass
+        return None
+    return info
+
+
+def _discard_managed(sid):
+    """从 MANAGED 摘除记录并回收其进程（spawn 失败回滚用）。"""
+    with MANAGED_LOCK:
+        info = MANAGED.pop(sid, None)
+    if not info:
+        return {'ok': True}
+    return _reap_proc(info.get('proc'))
+
+
+def _proc_start_utc(pid):
+    """进程启动时间（UTC / C locale，与 ~/.claude/sessions 记录的 procStart 同格式）。"""
+    try:
+        r = subprocess.run(['/bin/ps', '-p', str(int(pid)), '-o', 'lstart='],
+                           capture_output=True, text=True, timeout=3,
+                           env={**os.environ, 'TZ': 'UTC', 'LC_ALL': 'C'})
+        if r.returncode != 0:
+            return ''
+        return ' '.join((r.stdout or '').split())
+    except Exception:
+        return ''
+
+
+def _proc_is_claude(pid):
+    try:
+        r = subprocess.run(['/bin/ps', '-p', str(int(pid)), '-o', 'args='],
+                           capture_output=True, text=True, timeout=3)
+        return 'claude' in (r.stdout or '').lower()
+    except Exception:
+        return False
+
+
+def _verify_external_pid(rec, sid, pid_s, expected_start=None):
+    """终止外部 CLI 进程前复核身份；返回空串=通过，否则返回拒绝原因。"""
+    try:
+        pid = int(str(pid_s))
+    except Exception:
+        return 'PID 不合法'
+    if pid <= 1 or pid == os.getpid():
+        return '拒绝对系统/自身进程执行终止'
+    if str(rec.get('sessionId') or '') != str(sid):
+        return '会话记录与目标不一致'
+    if str(rec.get('pid')) != str(pid):
+        return '进程记录与目标 PID 不一致'
+    if not _pid_alive(pid):
+        return '目标进程已不在运行'
+    if not _proc_is_claude(pid):
+        return '目标进程不是 claude CLI 进程'
+    start = _proc_start_utc(pid)
+    want = str(expected_start if expected_start is not None else rec.get('procStart') or '')
+    want = ' '.join(want.split())
+    if not want or not start:
+        return '缺少进程启动时间，无法确认身份（拒绝终止）'
+    if start != want:
+        return '进程启动时间与记录不符（可能 PID 已被复用，拒绝终止）'
+    return ''
+
+
 def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None):
+    if text is not None and not isinstance(text, str):
+        return {'ok': False, 'error': '任务文本类型不合法'}
+    if model is not None and not isinstance(model, str):
+        return {'ok': False, 'error': '模型参数类型不合法'}
+    if name is not None and not isinstance(name, str):
+        return {'ok': False, 'error': '窗口名称类型不合法'}
     sid = str(uuid.uuid4())
     cwd = str(cwd) if cwd else str(HOME)
     if not os.path.isdir(cwd):
@@ -1194,6 +1365,8 @@ def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False,
     cli_env = _active_provider_env()
     if via_router and not _proxy_ok():
         return {'ok': False, 'error': f'路由代理不可用：{PROXY_STATE.get("error") or "8787 未就绪"}，无法创建经双层路由的窗口'}
+    if not (os.path.isfile(CLAUDE_BIN) or shutil.which(CLAUDE_BIN)):
+        return {'ok': False, 'error': f'找不到 Claude CLI：{CLAUDE_BIN}'}
     if via_router:
         # 仅本子进程：把 Anthropic 协议端点指到内置 switchkit 代理（决策/执行双层由路由层决定）
         cli_env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
@@ -1202,43 +1375,79 @@ def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False,
         cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, bufsize=1)
+                                stderr=subprocess.PIPE, text=True, bufsize=1, encoding='utf-8', errors='replace')
     except Exception as e:
         return {'ok': False, 'error': f'启动 CLI 失败: {e}'}
     info = {'sid': sid, 'proc': proc, 'pid': proc.pid, 'cwd': cwd, 'model': model or '',
             'name': name or '', 'via_router': bool(via_router), 'skip_perms': bool(skip_perms),
             'started': time.time(), 'out_tail': [], 'err_tail': []}
-    with MANAGED_LOCK:
-        MANAGED[sid] = info
-        # 清理已退出的旧条目（注意：不能在推导式外引用推导式变量）
-        stale = [k for k, x in MANAGED.items()
-                 if k != sid and x['proc'].poll() is not None and time.time() - x.get('started', 0) > 60]
-        for k in stale:
-            MANAGED.pop(k, None)
+    try:
+        with MANAGED_LOCK:
+            MANAGED[sid] = info
+            # 清理已退出的旧条目（注意：不能在推导式外引用推导式变量）
+            stale = [k for k, x in MANAGED.items()
+                     if k != sid and x['proc'].poll() is not None and time.time() - x.get('started', 0) > 60]
+            for k in stale:
+                MANAGED.pop(k, None)
 
-    def drain(stream, buf):
+        def drain(stream, buf):
+            try:
+                for line in stream:
+                    buf.append(line.rstrip('\n')[:300])
+                    if len(buf) > 30:
+                        del buf[:-30]
+            except Exception as e:
+                if not isinstance(e, ValueError):
+                    _log_err('drain', e)
+        threading.Thread(target=drain, args=(proc.stdout, info['out_tail']), daemon=True).start()
+        threading.Thread(target=drain, args=(proc.stderr, info['err_tail']), daemon=True).start()
+        if text:
+            res = _managed_send(sid, text)
+            if not res.get('ok'):
+                _discard_managed(sid)
+                return {'ok': False, 'error': res.get('error') or res.get('code') or '首条消息发送失败',
+                        'stage': 'send_first', 'rolled_back': True}
+        return {'ok': True, 'sessionId': sid, 'pid': proc.pid, 'cwd': cwd}
+    except Exception as e:
+        # Popen 之后的任何失败：回滚子进程与登记，避免留下半成品窗口
         try:
-            for line in stream:
-                buf.append(line.rstrip('\n')[:300])
-                if len(buf) > 30:
-                    del buf[:-30]
+            _discard_managed(sid)
         except Exception:
             pass
-    threading.Thread(target=drain, args=(proc.stdout, info['out_tail']), daemon=True).start()
-    threading.Thread(target=drain, args=(proc.stderr, info['err_tail']), daemon=True).start()
-    if text:
-        res = _managed_send(sid, text)
-        if not res.get('ok'):
-            return res
-    return {'ok': True, 'sessionId': sid, 'pid': proc.pid, 'cwd': cwd}
+        _log_err('spawn_managed', e)
+        return {'ok': False, 'error': f'创建窗口后初始化失败: {e}', 'rolled_back': True}
 
 
-def _managed_send(sid, text):
-    with MANAGED_LOCK:
-        info = MANAGED.get(sid)
-    if not info or info['proc'].poll() is not None:
+def _clean_images(images):
+    """校验前端传来的图片：[{media_type, data(base64)}]；不合法/过大的丢弃。"""
+    out = []
+    if not isinstance(images, list):
+        return out
+    for im in images[:8]:
+        if not isinstance(im, dict):
+            continue
+        mt = str(im.get('media_type') or '').strip().lower()
+        data = str(im.get('data') or '').strip()
+        if not re.fullmatch(r'image/[a-z0-9.+-]+', mt) or not data or len(data) > 8 * 1024 * 1024:
+            continue
+        out.append({'media_type': mt, 'data': data})
+    return out
+
+
+def _managed_send(sid, text, images=None):
+    if not isinstance(text, str):
+        return {'ok': False, 'error': '消息文本类型不合法'}
+    info = _managed_lookup(sid)
+    if not info:
         return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
-    payload = {'type': 'user', 'message': {'role': 'user', 'content': [{'type': 'text', 'text': text}]}}
+    blocks = []
+    if text.strip():
+        blocks.append({'type': 'text', 'text': text})
+    for im in _clean_images(images):
+        blocks.append({'type': 'image', 'source': {'type': 'base64', 'media_type': im['media_type'], 'data': im['data']}})
+    if not blocks:
+        return {'ok': False, 'error': '消息为空'}
+    payload = {'type': 'user', 'message': {'role': 'user', 'content': blocks}}
     try:
         info['proc'].stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
         info['proc'].stdin.flush()
@@ -1255,6 +1464,8 @@ def _live_records_for_sid(sid):
         try:
             d = json.loads(f.read_text(encoding='utf-8'))
         except Exception:
+            continue
+        if not isinstance(d, dict):
             continue
         if d.get('sessionId') == sid and _pid_alive(d.get('pid')):
             out.append(d)
@@ -1309,56 +1520,65 @@ def _uds_send(rec, text):
     return {'ok': True, 'via': 'uds'}
 
 
-def send_to_session(sid, text, pid=None):
+def send_to_session(sid, text, pid=None, images=None):
+    if not isinstance(text, str):
+        return {'ok': False, 'error': '消息文本类型不合法'}
     sid = str(sid or '')
-    text = (text or '').strip()
-    if not text:
+    text = text.strip()
+    imgs = _clean_images(images)
+    if not text and not imgs:
         return {'ok': False, 'error': '消息为空'}
     if not sid:
         return {'ok': False, 'error': '缺少目标窗口'}
-    with MANAGED_LOCK:
-        minfo = MANAGED.get(sid)
-        minfo = dict(minfo) if minfo else None
-    if minfo is not None:
-        if minfo['proc'].poll() is not None:
-            return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
-        if pid not in (None, '') and str(minfo.get('pid')) != str(pid):
-            return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消发送'}
-        return _managed_send(sid, text)
-    if _cross_session_mode() != 'accept':
-        return {'ok': False, 'code': 'needs_cross_session_setting',
-                'error': '需要先在设置里允许跨会话消息自动投递'}
+    minfo = _managed_lookup(sid)
     recs = _live_records_for_sid(sid)
-    if pid not in (None, ''):
-        recs = [r for r in recs if str(r.get('pid')) == str(pid)]
-    if len(recs) > 1:
+    cand_pids = set()
+    if minfo and minfo.get('pid') is not None:
+        cand_pids.add(str(minfo.get('pid')))
+    for r in recs:
+        cand_pids.add(str(r.get('pid')))
+    pid_s = '' if pid in (None, '') else str(pid)
+    if pid_s:
+        if minfo is not None and str(minfo.get('pid')) == pid_s:
+            return _managed_send(sid, text, imgs)
+        recs2 = [r for r in recs if str(r.get('pid')) == pid_s]
+        if not recs2:
+            return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消发送'}
+        if imgs:
+            return {'ok': False, 'code': 'images_text_only', 'error': '外部终端窗口的跨会话消息只支持文字；图片请发给视图内窗口'}
+        if _cross_session_mode() != 'accept':
+            return {'ok': False, 'code': 'needs_cross_session_setting',
+                    'error': '需要先在设置里允许跨会话消息自动投递'}
+        return _uds_send(recs2[0], text)
+    if minfo is not None and len(cand_pids) <= 1:
+        return _managed_send(sid, text, imgs)
+    if len(cand_pids) > 1:
         return {'ok': False, 'code': 'ambiguous',
                 'error': '该会话有多个运行中的窗口进程，无法确定发送对象；请从左侧选择具体窗口后重试'}
     if not recs:
         return {'ok': False, 'code': 'not_running', 'error': '该会话窗口未在运行'}
+    if imgs:
+        return {'ok': False, 'code': 'images_text_only', 'error': '外部终端窗口的跨会话消息只支持文字；图片请发给视图内窗口'}
+    if _cross_session_mode() != 'accept':
+        return {'ok': False, 'code': 'needs_cross_session_setting',
+                'error': '需要先在设置里允许跨会话消息自动投递'}
     return _uds_send(recs[0], text)
 
 
-def close_session(sid):
-    with MANAGED_LOCK:
-        info = MANAGED.get(sid)
+def close_session(sid, pid=None):
+    info = _managed_lookup(sid)
     if not info:
-        if _find_live_record_by_sid(sid):
+        if _find_live_record_by_sid(sid, pid):
             return {'ok': False, 'code': 'external', 'error': '外部 CLI 窗口不能从视图关闭'}
         return {'ok': False, 'code': 'not_found', 'error': '窗口不存在'}
-    p = info['proc']
-    try:
-        p.terminate()
-        try:
-            p.wait(timeout=2)
-        except Exception:
-            p.kill()
-    except Exception:
-        pass
+    if pid not in (None, '') and str(info.get('pid')) != str(pid):
+        return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
+    r = _reap_proc(info.get('proc'))
+    if not r.get('ok'):
+        return {'ok': False, 'code': 'close_failed', 'error': f'旧窗口未能确认退出：{r.get("error")}'}
     with MANAGED_LOCK:
         MANAGED.pop(sid, None)
     return {'ok': True}
-
 
 # ---- MCP ----
 _GH_TOKEN_CACHE = [None]
@@ -2044,56 +2264,114 @@ def _custom_task_run(task_id):
     with CTASK_LOCK:
         tasks = _custom_tasks_load()
         t = next((x for x in tasks if x.get('id') == task_id), None)
-        if not t:
-            return {'ok': False, 'error': '任务不存在'}
-        text = _compose_task_text(t)
-        res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'))
-        t['lastFiredAt'] = time.time()
-        t['lastResult'] = 'ok' if res.get('ok') else 'error'
-        t['lastError'] = None if res.get('ok') else (res.get('error') or res.get('code'))
-        _custom_tasks_save(tasks)
+        t = dict(t) if t else None
+    if not t:
+        return {'ok': False, 'error': '任务不存在'}
+    text = _compose_task_text(t)
+    res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'))
+    fired = time.time()
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        cur = next((x for x in tasks if x.get('id') == task_id), None)
+        if cur is not None:
+            cur['lastFiredAt'] = fired
+            cur['lastResult'] = 'ok' if res.get('ok') else 'error'
+            cur['lastError'] = None if res.get('ok') else (res.get('error') or res.get('code'))
+            _custom_tasks_save(tasks)
     out = {'ok': bool(res.get('ok')), 'via': res.get('via'), 'result': res}
     if not res.get('ok'):
         out['error'] = res.get('error') or res.get('code')
     return out
 
 
+_SCHED_STARTED = False
+_SCHED_START_LOCK = threading.Lock()
+_SCHED_FIRED_MEMO = {}
+
+
+def _custom_task_claim(tid, key):
+    """原子占用本轮触发：任务仍存在、启用、本分钟未触发过才写入占用标记并落盘。"""
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        t = next((x for x in tasks if x.get('id') == tid), None)
+        if not t or not t.get('enabled', True):
+            return None
+        if t.get('lastFiredKey') == key:
+            return None
+        t['lastFiredKey'] = key
+        t['lastFiredAt'] = time.time()
+        t['lastResult'] = 'sending'
+        t['lastError'] = None
+        task = dict(t)
+        _custom_tasks_save(tasks)
+        return task
+
+
+def _custom_task_finish(tid, key, res):
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        t = next((x for x in tasks if x.get('id') == tid), None)
+        if not t:
+            return
+        if t.get('lastFiredKey') != key:
+            return  # 已被新一轮覆盖，不回写旧结果
+        t['lastFiredAt'] = time.time()
+        t['lastResult'] = 'ok' if res.get('ok') else 'error'
+        t['lastError'] = None if res.get('ok') else (res.get('error') or res.get('code'))
+        _custom_tasks_save(tasks)
+
+
+def _custom_scheduler_tick(now=None):
+    """跑一轮调度：逐任务异常隔离、先占用后投递、只回写本轮实际执行的任务。"""
+    now = now or datetime.now()
+    key = now.strftime('%Y%m%d%H%M')
+    with CTASK_LOCK:
+        tasks = [dict(x) for x in _custom_tasks_load()]
+    for snapshot in tasks:
+        tid = snapshot.get('id')
+        try:
+            if not tid or not snapshot.get('enabled', True):
+                continue
+            if snapshot.get('lastFiredKey') == key or _SCHED_FIRED_MEMO.get(tid) == key:
+                continue
+            try:
+                created = int(snapshot.get('createdAt') or 0)
+            except (TypeError, ValueError):
+                created = 0
+            if created // 60 == int(time.time()) // 60:
+                continue
+            if not _cron_match(snapshot.get('cron') or '', now):
+                continue
+            task = _custom_task_claim(tid, key)
+            if not task:
+                continue
+            _SCHED_FIRED_MEMO[tid] = key
+            text = _compose_task_text(task)
+            res = send_to_session(task.get('windowSessionId') or '', text, pid=task.get('windowPid'))
+            _custom_task_finish(tid, key, res)
+        except Exception as e:
+            _log_err(f'custom_scheduler task={tid}', e)
+            continue
+    if len(_SCHED_FIRED_MEMO) > 500:
+        for k in list(_SCHED_FIRED_MEMO)[:200]:
+            _SCHED_FIRED_MEMO.pop(k, None)
+
+
 def _start_custom_scheduler():
+    global _SCHED_STARTED
+    with _SCHED_START_LOCK:
+        if _SCHED_STARTED:
+            return
+        _SCHED_STARTED = True
+
     def loop():
         while True:
             try:
-                now = datetime.now()
-                key = now.strftime('%Y%m%d%H%M')
-                tasks = _custom_tasks_load()
-                changed = False
-                for t in tasks:
-                    if not t.get('enabled', True):
-                        continue
-                    if t.get('lastFiredKey') == key:
-                        continue
-                    if int(t.get('createdAt') or 0) // 60 == int(time.time()) // 60:
-                        continue
-                    if _cron_match(t.get('cron') or '', now):
-                        text = _compose_task_text(t)
-                        res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'))
-                        t['lastFiredAt'] = time.time()
-                        t['lastFiredKey'] = key
-                        t['lastResult'] = 'ok' if res.get('ok') else 'error'
-                        t['lastError'] = None if res.get('ok') else (res.get('error') or res.get('code'))
-                        changed = True
-                if changed:
-                    with CTASK_LOCK:
-                        cur = _custom_tasks_load()
-                        by_id = {x.get('id'): x for x in cur}
-                        for t in tasks:
-                            if t.get('id') in by_id:
-                                by_id[t['id']].update({k: t.get(k) for k in ('lastFiredAt', 'lastFiredKey', 'lastResult', 'lastError')})
-                        _custom_tasks_save(list(by_id.values()))
-            except Exception:
-                pass
+                _custom_scheduler_tick()
+            except Exception as e:
+                _log_err('custom_scheduler loop', e)
             time.sleep(20)
     threading.Thread(target=loop, daemon=True).start()
-
 
 def _tasks_list():
     tasks = []
@@ -3151,12 +3429,10 @@ def _list_dirs(path):
 
 
 def _session_compact(sid, pid=None):
-    with MANAGED_LOCK:
-        info = MANAGED.get(sid)
-        info = dict(info) if info else None
+    info = _managed_lookup(sid)
     if info is not None and pid not in (None, '') and str(info.get('pid')) != str(pid):
         return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
-    if not info or info['proc'].poll() is not None:
+    if not info:
         if _live_records_for_sid(sid):
             return {'ok': False, 'code': 'external',
                     'error': '外部 CLI 窗口无法从视图代发斜杠命令：请在对应终端窗口输入 /compact（若不需要保留对话，也可用「清理后接续」）'}
@@ -3171,7 +3447,10 @@ def _continuation_apply(d):
     sid = str(d.get('sessionId') or '')
     pid = d.get('pid')
     pid_s = str(pid) if pid not in (None, '') else ''
-    prompt = str(d.get('prompt') or '').strip()
+    raw_prompt = d.get('prompt')
+    if not isinstance(raw_prompt, str):
+        return {'ok': False, 'error': '接续提示词类型不合法'}
+    prompt = raw_prompt.strip()
     mode = str(d.get('mode') or '')
     if not prompt:
         return {'ok': False, 'error': '接续提示词为空'}
@@ -3182,27 +3461,39 @@ def _continuation_apply(d):
     w = matches[0] if matches else None
     if not w:
         return {'ok': False, 'error': '找不到目标窗口'}
-    with MANAGED_LOCK:
-        minfo = MANAGED.get(sid)
-        minfo = dict(minfo) if minfo else None
+    minfo = _managed_lookup(sid)
     if minfo is not None and pid_s and str(minfo.get('pid')) != pid_s:
         return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
     if mode == 'replace':
-        if minfo:
-            if minfo['proc'].poll() is not None:
-                return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
+        if minfo is not None:
             cwd = minfo.get('cwd') or w.get('cwd') or str(HOME)
             model = minfo.get('model') or None
             # 接续新建的窗口一律直连（不经双层路由）：8787 的 switchkit 适配器只转文本、
             # 不转 tools/tool_use，经路由的窗口无法执行工具；与「新窗口默认不勾经双层路由」一致。
             via = False
             name = minfo.get('name') or None
-            close_session(sid)
-            res = _spawn_managed(text=prompt, cwd=cwd, model=model, name=name, via_router=via)
-            if res.get('ok'):
-                res['replaced'] = sid
+            # 保持原窗口的权限设置；先完成前置检查，再启动新窗成功后才关闭旧窗
+            skip = minfo.get('skip_perms')
+            pre = _spawn_preflight(cwd, via)
+            if pre:
+                return {'ok': False, 'error': pre, 'stage': 'preflight'}
+            res = _spawn_managed(text=None, cwd=cwd, model=model, name=name,
+                                 via_router=via, skip_perms=skip)
+            if not res.get('ok'):
+                return res
+            new_sid = res['sessionId']
+            sres = _managed_send(new_sid, prompt)
+            if not sres.get('ok'):
+                _discard_managed(new_sid)
+                return {'ok': False, 'error': '新窗口启动成功但接续提示词发送失败：' +
+                        str(sres.get('error') or sres.get('code'))}
+            cr = close_session(sid)
+            if not cr.get('ok'):
+                return {'ok': False, 'code': 'old_close_failed', 'sessionId': new_sid,
+                        'error': '新窗口已接续，但旧窗口未能关闭：' + str(cr.get('error') or cr.get('code'))}
+            res['replaced'] = sid
             return res
-        # 外部 CLI 窗口：结束该会话进程（保留转录），在原工作目录新建承载接续提示词的窗口
+        # 外部 CLI 窗口：复核进程身份后结束该会话进程（保留转录），在原工作目录新建承载接续提示词的窗口
         recs = _live_records_for_sid(sid)
         if pid_s:
             recs = [r for r in recs if str(r.get('pid')) == pid_s]
@@ -3210,32 +3501,59 @@ def _continuation_apply(d):
             return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，无法确定要结束哪一个'}
         if not recs:
             return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
+        if not pid_s:
+            return {'ok': False, 'code': 'pid_required', 'error': '替换外部窗口必须明确指定窗口 PID，已取消（请从左侧重新选择窗口）'}
         rec = recs[0]
         tpid = rec.get('pid')
+        id_err = _verify_external_pid(rec, sid, pid_s)
+        if id_err:
+            return {'ok': False, 'code': 'identity_mismatch', 'error': '已拒绝终止外部窗口进程：' + id_err}
+        cwd = w.get('cwd') or rec.get('cwd') or str(HOME)
+        via = False  # 接续新窗一律直连（见 replace 分支注释）
+        pre = _spawn_preflight(cwd, via)
+        if pre:
+            return {'ok': False, 'error': pre, 'stage': 'preflight'}
+        res = _spawn_managed(text=None, cwd=cwd, model=None,
+                             name='续-' + str(w.get('label') or '')[:24], via_router=via)
+        if not res.get('ok'):
+            return res
+        new_sid = res['sessionId']
+        id_err2 = _verify_external_pid(rec, sid, pid_s)
+        if id_err2:
+            _discard_managed(new_sid)
+            return {'ok': False, 'code': 'identity_mismatch', 'error': '已拒绝终止外部窗口进程：' + id_err2}
         try:
             os.kill(int(tpid), 15)
         except Exception as e:
+            _discard_managed(new_sid)
             return {'ok': False, 'error': f'结束外部窗口进程失败: {e}'}
+        alive = True
         for _ in range(25):
             if not _pid_alive(tpid):
+                alive = False
                 break
             time.sleep(0.1)
-        via = False  # 接续新窗一律直连（见 replace 分支注释）
-        res = _spawn_managed(text=prompt, cwd=w.get('cwd') or str(HOME), model=None,
-                             name='续-' + str(w.get('label') or '')[:24], via_router=via)
-        if res.get('ok'):
-            res['replaced'] = sid
-            res['killed_external'] = True
+        if alive:
+            _discard_managed(new_sid)
+            return {'ok': False, 'error': '外部窗口进程未在限定时间内退出，已取消替换（新窗口已回收）'}
+        sres = _managed_send(new_sid, prompt)
+        if not sres.get('ok'):
+            _discard_managed(new_sid)
+            return {'ok': False, 'error': '接续提示词发送失败：' + str(sres.get('error') or sres.get('code'))}
+        res['replaced'] = sid
+        res['killed_external'] = True
         return res
     if mode == 'new_window':
         cwd = w.get('cwd') or (minfo.get('cwd') if minfo else None) or str(HOME)
         via = False  # 接续新窗一律直连（见 replace 分支注释）
+        pre = _spawn_preflight(cwd, via)
+        if pre:
+            return {'ok': False, 'error': pre, 'stage': 'preflight'}
         res = _spawn_managed(text=prompt, cwd=cwd, model=None, name=None, via_router=via)
         if res.get('ok'):
             res['from'] = sid
         return res
     return {'ok': False, 'error': '未知 mode'}
-
 
 class Handler(BaseHTTPRequestHandler):
     server_version = 'CCLocalView/0.1'
@@ -3404,10 +3722,11 @@ class Handler(BaseHTTPRequestHandler):
                                                 skip_perms=(bool(_sp) if _sp is not None else None)))
                 return
             if path == '/api/session/send':
-                self._send(200, send_to_session(d.get('sessionId') or '', d.get('text') or '', pid=d.get('pid')))
+                self._send(200, send_to_session(d.get('sessionId') or '', d.get('text') or '', pid=d.get('pid'),
+                                                images=d.get('images')))
                 return
             if path == '/api/session/close':
-                self._send(200, close_session(d.get('sessionId') or ''))
+                self._send(200, close_session(d.get('sessionId') or '', pid=d.get('pid')))
                 return
             if path == '/api/session/continuation':
                 self._send(200, _session_continuation(d.get('sessionId') or ''))

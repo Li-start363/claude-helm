@@ -33,6 +33,8 @@
     okCount: 0, failStreak: 0, lastOkTs: null, lastErr: '', dataMode: 'loading',
     bannerSig: '', baseTitle: 'Claude Helm', csMode: 'default',
     chatKey: '', sending: false, pendingText: null, creating: false, newRouter: false, awaitReply: null, runningTask: null,
+    composerImages: [], histIdx: -1, histDraft: '',
+    inputHistory: (() => { try { const a = JSON.parse(localStorage.getItem('ccview_input_history') || '[]'); return Array.isArray(a) ? a.filter((x) => typeof x === 'string').slice(-200) : []; } catch (e) { return []; } })(),
     memFile: '', memBody: '', ping: {}, routeMsg: '',
     routeMode: 'direct', providers: null, provEditing: null, provMsg: '', injectMsg: '', routerPrefInit: false,
     memMode: 'memory', skillName: '', skillBody: '', mcpRefreshing: false, mcpMsg: '',
@@ -53,6 +55,7 @@
       title: $('#title'), meta: $('#meta'), reload: $('#reload'), winbar: $('#chat-winbar'),
       artifacts: $('#artifacts'), events: $('#events'),
       composer: $('#composer'), composerInput: $('#composer-input'), composerSend: $('#composer-send'), composerNote: $('#composer-note'),
+      composerAttach: $('#composer-attachments'),
       docModal: $('#doc-modal'), docTitle: $('#doc-title'), docBody: $('#doc-body'), docClose: $('#doc-close'),
     });
   }
@@ -148,8 +151,8 @@
   }
   function sm(w) { return STATE_META[w.state] || STATE_META.unknown; }
 
-  async function postJson(url, body) {
-    const r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  async function postJson(url, body, opts) {
+    const r = await fetch(url, Object.assign({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, opts || {}));
     return r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
   }
 
@@ -565,7 +568,7 @@
           ${w.sessionId ? `<button class="wim-item" data-win-action="cont-new" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">新窗接续（保留原窗）</span><span class="wim-d">生成接续提示词 → 新建窗口发送；当前窗口继续运行</span></button>
           <button class="wim-item ${w.managed ? '' : 'danger'}" data-win-action="cont-replace" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">${repLabel}</span><span class="wim-d">${w.managed ? '生成提示词 → 清空本窗口 → 把提示词填入（上下文归零）' : '生成提示词 → 结束本窗口进程（转录保留）→ 新建窗口填入提示词'}</span></button>
           <button class="wim-item" data-win-action="compact" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">压缩当前会话（compact）</span><span class="wim-d">${w.managed ? '调用 Claude Code 原生 /compact：摘要历史对话、压缩上下文，窗口保留继续运行（不清空、不换窗）' : '外部 CLI 窗口请在对应终端输入 /compact（视图不能代发斜杠命令）'}</span></button>` : ''}
-          ${w.managed && w.sessionId ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}">关闭窗口</button>` : ''}
+          ${w.managed && w.sessionId ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}">关闭窗口</button>` : ''}
         </div>` : '';
       return `<div class="witem st-${esc(w.state)} ${w.kind === 'background' ? 'bg-item' : ''} ${isActive ? 'active' : ''} ${menuOpen ? 'menu-open' : ''}" data-win="${esc(key)}" title="${esc(title)}">
         <div class="witem-top">
@@ -1555,6 +1558,62 @@
     el.innerHTML = html;
   }
 
+  /* ---------- composer: 图片附件 / 历史 / CLI 式输入 ---------- */
+  let composerAbort = null;
+  function autoGrowComposer() {
+    const ta = els.composerInput;
+    if (!ta) return;
+    try {
+      ta.style.height = 'auto';
+      ta.style.height = Math.max(36, Math.min(160, ta.scrollHeight || 36)) + 'px';
+    } catch (err) {}
+  }
+  function renderComposerAttachments() {
+    const el = els.composerAttach;
+    if (!el) return;
+    const imgs = state.composerImages || [];
+    if (!imgs.length) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    el.classList.remove('hidden');
+    el.innerHTML = imgs.map((im) => `<span class="composer-att" data-att="${esc(im.id)}"><img src="${esc(im.dataUrl)}" alt=""><span class="att-name">图片</span><button class="att-rm" type="button" data-att-rm="${esc(im.id)}" title="移除图片">×</button></span>`).join('');
+  }
+  function addComposerImageFile(f) {
+    if (!f) return;
+    if ((state.composerImages || []).length >= 8) { setComposerNote('<span class="err">最多 8 张图片</span>'); return; }
+    if (f.size > 8 * 1024 * 1024) { setComposerNote('<span class="err">图片超过 8MB，未添加</span>'); return; }
+    const fr = new FileReader();
+    fr.onload = () => {
+      const url = String(fr.result || '');
+      const m = /^data:(image\/[a-z0-9.+-]+);base64,(.+)$/i.exec(url);
+      if (!m) { setComposerNote('<span class="err">图片读取失败</span>'); return; }
+      state.composerImages.push({ id: 'im' + Date.now() + Math.random().toString(36).slice(2, 6), mediaType: m[1].toLowerCase(), data: m[2], dataUrl: url });
+      renderComposerAttachments();
+      setComposerNote('');
+    };
+    fr.onerror = () => setComposerNote('<span class="err">图片读取失败</span>');
+    fr.readAsDataURL(f);
+  }
+  function removeComposerImage(id) {
+    state.composerImages = (state.composerImages || []).filter((x) => x.id !== id);
+    renderComposerAttachments();
+    updateComposerUi();
+  }
+  function pushInputHistory(text) {
+    const t = String(text || '').trim();
+    if (!t) return;
+    const h = state.inputHistory;
+    if (h[h.length - 1] !== t) h.push(t);
+    while (h.length > 200) h.shift();
+    try { localStorage.setItem('ccview_input_history', JSON.stringify(h)); } catch (err) {}
+    state.histIdx = -1; state.histDraft = '';
+  }
+  function setComposerValue(v) {
+    const ta = els.composerInput;
+    if (!ta) return;
+    ta.value = v || '';
+    try { ta.selectionStart = ta.selectionEnd = ta.value.length; } catch (err) {}
+    autoGrowComposer();
+  }
+
   /* reading detail */
   async function loadDetail(pk, id) {
     try {
@@ -1811,17 +1870,40 @@
     if (state.sending) return;
     const ta = els.composerInput;
     const text = (ta.value || '').trim();
-    if (!text) return;
+    const imgs = (state.composerImages || []).slice();
+    if (!text && !imgs.length) return;
     const tgt = currentTarget();
     if (!tgt) { setComposerNote('<span class="err">没有可发送的窗口</span>'); return; }
+    if (imgs.length && !(tgt.window && tgt.window.managed)) {
+      setComposerNote('<span class="err">外部终端窗口的跨会话消息只支持文字；图片请发给视图内窗口</span>');
+      return;
+    }
     const sid = tgt.sessionId;
-    state.sending = true; updateComposerUi(); setComposerNote('');
+    state.sending = true; updateComposerUi(); setComposerNote('<span>发送中…（按 Esc 撤回）</span>');
+    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    composerAbort = ctrl;
     let res;
-    try { res = await postJson('/api/session/send', { sessionId: sid, pid: tgt.pid, text }); }
-    catch (e) { res = { ok: false, error: e.message }; }
+    try {
+      res = await postJson('/api/session/send', {
+        sessionId: sid, pid: tgt.pid, text,
+        images: imgs.map((im) => ({ media_type: im.mediaType, data: im.data })),
+      }, ctrl ? { signal: ctrl.signal } : undefined);
+    } catch (e) {
+      res = (e && e.name === 'AbortError') ? { ok: false, aborted: true } : { ok: false, error: e && e.message };
+    }
+    composerAbort = null;
     state.sending = false;
+    if (res.aborted) {
+      setComposerNote('<span>已撤回（消息未发出，内容仍在输入框）</span>');
+      updateComposerUi();
+      return;
+    }
     if (res.ok) {
       ta.value = '';
+      autoGrowComposer();
+      state.composerImages = [];
+      renderComposerAttachments();
+      pushInputHistory(text);
       state.detailMtime = null;
       state.awaitReply = { sid, text, at: Date.now() };
       setComposerNote('<span>已发送，等待回复…</span>');
@@ -1861,12 +1943,12 @@
     return false;
   }
 
-  async function closeWindow(sid) {
+  async function closeWindow(sid, pid) {
     const w = state.windows.find((x) => x.sessionId === sid);
     if (w && ['running', 'needs_user', 'unknown'].includes(w.state)) {
       if (!confirm(`窗口「${w.label}」仍在运行，确定关闭？`)) return;
     }
-    const res = await postJson('/api/session/close', { sessionId: sid });
+    const res = await postJson('/api/session/close', { sessionId: sid, pid: pid || undefined });
     if (!res.ok) { alert(res.error || '关闭失败'); return; }
     if (state.selected && state.selected.id === sid) { state.selected = null; state.detail = null; state.detailMtime = null; state.chatHasContent = false; }
     if (state.selectedWinKey && state.selectedWinKey.includes(sid)) state.selectedWinKey = null;
@@ -2075,6 +2157,8 @@
 
     // subagent click (all containers)
     document.addEventListener('click', (e) => {
+      const arm = e.target.closest && e.target.closest('[data-att-rm]');
+      if (arm) { e.preventDefault(); removeComposerImage(arm.dataset.attRm); return; }
       const si = e.target.closest('.sub-item[data-aid]');
       if (si) {
         e.preventDefault();
@@ -2238,7 +2322,7 @@
             if (!r.ok) { alert(r.error || '压缩失败'); return; }
             flash('已发送 /compact，正在压缩当前会话…');
           });
-        } else if (act === 'close-win') closeWindow(sid);
+        } else if (act === 'close-win') closeWindow(sid, pid);
         return;
       }
       if (e.target.closest('#pf-fetch')) { fetchProviderModels(); return; }
@@ -2311,7 +2395,50 @@
     document.addEventListener('input', (e) => { if (e.target && e.target.closest && e.target.closest('#task-modal')) updateTaskPreview(); });
     els.composerSend.addEventListener('click', sendComposer);
     els.composerInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); sendComposer(); }
+      if (e.isComposing) return;
+      const ta = e.target;
+      if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); sendComposer(); return; }
+      if (e.key === 'Escape') {
+        if (state.sending && composerAbort) { e.preventDefault(); try { composerAbort.abort(); } catch (err) {} return; }
+        if (state.pendingText) { e.preventDefault(); state.pendingText = null; setComposerNote(''); return; }
+        return;
+      }
+      if (e.key === 'ArrowUp' && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        if (!state.inputHistory.length) return;
+        const v = ta.value || '';
+        if (ta.selectionStart !== ta.selectionEnd) return;
+        const pre = v.slice(0, ta.selectionStart == null ? 0 : ta.selectionStart);
+        if (pre.includes('\n')) return;   // 光标不在首行：正常上移
+        e.preventDefault();
+        if (state.histIdx === -1) { state.histDraft = v; state.histIdx = state.inputHistory.length - 1; }
+        else if (state.histIdx > 0) state.histIdx -= 1;
+        setComposerValue(state.inputHistory[state.histIdx] || '');
+        return;
+      }
+      if (e.key === 'ArrowDown' && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
+        if (state.histIdx === -1) return;
+        const v = ta.value || '';
+        const suf = v.slice(ta.selectionEnd == null ? v.length : ta.selectionEnd);
+        if (suf.includes('\n')) return;   // 光标不在末行：正常下移
+        e.preventDefault();
+        if (state.histIdx < state.inputHistory.length - 1) { state.histIdx += 1; setComposerValue(state.inputHistory[state.histIdx] || ''); }
+        else { state.histIdx = -1; const d = state.histDraft || ''; state.histDraft = ''; setComposerValue(d); }
+        return;
+      }
+    });
+    els.composerInput.addEventListener('input', () => { state.histIdx = -1; autoGrowComposer(); });
+    els.composerInput.addEventListener('paste', (e) => {
+      const dt = e.clipboardData;
+      if (!dt) return;
+      const files = [];
+      const items = Array.from(dt.items || []);
+      items.forEach((it) => { if (it.kind === 'file' && /^image\//i.test(it.type || '')) { const f = it.getAsFile(); if (f) files.push(f); } });
+      if (!files.length && dt.files && dt.files.length) {
+        Array.from(dt.files).forEach((f) => { if (f && /^image\//i.test(f.type || '')) files.push(f); });
+      }
+      if (!files.length) return;
+      e.preventDefault();
+      files.forEach((f) => addComposerImageFile(f));
     });
 
     document.addEventListener('toggle', (e) => {
