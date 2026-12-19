@@ -24,6 +24,8 @@
 4. 双击 App：自动启动内置本地服务，并在**原生桌面窗口**（macOS WebKit，不跳转浏览器）打开界面。App 已内置 Python 运行时，无需额外安装 Python；但仍要求本机已安装并登录 **Claude Code CLI**。
 
 > 目前 DMG 为 Apple Silicon（arm64）版本；Intel Mac 请用下方源码方式运行（Python 3.9+）。
+>
+> **Windows 版本也在制作中，敬请期待。**
 
 ---
 
@@ -93,7 +95,7 @@
 
 ## 环境要求
 
-- **macOS 11+**（当前仅在此环境实测；DMG 为 Apple Silicon / arm64；未验证 Linux / Windows）
+- **macOS 11+**（当前仅在此环境实测；DMG 为 Apple Silicon / arm64）；**Windows 版本也在制作中**；未验证 Linux
 - 源码方式运行需要 **Python 3.9+**（在 macOS + Python 3.13 实测；仅用标准库；`certifi` 为可选依赖，用于 HTTPS 证书，缺省走系统证书）；DMG 中已内置 Python，无需安装
 - 已安装并登录 **Claude Code CLI**（默认读取 `~/.local/bin/claude` 或 PATH 中的 `claude`）
 - 可用的模型 API（通过 Claude Code 现有配置，或在本工具「路由 → 直通」中添加供应商）

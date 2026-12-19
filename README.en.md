@@ -23,7 +23,7 @@ Current version: **v1.0.0** — see [CHANGELOG.md](CHANGELOG.md).
 3. First launch: if macOS warns about an unidentified developer, right-click the app → **Open** (or allow it in System Settings → Privacy & Security). The build is ad-hoc signed and not Apple-notarized.
 4. Double-click **Claude Helm**: it starts the embedded server and opens a native desktop window (no browser tab). Closing the app stops the server.
 
-Requirements: macOS 11+ (Apple Silicon / arm64 for the DMG), Claude Code CLI installed and signed in. The app bundles its own Python runtime. Intel Macs and Linux/Windows are not packaged yet.
+Requirements: macOS 11+ (Apple Silicon / arm64 for the DMG), Claude Code CLI installed and signed in. The app bundles its own Python runtime. Intel Macs and Linux are not packaged yet. **A Windows version is also in development.**
 
 ## Fresh machine first launch
 With only Claude Code CLI installed (no custom hooks, providers, or memory), Claude Helm opens to a clean state: 0 windows, onboarding hints for any missing setup, empty History/Memory/Tasks lists, per-window hooks badge showing `钩子未配置` when no hooks are configured, and a 9-item MCP recommended catalog. Nothing is created or modified until you add a provider, open a new window, or explicitly use a feature.
