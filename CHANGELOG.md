@@ -22,7 +22,7 @@
 - 不修改全局 `CLAUDE.md`；不自动安装 hooks；不删除任何会话/记忆。
 
 ### 安装包
-- 提供 macOS Apple Silicon DMG：`Claude-Code-Cockpit-1.0.0-arm64.dmg`；App 内置 Python 服务，双击后在系统原生桌面窗口（WKWebView）中打开界面，不跳转浏览器。
+- 提供 macOS Apple Silicon DMG：`Claude-Helm-1.0.0-arm64.dmg`；App 内置 Python 服务，双击后在系统原生桌面窗口（WKWebView）中打开界面，不跳转浏览器。
 - 每个窗口卡片下方显示独立的钩子注入检测结果（如 `✓ 🪝 钩子注入成功 12/12`）。
 
 ### 已知限制

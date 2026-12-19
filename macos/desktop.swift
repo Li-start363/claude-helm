@@ -19,7 +19,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
         window = NSWindow(contentRect: frame,
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered, defer: false)
-        window.title = "Claude Code 驾驶舱"
+        window.title = "Claude Helm"
         window.minSize = NSSize(width: 960, height: 620)
         window.isReleasedWhenClosed = false
         window.center()
@@ -50,12 +50,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
         let appItem = NSMenuItem()
         mainMenu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle: "关于 Claude Code 驾驶舱",
+        appMenu.addItem(withTitle: "关于 Claude Helm",
                         action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
         appMenu.addItem(NSMenuItem.separator())
-        appMenu.addItem(withTitle: "隐藏 Claude Code 驾驶舱",
+        appMenu.addItem(withTitle: "隐藏 Claude Helm",
                         action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "退出 Claude Code 驾驶舱",
+        appMenu.addItem(withTitle: "退出 Claude Helm",
                         action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
 
@@ -147,7 +147,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
     }
 
     func showError(_ msg: String) {
-        let html = "<html><body style='font-family:-apple-system;padding:40px;color:#333'><h3>Claude Code 驾驶舱</h3><p>\(msg)</p><p>请检查端口 8765 是否被占用，或查看 ~/.config/claude-local-view/server.log</p></body></html>"
+        let html = "<html><body style='font-family:-apple-system;padding:40px;color:#333'><h3>Claude Helm</h3><p>\(msg)</p><p>请检查端口 8765 是否被占用，或查看 ~/.config/claude-local-view/server.log</p></body></html>"
         webView.loadHTMLString(html, baseURL: nil)
     }
 
@@ -157,7 +157,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping () -> Void) {
         let alert = NSAlert()
-        alert.messageText = "Claude Code 驾驶舱"
+        alert.messageText = "Claude Helm"
         alert.informativeText = message
         alert.addButton(withTitle: "好")
         if let w = webView.window {
@@ -173,7 +173,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
                  initiatedByFrame frame: WKFrameInfo,
                  completionHandler: @escaping (Bool) -> Void) {
         let alert = NSAlert()
-        alert.messageText = "Claude Code 驾驶舱"
+        alert.messageText = "Claude Helm"
         alert.informativeText = message
         alert.addButton(withTitle: "确定")
         alert.addButton(withTitle: "取消")
