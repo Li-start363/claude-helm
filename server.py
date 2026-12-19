@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Claude Code 本地视图 v1.0.0
+"""Claude Code 驾驶舱 v1.0.0
 - 本机可视化工作台：只读 ~/.claude 会话转录展示；仅在用户操作时写配置（写前留快照）
 - 只用 Python 标准库；默认只监听 127.0.0.1:8765
 用法: python3 -I server.py [--port 8765]
@@ -1447,7 +1447,7 @@ def _mcp_refresh():
             import urllib.parse
             import ssl
             url = 'https://api.github.com/search/repositories?per_page=1&q=' + urllib.parse.quote(q)
-            req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-local-view', 'Accept': 'application/vnd.github+json'})
+            req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-cockpit', 'Accept': 'application/vnd.github+json'})
             ctx = ssl.create_default_context()
             try:
                 import certifi
@@ -1595,7 +1595,7 @@ def _mcp_catalog_gh(force=False):
             except Exception:
                 ctx = ssl.create_default_context()
             url = 'https://api.github.com/repos/' + repo
-            req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-local-view',
+            req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-cockpit',
                                                        'Accept': 'application/vnd.github+json'})
             with urllib.request.urlopen(req, timeout=7, context=ctx) as r:
                 d = json.loads(r.read())
@@ -2482,7 +2482,7 @@ def _provider_models(payload):
     for url in urls:
         for hdr in ({'Authorization': 'Bearer ' + key}, {'x-api-key': key, 'anthropic-version': '2023-06-01'}):
             try:
-                req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-local-view', **hdr})
+                req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-cockpit', **hdr})
                 ctx = ssl.create_default_context()
                 try:
                     import certifi
@@ -2757,10 +2757,10 @@ def _inject_route():
             '决策层提示词.md': '# 决策层提示词\n\n' + decide + '\n',
             '执行层提示词.md': '# 执行层提示词\n\n' + execute + '\n',
             '机制说明.md': (
-                '# 角色分离 / 执行机制（由 Claude Code 本地视图注入）\n\n'
+                '# 角色分离 / 执行机制（由 Claude Code 驾驶舱注入）\n\n'
                 '- 决策层：先产出结构化执行规格（目标 / 前置 / 步骤 / 验收，≤200 字）。\n'
                 '- 执行层：严格按规格完成任务，不自由发挥。\n'
-                '- 分流：本地视图内置路由代理（http://127.0.0.1:8787）识别任务类型并按处理规则决定走「双层分工」或「沿用原方式」。\n'
+                '- 分流：本软件内置路由代理（http://127.0.0.1:8787）识别任务类型并按处理规则决定走「双层分工」或「沿用原方式」。\n'
                 '- 生效条件：必须保持本软件运行（代理在软件进程内）；新建窗口勾选/默认「经双层路由」，或把工具 base_url 指向代理。\n'
                 '- 已写入：双层路由配置（决策层/执行层模型与端点）、本说明与两份提示词；未修改你的全局 CLAUDE.md。\n'
             ),
@@ -2833,7 +2833,7 @@ def _http_list_models(base, key):
     for url in urls:
         for hdr in ({'Authorization': 'Bearer ' + key}, {'x-api-key': key, 'anthropic-version': '2023-06-01'}):
             try:
-                req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-local-view', **hdr})
+                req = urllib.request.Request(url, headers={'User-Agent': 'claude-code-cockpit', **hdr})
                 ctx = ssl.create_default_context()
                 try:
                     import certifi
@@ -3423,7 +3423,7 @@ def main():
     srv.daemon_threads = True
     _start_switchkit_server()
     _start_custom_scheduler()
-    _say(f'Claude Code 本地视图 v1.0.0 → {base_url}')
+    _say(f'Claude Code 驾驶舱 v1.0.0 → {base_url}')
     if want_open:
         def _delayed_open():
             time.sleep(0.6)

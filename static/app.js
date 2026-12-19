@@ -31,7 +31,7 @@
     query: '', open: new Set(), expanded: new Set(), subToggle: new Map(), openEv: new Set(),
     winSig: '', loading: false, lastStat: '',
     okCount: 0, failStreak: 0, lastOkTs: null, lastErr: '', dataMode: 'loading',
-    bannerSig: '', baseTitle: 'Claude Code 本地视图', csMode: 'default',
+    bannerSig: '', baseTitle: 'Claude Code 驾驶舱', csMode: 'default',
     chatKey: '', sending: false, pendingText: null, creating: false, newRouter: false, awaitReply: null, runningTask: null,
     memFile: '', memBody: '', ping: {}, routeMsg: '',
     routeMode: 'direct', providers: null, provEditing: null, provMsg: '', injectMsg: '', routerPrefInit: false,
@@ -1490,7 +1490,7 @@
     return t ? t.sessionId : null;
   }
 
-  function setBaseTitle(t) { state.baseTitle = t || 'Claude Code 本地视图'; updateDocTitle(); }
+  function setBaseTitle(t) { state.baseTitle = t || 'Claude Code 驾驶舱'; updateDocTitle(); }
   function updateDocTitle() {
     const n = state.windows.filter((w) => w.state === 'needs_user').length;
     document.title = (n ? `【需你操作 ${n}】` : '') + state.baseTitle;
@@ -1643,7 +1643,7 @@
     state.chatKey = newKey;
     const w = currentWindow();
     els.title.textContent = s.title || s.id;
-    setBaseTitle((s.title || s.id) + ' · Claude Code 本地视图');
+    setBaseTitle((s.title || s.id) + ' · Claude Code 驾驶舱');
     els.meta.innerHTML = metaLine(s, w, d.counts || {});
     els.composer.classList.remove('hidden');
     renderChatWinbar();
@@ -1678,7 +1678,7 @@
     const keyChanged = state.chatKey !== newKey;
     state.chatKey = newKey;
     els.title.textContent = '子代理 · ' + (sub.description || sub.id || '');
-    setBaseTitle('子代理 · Claude Code 本地视图');
+    setBaseTitle('子代理 · Claude Code 驾驶舱');
     els.meta.innerHTML = `<span class="state-chip inline">${esc(sub.agentType || 'agent')}</span><span>父会话 #${esc(String(sub.parent_session || '').slice(0, 8))}</span>${d.counts ? `<span>${d.counts.tools || 0} 工具</span>` : ''}`;
     els.composer.classList.remove('hidden');
     renderSubBanner();
@@ -1695,7 +1695,7 @@
     els.composer.classList.add('hidden');
     els.title.textContent = '会话';
     els.meta.textContent = '';
-    setBaseTitle('Claude Code 本地视图');
+    setBaseTitle('Claude Code 驾驶舱');
     els.events.innerHTML = `<div class="chat-empty">选择左侧窗口或会话</div>`;
   }
 
@@ -1704,7 +1704,7 @@
     state.chatKey = '';
     els.composer.classList.remove('hidden');
     els.title.textContent = w.label || '新窗口';
-    setBaseTitle(els.title.textContent + ' · Claude Code 本地视图');
+    setBaseTitle(els.title.textContent + ' · Claude Code 驾驶舱');
     els.meta.innerHTML = metaLine(null, w, null);
     renderChatWinbar();
     els.artifacts.classList.add('hidden');
@@ -1728,7 +1728,7 @@
     els.artifacts.classList.add('hidden');
     els.title.textContent = '读取失败';
     els.meta.textContent = '';
-    setBaseTitle('读取失败 · Claude Code 本地视图');
+    setBaseTitle('读取失败 · Claude Code 驾驶舱');
     els.events.innerHTML = `<div class="chat-empty">读取失败：${esc(msg || '')}</div>`;
   }
 
@@ -1776,7 +1776,7 @@
     els.artifacts.classList.add('hidden');
     els.title.textContent = '子代理' + (opts.desc ? ' · ' + opts.desc : '');
     els.meta.textContent = '加载中…';
-    setBaseTitle('子代理 · Claude Code 本地视图');
+    setBaseTitle('子代理 · Claude Code 驾驶舱');
     renderSubBanner();
     els.events.innerHTML = `<div class="chat-empty">加载中…</div>`;
     updateComposerUi();

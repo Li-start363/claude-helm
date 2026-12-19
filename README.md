@@ -1,8 +1,8 @@
-# Claude Code 本地视图
+# Claude Code 驾驶舱
 
 > 轻巧的 Claude Code CLI 本机可视化工作台：多窗口巡视、会话接续/压缩、模型路由、定时任务、MCP 与记忆 / Skills，都收在一个本地网页里。
 
-`Claude Code 本地视图` 是一个跑在自己电脑上的本地运行台（默认 `http://127.0.0.1:8765`）。macOS App 使用原生桌面窗口承载界面（也可在浏览器访问同一地址）。它不替代 Claude Code CLI，而是把本机已有的 CLI 会话和配置“看得见、点得动”：左边栏同时看所有窗口在干什么，直接给窗口发消息，不用盯着终端；需要时一键做上下文接续或压缩；也可以把模型请求经过本机代理分到「决策层 / 执行层」两个模型。
+`Claude Code 驾驶舱` 是一个跑在自己电脑上的本地运行台（默认 `http://127.0.0.1:8765`）。macOS App 使用原生桌面窗口承载界面（也可在浏览器访问同一地址）。它不替代 Claude Code CLI，而是把本机已有的 CLI 会话和配置“看得见、点得动”：左边栏同时看所有窗口在干什么，直接给窗口发消息，不用盯着终端；需要时一键做上下文接续或压缩；也可以把模型请求经过本机代理分到「决策层 / 执行层」两个模型。
 
 - **纯本机回环**：服务只监听 `127.0.0.1`，不上传任何数据、不需要注册账号；页面资源无 CDN 依赖。
 - **带自己的 API**：模型仍然用你自己的供应商配置 / API Key；自带「直通」供应商管理（可读取 CC Switch 数据，也可直接新增）。
@@ -12,8 +12,8 @@
 
 ## 下载安装（macOS Apple Silicon）
 
-1. 到 [Releases](https://github.com/Li-start363/claude-code-local-view/releases/tag/v1.0.0) 下载 `Claude-Code-Local-View-1.0.0-arm64.dmg`。
-2. 双击打开 DMG，把「Claude Code 本地视图.app」拖到 `Applications`。
+1. 到 [Releases](https://github.com/Li-start363/claude-code-cockpit/releases/tag/v1.0.0) 下载 `Claude-Code-Cockpit-1.0.0-arm64.dmg`。
+2. 双击打开 DMG，把「Claude Code 驾驶舱.app」拖到 `Applications`。
 3. 首次打开若提示“无法验证开发者”，请右键 App → 打开（或在 系统设置 → 隐私与安全性 中允许）；本地构建仅做了 ad-hoc 签名，未做 Apple 公证。
 4. 双击 App：自动启动内置本地服务，并在**原生桌面窗口**（macOS WebKit，不跳转浏览器）打开界面。App 已内置 Python 运行时，无需额外安装 Python；但仍要求本机已安装并登录 **Claude Code CLI**。
 
@@ -82,8 +82,8 @@
 ## 从源码运行
 
 ```bash
-git clone https://github.com/Li-start363/claude-code-local-view.git
-cd claude-code-local-view
+git clone https://github.com/Li-start363/claude-code-cockpit.git
+cd claude-code-cockpit
 
 # 启动（默认 127.0.0.1:8765）
 python3 -I server.py --port 8765
@@ -136,7 +136,7 @@ macOS 也可以直接双击 `start.command`（等价于 `python3 -I server.py --
 ## 目录结构
 
 ```
-claude-code-local-view/
+claude-code-cockpit/
 ├── server.py              # 本地 HTTP 服务 + 内置路由代理 + 调度线程
 ├── static/
 │   ├── index.html
