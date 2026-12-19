@@ -69,6 +69,8 @@ PREFS_CFG = HOME / '.config' / 'claude-local-view' / 'prefs.json'
 CCSWITCH_DB = HOME / '.cc-switch' / 'cc-switch.db'
 LIVE_SETTINGS = HOME / '.claude' / 'ccswitch-live' / 'settings.json'
 MCP_DESC_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_desc.json'
+WINDOW_TITLES_CFG = HOME / '.config' / 'claude-local-view' / 'window_titles.json'
+TITLE_LOCK = threading.Lock()
 MCP_CATALOG_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_catalog_cache.json'
 MCP_BUILTIN_DESC = {
     'tavily': '联网搜索与网页内容抓取（Tavily API），给模型查资料用。',
@@ -668,6 +670,46 @@ def _classify_job(d):
     return 'waiting', '后台任务 ' + (raw or '?')
 
 
+def _load_window_titles():
+    try:
+        if WINDOW_TITLES_CFG.is_file():
+            d = json.loads(WINDOW_TITLES_CFG.read_text(encoding='utf-8'))
+            if isinstance(d, dict):
+                return {str(k): str(v) for k, v in d.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_window_titles(titles):
+    try:
+        WINDOW_TITLES_CFG.parent.mkdir(parents=True, exist_ok=True)
+        tmp = str(WINDOW_TITLES_CFG) + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(titles, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, str(WINDOW_TITLES_CFG))
+    except Exception as e:
+        _log_err('save_window_titles', e)
+
+
+def _set_window_title(d):
+    sid = str(d.get('sessionId') or '').strip()
+    if not sid:
+        return {'ok': False, 'error': '缺少窗口 sessionId'}
+    title = d.get('title')
+    if not isinstance(title, str):
+        return {'ok': False, 'error': '标题类型不合法'}
+    title = re.sub(r'\s+', ' ', title).strip()[:80]
+    with TITLE_LOCK:
+        titles = _load_window_titles()
+        if title:
+            titles[sid] = title
+        else:
+            titles.pop(sid, None)
+        _save_window_titles(titles)
+    return {'ok': True, 'sessionId': sid, 'title': title}
+
+
 def list_windows():
     """当前打开的窗口：交互会话(~/.claude/sessions) + 活跃/近期后台任务(jobs)。只读。
     每个窗口附带 state/state_label/state_reason 与 active 子代理列表。"""
@@ -786,6 +828,16 @@ def list_windows():
     wins.sort(key=lambda w: (STATE_PRIORITY.get(w.get('state'), 9), -(w.get('activity_ts') or 0), -(w.get('mtime') or 0)))
     n_inter = sum(1 for w in wins if w.get('kind') == 'interactive')
     n_bg = sum(1 for w in wins if w.get('kind') == 'background')
+    try:
+        titles = _load_window_titles()
+    except Exception:
+        titles = {}
+    for w in wins:
+        sidv = w.get('sessionId')
+        if sidv and sidv in titles:
+            w['custom_title'] = titles[sidv]
+            w['title'] = titles[sidv]
+            w['responsibility'] = titles[sidv]
     return {'windows': wins, 'interactive_count': n_inter, 'background_count': n_bg, 'ts': now}
 
 
@@ -3435,7 +3487,7 @@ def _session_compact(sid, pid=None):
     if not info:
         if _live_records_for_sid(sid):
             return {'ok': False, 'code': 'external',
-                    'error': '外部 CLI 窗口无法从视图代发斜杠命令：请在对应终端窗口输入 /compact（若不需要保留对话，也可用「清理后接续」）'}
+                    'error': '外部 CLI 窗口无法从视图代发斜杠命令：请在对应终端窗口输入 /compact（若不需要保留对话，也可用「本窗接续」）'}
         return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
     res = _managed_send(sid, '/compact')
     if res.get('ok'):
@@ -3724,6 +3776,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/session/send':
                 self._send(200, send_to_session(d.get('sessionId') or '', d.get('text') or '', pid=d.get('pid'),
                                                 images=d.get('images')))
+                return
+            if path == '/api/window/title':
+                self._send(200, _set_window_title(d))
                 return
             if path == '/api/session/close':
                 self._send(200, close_session(d.get('sessionId') or '', pid=d.get('pid')))

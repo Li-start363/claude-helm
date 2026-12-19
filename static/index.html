@@ -7,7 +7,7 @@
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
+<body data-theme="white">
 <div id="app">
   <aside class="sidebar">
     <div class="brand">
@@ -45,6 +45,12 @@
       <button class="tab" data-tab="mcp">MCP</button>
       <button class="tab" data-tab="memory">记忆与Skills</button>
       <span class="topbar-spacer"></span>
+      <div class="theme-switch" id="theme-switch" role="group" aria-label="界面样式">
+        <span>样式</span>
+        <button type="button" data-theme="white">A · 白玉</button>
+        <button type="button" data-theme="dark">B · 墨夜</button>
+        <button type="button" data-theme="paper">C · 暖纸</button>
+      </div>
       <span class="live-dot" title="自动刷新中"></span>
     </nav>
     <div id="global-banner" class="global-banner hidden"></div>
@@ -53,6 +59,15 @@
     <div id="view-overview" class="view"></div>
 
     <section id="view-chat" class="view chat hidden">
+      <div class="cli-banner" id="cli-banner">
+        <pre class="cli-logo"> ▐▛███▜▌
+▝▜█████▛▘
+  ▘▘ ▝▝</pre>
+        <div>
+          <div class="cli-banner-title">Claude Code <span class="c-dim">v1.0.0</span></div>
+          <div class="cli-banner-sub" id="cli-banner-sub"></div>
+        </div>
+      </div>
       <header class="chat-head">
         <div class="chat-head-left">
           <h1 id="title"></h1>
@@ -70,11 +85,12 @@
         <div class="composer-box cli-style">
           <div id="composer-attachments" class="composer-attachments hidden"></div>
           <div class="composer-line">
-            <span class="composer-prompt" aria-hidden="true">&gt;</span>
-            <textarea id="composer-input" rows="2" placeholder="输入消息…（Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史 · Esc 撤回）"></textarea>
+            <span class="composer-prompt" aria-hidden="true">❯</span>
+            <textarea id="composer-input" rows="2" placeholder="输入消息…（Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史 · Esc 撤回 · 可粘贴图片）"></textarea>
             <button id="composer-send" class="send-btn">发送</button>
           </div>
         </div>
+        <div class="cli-foot-hint"><span>? for shortcuts</span><span>·</span><span>Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史 · Esc 撤回</span><span class="sp"></span><span>⏵⏵ accept edits on (shift+tab to cycle)</span></div>
       </footer>
     </section>
 
@@ -222,12 +238,15 @@
       <div id="cont-source" class="route-note"></div>
       <div class="pf-actions cont-actions">
         <button class="btn-ghost" id="cont-cancel">取消</button>
-        <button class="btn-ghost" id="cont-replace">清理后接续…</button>
+        <button class="btn-ghost" id="cont-replace">本窗接续…</button>
         <button class="btn-primary" id="cont-new">发送到新窗口</button>
       </div>
     </div>
   </div>
 </div>
+<script>
+(function(){try{var t=localStorage.getItem('helm_theme');if(t==='white'||t==='dark'||t==='paper')document.body.setAttribute('data-theme',t);}catch(e){}})();
+</script>
 <script src="/static/app.js"></script>
 </body>
 </html>

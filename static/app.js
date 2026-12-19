@@ -419,7 +419,7 @@
       <button class="ctx-menu-item" data-win-action="open">打开会话</button>
       <div class="ctx-menu-sep"></div>
       <button class="ctx-menu-item" data-win-action="cont-new">接续：生成提示词并发送到新窗口（本窗口继续）</button>
-      <button class="ctx-menu-item" data-win-action="cont-replace">接续：生成提示词 → 清理本窗口并填入</button>
+      <button class="ctx-menu-item" data-win-action="cont-replace">本窗接续：生成提示词 → 填入本窗口</button>
       ${w.managed ? '<div class="ctx-menu-sep"></div><button class="ctx-menu-item danger" data-win-action="close-win">关闭窗口</button>' : ''}`;
     m.classList.remove('hidden');
     const mw = 270;
@@ -464,7 +464,7 @@
     if (btnRep) {
       btnRep.disabled = state.contLoading || !state.contPrompt;
       btnRep.title = t.managed ? '清空本窗口（上下文归零）并填入接续提示词' : '将结束该外部窗口进程（转录保留）并新建窗口填入接续提示词';
-      btnRep.textContent = t.managed ? '清空本窗并接续…' : '结束本窗进程并接续…';
+      btnRep.textContent = t.managed ? '本窗接续…' : '本窗接续（结束本窗进程）…';
       btnRep.classList.toggle('danger-line', !t.managed);
       btnRep.classList.toggle('pref', state.contPref === 'replace');
     }
@@ -561,7 +561,7 @@
       const close = w.managed && w.sessionId ? `<button class="wclose" data-close-sid="${esc(w.sessionId)}" title="关闭窗口">×</button>` : '';
       const mkey = key;
       const menuOpen = state.openWinMenus.has(mkey);
-      const repLabel = w.managed ? '清理后接续（清空本窗）' : '清理后接续（结束本窗进程）';
+      const repLabel = w.managed ? '本窗接续' : '本窗接续（结束本窗进程）';
       const menuHtml = menuOpen ? `<div class="win-menu-inline" data-menu-for="${esc(mkey)}">
           <div class="wim-head">窗口功能${w.context_pct >= 80 ? ' · <b class="wim-warn">上下文已超 80%</b>' : ''}</div>
           <button class="wim-item" data-win-action="open" data-sid="${esc(w.sessionId || '')}" data-win="${esc(key)}">打开会话</button>
@@ -658,7 +658,7 @@
         </div>
         <span class="state-chip ${esc(w.state)}">${esc(m.label)}</span>
       </div>
-      <div class="wc-resp">${esc(title || '（未命名）')}</div>
+      <div class="wc-resp-row"><div class="wc-resp">${esc(title || '（未命名）')}</div>${w.sessionId ? `<button class="wc-edit-btn" type="button" data-edit-title="${esc(w.sessionId)}" title="编辑窗口标题">✎ 编辑</button>` : ''}</div>
       ${modelRow}
       ${hookBadgeHtml(w)}
       <div class="wc-reason">${esc(w.state_reason || '')}</div>
@@ -668,7 +668,43 @@
     </article>`;
   }
 
+  function startEditWindowTitle(btn) {
+    const sid = btn.dataset.editTitle;
+    if (!sid) return;
+    const row = btn.closest('.wc-resp-row');
+    const res = row && row.querySelector('.wc-resp');
+    if (!res || res.isContentEditable) return;
+    const orig = res.textContent;
+    res.setAttribute('contenteditable', 'true');
+    res.focus();
+    try { const r = document.createRange(); r.selectNodeContents(res); const sel = window.getSelection(); sel.removeAllRanges(); sel.addRange(r); } catch (e) {}
+    btn.classList.add('on'); btn.textContent = '✓ 完成';
+    let done = false;
+    const finish = async (save) => {
+      if (done) return; done = true;
+      res.removeAttribute('contenteditable');
+      btn.classList.remove('on'); btn.textContent = '✎ 编辑';
+      res.removeEventListener('blur', onBlur); res.removeEventListener('keydown', onKey);
+      if (!save) { res.textContent = orig; return; }
+      const title = res.textContent.replace(/\s+/g, ' ').trim();
+      try {
+        const r = await postJson('/api/window/title', { sessionId: sid, title });
+        if (!r.ok) alert(r.error || '保存失败');
+      } catch (e) { alert('保存失败：' + e.message); }
+      state.winSig = '';
+      await refreshAll();
+    };
+    const onBlur = () => finish(true);
+    const onKey = (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); res.blur(); }
+      if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    };
+    res.addEventListener('blur', onBlur);
+    res.addEventListener('keydown', onKey);
+  }
+
   function renderOverview() {
+    if (document.activeElement && document.activeElement.isContentEditable) return;
     const el = els.viewOverview;
     const prevTop = el.scrollTop;
     const act = document.activeElement;
@@ -1523,6 +1559,8 @@
     if (!w) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
     const m = sm(w);
     const key = winKey(w);
+    const cbs = document.getElementById('cli-banner-sub');
+    if (cbs) cbs.textContent = (shortModel(w.model || '') || '当前通道') + (w.cwd ? ' · ' + w.cwd : '');
     bar.classList.remove('hidden');
     bar.innerHTML = `<div class="cwb-row">
         <span class="state-chip ${esc(w.state)}"><span class="state-dot ${esc(w.state)}"></span>${esc(m.label)}</span>
@@ -2127,6 +2165,8 @@
       container.addEventListener('click', (e) => {
         const closeBtn = e.target.closest('[data-close-sid]');
         if (closeBtn) { e.stopPropagation(); closeWindow(closeBtn.dataset.closeSid); return; }
+        const edBtn = e.target.closest('[data-edit-title]');
+        if (edBtn) { e.stopPropagation(); startEditWindowTitle(edBtn); return; }
         if (e.target.closest('[data-ctx-menu]')) return;
         if (e.target.closest('.sub-item[data-aid]')) return;
         if (e.target.closest('.sub-block')) return;
@@ -2461,9 +2501,19 @@
     document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshAll(); });
   }
 
+  function applyTheme(t) {
+    if (['white', 'dark', 'paper'].indexOf(t) < 0) t = 'white';
+    document.body.setAttribute('data-theme', t);
+    try { localStorage.setItem('helm_theme', t); } catch (e) {}
+    $$('#theme-switch button[data-theme]').forEach((b) => b.classList.toggle('active', b.dataset.theme === t));
+  }
+
   async function init() {
     bindEls();
     bindEvents();
+    applyTheme(document.body.getAttribute('data-theme') || 'white');
+    const tsw = document.getElementById('theme-switch');
+    if (tsw) tsw.addEventListener('click', (e) => { const b = e.target.closest('button[data-theme]'); if (b) applyTheme(b.dataset.theme); });
     setSide('windows');
     state.tab = 'overview';
     await Promise.all([refreshAll(), fetchRoute(), fetchCsMode()]);
