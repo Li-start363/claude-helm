@@ -135,7 +135,10 @@
   }
   function hookBadgeHtml(w) {
     const h = w && w.hooks;
-    if (!h || !h.total) return '';
+    if (!h) return '';
+    if (!h.total) {
+      return `<button type="button" class="win-hooks off" data-hook-win="${esc(winKey(w))}" title="当前 ~/.claude/settings.json 未配置 hooks（新用户默认可能没有，点击查看机制页）">🪝 钩子未配置</button>`;
+    }
     const ok = h.ok || 0, total = h.total || 1;
     const all = ok >= total;
     const miss = (h.missing || []).join('、');
@@ -691,7 +694,7 @@
       return `<span class="sum-chip ${k}"><span class="state-dot ${k}"></span>${esc(m.label)} <b>${counts[k]}</b></span>`;
     }).join('');
     let interHtml = inter.map(windowCardHtml).join('');
-    if (!inter.length) interHtml = `<div class="ov-empty">没有打开的窗口</div>`;
+    if (!inter.length) interHtml = `<div class="ov-empty">还没有打开的窗口：点左上「＋ 新建窗口」开始；或直接在终端运行 claude，已打开的 CLI 会话会自动出现在左侧列表。</div>`;
     let onboard = '';
     if (state.diag && !state.diag.ok) {
       const bad = (state.diag.items || []).filter((i) => !i.ok && ['cli', 'provider'].includes(i.key));
@@ -1456,6 +1459,7 @@
         </div></div></div>
       ${activeNames.length ? `<div class="active-mods"><span class="am-label">当前活跃模块</span>${activeNames.map((n) => `<span class="am-chip">${esc(n)}</span>`).join('')}</div>` : ''}
       <section class="mech-sec"><h3>激活标志 <span class="sec-note">= 对应机制最近被触发过的打点记录（不代表正在执行，也不代表成功）</span></h3><div class="flag-grid">${flagCards}</div></section>
+      ${hooks.length ? '' : '<section class="mech-sec"><div class="muted-line">尚未检测到 hooks：机制/hooks 是可选配置，新电脑未配置属于正常；你仍可正常使用 Claude Helm 的窗口、会话与路由。</div></section>'}
       <section class="mech-sec"><h3>机制模块 <span class="sec-note">活跃 = 15 分钟内成功跑过；空闲 = 超过 15 分钟没触发（低频不等于失效）</span></h3><div class="tbl-wrap"><table class="mech-tbl">
         <thead><tr><th>模块（中文说明）</th><th>触发时机</th><th>状态</th><th>最近心跳</th><th>距今</th><th>退出码/结束</th></tr></thead>
         <tbody>${hookRows || '<tr><td colspan="6" class="muted-line">无</td></tr>'}</tbody></table></div></section>

@@ -33,7 +33,34 @@ SETTINGS_PATH = HOME / '.claude' / 'settings.json'
 HERE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent)))
 STATIC = HERE / 'static'
 VENDOR = HERE / 'vendor'
-CLAUDE_BIN = str(HOME / '.local' / 'bin' / 'claude') if (HOME / '.local' / 'bin' / 'claude').is_file() else (shutil.which('claude') or 'claude')
+def _find_claude_bin():
+    cands = [
+        HOME / '.local' / 'bin' / 'claude',
+        Path('/opt/homebrew/bin/claude'),
+        Path('/usr/local/bin/claude'),
+        HOME / '.npm-global' / 'bin' / 'claude',
+        HOME / '.local' / 'share' / 'claude' / 'bin' / 'claude',
+    ]
+    try:
+        nvm = HOME / '.nvm' / 'versions' / 'node'
+        if nvm.is_dir():
+            for d in sorted(nvm.iterdir(), reverse=True):
+                cands.append(d / 'bin' / 'claude')
+    except Exception:
+        pass
+    for c in cands:
+        try:
+            if c.is_file():
+                return str(c)
+        except Exception:
+            continue
+    w = shutil.which('claude')
+    if w:
+        return w
+    return 'claude'
+
+
+CLAUDE_BIN = _find_claude_bin()
 HOME_PROJECT_KEY = '-' + re.sub(r'[^A-Za-z0-9]+', '-', str(HOME).strip('/')).strip('-')
 MEMORY_DIR = PROJECTS / HOME_PROJECT_KEY / 'memory'
 SWITCHKIT_PORT = 8787
@@ -1445,10 +1472,15 @@ def _mcp_builtin_for(s):
 
 
 def _mcp_read_servers():
+    cjf = HOME / '.claude.json'
+    if not cjf.is_file():
+        return {}, {}, None
     try:
-        cj = json.loads((HOME / '.claude.json').read_text(encoding='utf-8'))
+        cj = json.loads(cjf.read_text(encoding='utf-8'))
     except Exception as e:
         return None, None, f'读不到 ~/.claude.json: {e}'
+    if not isinstance(cj, dict):
+        return {}, {}, None
     proj = (cj.get('projects') or {}).get(str(HOME)) or {}
     servers = {}
     for name, cfg in (cj.get('mcpServers') or {}).items():
@@ -1566,19 +1598,25 @@ def _mcp_add(d):
         args = [str(x) for x in args_raw]
     else:
         args = []
-    try:
-        cj = json.loads((HOME / '.claude.json').read_text(encoding='utf-8'))
-    except Exception as e:
-        return {'ok': False, 'error': f'读不到 ~/.claude.json: {e}'}
+    cjf = HOME / '.claude.json'
+    cj = {}
+    if cjf.is_file():
+        try:
+            cj = json.loads(cjf.read_text(encoding='utf-8'))
+        except Exception as e:
+            return {'ok': False, 'error': f'读不到 ~/.claude.json: {e}'}
+        if not isinstance(cj, dict):
+            cj = {}
     mcp = cj.setdefault('mcpServers', {})
     existed = name in mcp
     mcp[name] = {'type': 'stdio', 'command': cmd, 'args': args, 'env': (mcp.get(name) or {}).get('env') or {}}
     backup = ''
     try:
-        bdir = HOME / '.claude' / f'snapshot-{time.strftime("%Y%m%d-%H%M%S")}-mcp-add'
-        bdir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(str(HOME / '.claude.json'), str(bdir / 'claude.json'))
-        backup = str(bdir / 'claude.json')
+        if cjf.is_file():
+            bdir = HOME / '.claude' / f'snapshot-{time.strftime("%Y%m%d-%H%M%S")}-mcp-add'
+            bdir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(str(cjf), str(bdir / 'claude.json'))
+            backup = str(bdir / 'claude.json')
     except Exception:
         pass
     try:
@@ -3461,8 +3499,6 @@ def main():
     a = ap.parse_args()
     want_open = bool(a.open or (getattr(sys, 'frozen', False) and not os.environ.get('CCVIEW_NO_OPEN')))
     base_url = f'http://127.0.0.1:{a.port}'
-    if not PROJECTS.is_dir():
-        raise SystemExit(f'找不到 {PROJECTS}')
     try:
         srv = ThreadingHTTPServer(('127.0.0.1', a.port), Handler)
     except OSError as e:

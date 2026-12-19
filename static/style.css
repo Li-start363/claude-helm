@@ -764,3 +764,7 @@ details.tool, details.thinking { margin-left: 35px; }
 .win-hooks { display: inline-flex; align-items: center; margin-top: 4px; max-width: 100%; border: 1px solid #b9d9c4; background: #e3efe7; color: #2f6b45; border-radius: 6px; padding: 1px 6px; font-size: 10px; font-weight: 600; font-family: inherit; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .win-hooks:hover { filter: brightness(.97); }
 .win-hooks.bad { border-color: #e3c1b7; background: #fbe9e3; color: #a93226; }
+
+.win-hooks.off { border-color: var(--line); background: #f4f1ea; color: var(--muted); cursor: pointer; }
+
+.mcp-rec-note .btn-ghost { white-space: nowrap !important; flex-shrink: 0; min-width: 62px; padding: 4px 8px; }

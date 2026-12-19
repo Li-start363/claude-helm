@@ -12,3 +12,5 @@ GITHUB_简介.md
 # local runtime files
 *.log
 .DS_Store
+
+PROMO/

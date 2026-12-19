@@ -1,0 +1,101 @@
+# Claude Helm
+
+[中文](README.md) | **English**
+
+![Claude Helm overview](docs/screenshot-overview.png)
+
+![Claude Helm MCP catalog](docs/screenshot-mcp.png)
+
+> A lightweight local cockpit for the Claude Code CLI: watch multiple sessions, send messages, continue/compact context, route models, manage scheduled tasks, MCP servers, memory and Skills — all in one native macOS window.
+
+`Claude Helm` runs locally on your Mac (loopback only, `127.0.0.1:8765`). It does not replace Claude Code CLI; it visualizes and operates the sessions and configuration already on your machine. The macOS app uses a native WebKit window, and the same UI is also available at `http://127.0.0.1:8765`.
+
+- **Local-first**: binds to `127.0.0.1` only, no account, no telemetry, no CDN assets.
+- **Bring your own API**: uses your existing Claude Code configuration or providers / API keys you add in the app.
+- **CLI under the hood**: reads `~/.claude` sessions, config, MCP and Skills; snapshots config files before writing, never modifies global `CLAUDE.md` or installs hooks automatically.
+
+Current version: **v1.0.0** — see [CHANGELOG.md](CHANGELOG.md).
+
+## Download (macOS Apple Silicon)
+
+1. Get `Claude-Helm-1.0.0-arm64.dmg` from [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.0.0).
+2. Open the DMG and drag **Claude Helm.app** to `Applications`.
+3. First launch: if macOS warns about an unidentified developer, right-click the app → **Open** (or allow it in System Settings → Privacy & Security). The build is ad-hoc signed and not Apple-notarized.
+4. Double-click **Claude Helm**: it starts the embedded server and opens a native desktop window (no browser tab). Closing the app stops the server.
+
+Requirements: macOS 11+ (Apple Silicon / arm64 for the DMG), Claude Code CLI installed and signed in. The app bundles its own Python runtime. Intel Macs and Linux/Windows are not packaged yet.
+
+## Fresh machine first launch
+With only Claude Code CLI installed (no custom hooks, providers, or memory), Claude Helm opens to a clean state: 0 windows, onboarding hints for any missing setup, empty History/Memory/Tasks lists, per-window hooks badge showing `钩子未配置` when no hooks are configured, and a 9-item MCP recommended catalog. Nothing is created or modified until you add a provider, open a new window, or explicitly use a feature.
+
+## Features
+
+### Sidebar and windows
+- **Current windows / History** switch. Each window shows state (running / waiting / needs your action), responsibility, model, context usage bar (red `!` at ≥80%), tags (`in-app / router`, `in-app / direct`, `external`), subagent blocks.
+- Click a window card to inline-expand its actions (pushes lower cards down):
+  - Open session
+  - Continue in new window (keep the current one running)
+  - Clear/restart and continue (with confirmation)
+  - Compact current session (`/compact` for in-app windows; hint for external terminal windows)
+  - Close window (in-app windows only)
+- **＋ New window** dialog: initial task (optional), model (synced from the active direct provider's `/models`), working directory (folder picker), use dual-layer router (unchecked by default), skip permission prompts (detected default).
+- **Per-window hooks injection check** under every window's model/context row: `✓ 🪝 钩子注入成功 12/12` (based on real checks of registered hooks and script existence; red when missing; click to open Mechanism tab).
+
+### Chat view
+- Codex-like clean chat: user messages on the right with a clickable emoji avatar, Claude `✳` avatar on the left.
+- Consecutive thinking/tool calls collapse into `执行过程 · N 步`; while running, a single line with spinner and `✳` shows `正在思考…` / `正在执行 Bash：…`.
+- Bottom composer sends directly to the selected window:
+  - in-app window: stdin (stream-json)
+  - external terminal CLI window: UDS cross-session message addressed to that window's own socket + token
+- Every send/compact/continuation checks `sessionId + pid`; if a session has multiple live processes, it refuses to guess.
+- Subagent transcripts and edited-file list are viewable.
+
+### Routing
+- **Direct**: manage providers (name, note, base URL, API key, 1M-context flag, independent mapping for Sonnet/Opus/Fable/Haiku/Subagent). Import from CC Switch read-only or add manually. API key is masked; hover the input to reveal, leave to hide. `Use` writes `~/.claude/ccswitch-live/settings.json` (or `~/.claude/settings.json` env fallback) with an automatic snapshot; new windows pick it up.
+- **Dual-layer routing**: inject role-separation/execution mechanism into `~/.config/claude-local-view/mechanism/`, sync the current channel to decision/execution layers, route through the in-process proxy `127.0.0.1:8787`. Decision/execution models can be fetched/selected independently. The app must stay running for routing to work; undo-injection is available.
+
+### Tasks, MCP, Memory & Skills, Mechanism
+- **Tasks**: list Claude Code scheduled tasks and add custom cron tasks sent to a selected window. The app must stay open for custom tasks to fire.
+- **MCP**: shows configured MCP servers with running state and Chinese descriptions; refresh descriptions from GitHub (uses an available token from `GITHUB_TOKEN`/`GH_TOKEN`, `~/.config/claude-local-view/github_token`, or signed-in `gh`); recommended catalog with one-click add (snapshot before writing `~/.claude.json`).
+- **Memory & Skills**: browse `MEMORY.md`, memory entries, and `SKILL.md` files.
+- **Mechanism**: hooks table, heartbeat/active flags with plain-language explanation (an activation flag is only the latest trigger marker, not proof of running/success), docs, validation log.
+
+## Privacy and safety
+- Loopback only; write APIs verify Host/Origin.
+- Config writes create `~/.claude/snapshot-*-*` backups first; secrets are masked in API responses and stored in 600-mode files.
+- No telemetry, no external server, no automatic deletion of sessions or memory.
+
+## Run from source
+
+```bash
+git clone https://github.com/Li-start363/claude-helm.git
+cd claude-helm
+python3 -I server.py --port 8765
+# open http://127.0.0.1:8765  (or use --open)
+```
+
+Requires Python 3.9+ (tested with 3.13 on macOS); standard library only (`certifi` optional for HTTPS).
+
+## Known limitations
+- macOS only (tested); DMG is Apple Silicon/arm64, ad-hoc signed and not notarized.
+- External terminal windows cannot answer permission prompts from the web UI; sending requires `crossSessionInbound: accept`; `/compact` must be typed in the terminal for external windows.
+- Dual-layer routing and custom scheduled tasks require this app to stay running.
+- GitHub API is rate-limited when unauthenticated; the app reports this clearly and keeps cached descriptions.
+- A fresh machine without hooks/MCP/memory shows friendly empty states; hooks injection badge reads `钩子未配置` until hooks are configured.
+
+## Repository layout
+
+```
+claude-helm/
+├── server.py              # local HTTP server + embedded routing proxy + scheduler
+├── static/                # dependency-free frontend (HTML/CSS/JS)
+├── vendor/                # switchkit (MIT) for dual-layer routing
+├── macos/desktop.swift    # native WKWebView window wrapper
+├── start.command          # source-mode macOS launcher
+├── CHANGELOG.md
+└── LICENSE
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). `vendor/switchkit.py` is MIT; see `vendor/switchkit_LICENSE`.

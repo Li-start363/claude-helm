@@ -25,6 +25,11 @@
 - 提供 macOS Apple Silicon DMG：`Claude-Helm-1.0.0-arm64.dmg`；App 内置 Python 服务，双击后在系统原生桌面窗口（WKWebView）中打开界面，不跳转浏览器。
 - 每个窗口卡片下方显示独立的钩子注入检测结果（如 `✓ 🪝 钩子注入成功 12/12`）。
 
+### 全新电脑体验
+- 修复未运行过 Claude Code（没有 `~/.claude/projects` / `~/.claude.json`）时启动失败；缺失时自动按空状态对待。
+- 无 hooks 时窗口卡片显示 `🪝 钩子未配置`；总览/机制页提供空状态引导。
+- README 增加中英截图与「全新电脑第一次打开是什么样」说明；新增 `README.en.md`。
+
 ### 已知限制
 - 仅在 macOS 实测；无打包安装器；未适配 Windows/Linux。
 - 外部窗口权限确认无法从网页操作；外部 `/compact` 需终端手动输入。
