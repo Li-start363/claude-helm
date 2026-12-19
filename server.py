@@ -1210,10 +1210,11 @@ def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False,
             'started': time.time(), 'out_tail': [], 'err_tail': []}
     with MANAGED_LOCK:
         MANAGED[sid] = info
-        # 清理已退出的旧条目
-        for k in [k for k, v in MANAGED.items() if v['proc'].poll() is not None]:
-            if k != sid and time.time() - v.get('started', 0) > 60:
-                MANAGED.pop(k, None)
+        # 清理已退出的旧条目（注意：不能在推导式外引用推导式变量）
+        stale = [k for k, x in MANAGED.items()
+                 if k != sid and x['proc'].poll() is not None and time.time() - x.get('started', 0) > 60]
+        for k in stale:
+            MANAGED.pop(k, None)
 
     def drain(stream, buf):
         try:
