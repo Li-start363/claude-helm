@@ -2180,8 +2180,12 @@
         state.mcpRefreshing = true; state.mcpMsg = ''; renderMcp();
         postJson('/api/mcp/refresh', {}).then(async (res) => {
           state.mcpRefreshing = false;
-          const okN = res.ok ? (res.results || []).length : 0;
-          state.mcpMsg = res.ok ? `已刷新 ${okN} 个描述` : ('刷新失败：' + (res.error || ''));
+          const rs = res.results || [];
+          const okN = rs.filter((x) => x.ok).length;
+          const fails = rs.filter((x) => !x.ok);
+          if (!res.ok) state.mcpMsg = '刷新失败：' + (res.error || '');
+          else if (fails.length) state.mcpMsg = `已刷新 ${okN}/${rs.length} 个描述；失败 ${fails.length} 个：${(fails[0].error || '未知原因').slice(0, 80)}`;
+          else state.mcpMsg = `已刷新 ${okN} 个描述`;
           await fetchMcp();
           if (state.tab === 'mcp') renderMcp();
         });

@@ -62,6 +62,7 @@
 
 ### 5. MCP
 - 列出 `~/.claude.json` 中已配置的 MCP 工具及其运行状态，卡片以中文说明呈现；「↻ 刷新描述」并行查询 GitHub 缓存说明到 `~/.config/claude-local-view/mcp_desc.json`。
+- GitHub 请求自动使用可用 Token（环境变量 `GITHUB_TOKEN`/`GH_TOKEN`、`~/.config/claude-local-view/github_token`，或本机已登录的 `gh auth token`）；未登录遇到 403 限流时会明确提示原因并保留已有缓存说明。
 - 「＋ 新增 MCP」为**推荐列表**：内置 9 个已知来源的常用 MCP（记忆知识图谱、分步推理、文件系统、网页抓取、时间、Playwright、Context7、Chrome DevTools、arXiv），显示说明、GitHub 星标、最近更新和安装命令；点「一键添加」自动写入 `~/.claude.json` 的 `mcpServers`（写前自动快照），已安装项自动标记。GitHub 元数据每 24 小时刷新并缓存。
 - 仅接受白名单推荐项，不提供让用户直接手填任意命令的入口，降低误配风险。
 

@@ -1333,6 +1333,78 @@ def close_session(sid):
 
 
 # ---- MCP ----
+_GH_TOKEN_CACHE = [None]
+
+
+def _github_token():
+    """可选 GitHub Token：env / 配置文件 / 已登录的 gh CLI（只在本机内存使用，不返回给前端）。"""
+    if _GH_TOKEN_CACHE[0] is not None:
+        return _GH_TOKEN_CACHE[0]
+    tok = ''
+    for k in ('GITHUB_TOKEN', 'GH_TOKEN'):
+        v = str(os.environ.get(k) or '').strip()
+        if v:
+            tok = v
+            break
+    if not tok:
+        tf = HOME / '.config' / 'claude-local-view' / 'github_token'
+        try:
+            if tf.is_file():
+                tok = tf.read_text(encoding='utf-8').strip().splitlines()[0].strip()
+        except Exception:
+            pass
+    if not tok:
+        cands = []
+        w = shutil.which('gh')
+        if w:
+            cands.append(w)
+        for x in ('/opt/homebrew/bin/gh', '/usr/local/bin/gh'):
+            if x not in cands and os.path.isfile(x):
+                cands.append(x)
+        for exe in cands:
+            try:
+                r = subprocess.run([exe, 'auth', 'token'], capture_output=True, text=True, timeout=3)
+                t = (r.stdout or '').strip().splitlines()
+                if r.returncode == 0 and t and t[0].strip():
+                    tok = t[0].strip()
+                    break
+            except Exception:
+                continue
+    _GH_TOKEN_CACHE[0] = tok
+    return tok
+
+
+def _github_get_json(url, timeout=8):
+    import urllib.request
+    import urllib.error
+    import ssl
+    headers = {'User-Agent': 'claude-helm', 'Accept': 'application/vnd.github+json'}
+    tok = _github_token()
+    if tok:
+        headers['Authorization'] = 'Bearer ' + tok
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout, context=ctx) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        rem = ''
+        try:
+            rem = str(e.headers.get('X-RateLimit-Remaining') or '')
+        except Exception:
+            pass
+        if e.code in (403, 429):
+            if rem == '0':
+                raise RuntimeError('GitHub API 限流（403，当前未登录额度已用尽）：请稍后重试，或把 GitHub Token 写入 ~/.config/claude-local-view/github_token')
+            raise RuntimeError(f'GitHub API 限流/拒绝访问（HTTP {e.code}）：请稍后重试')
+        raise RuntimeError(f'GitHub API HTTP {e.code}')
+
+
 def _mcp_desc_cache_load():
     try:
         d = json.loads(MCP_DESC_CACHE.read_text(encoding='utf-8'))
@@ -1443,19 +1515,17 @@ def _mcp_refresh():
 
     def lookup(name, q):
         try:
-            import urllib.request
             import urllib.parse
-            import ssl
+            cached = cache.get(q) or {}
+            repo = str(cached.get('repo') or '').strip()
+            if repo:
+                d = _github_get_json('https://api.github.com/repos/' + repo, timeout=8)
+                cache[q] = {'description': d.get('description') or '', 'repo': d.get('full_name') or repo,
+                            'url': d.get('html_url') or cached.get('url') or '', 'ts': time.time()}
+                results.append({'name': name, 'ok': True, 'repo': cache[q]['repo'], 'desc': cache[q]['description']})
+                return
             url = 'https://api.github.com/search/repositories?per_page=1&q=' + urllib.parse.quote(q)
-            req = urllib.request.Request(url, headers={'User-Agent': 'claude-helm', 'Accept': 'application/vnd.github+json'})
-            ctx = ssl.create_default_context()
-            try:
-                import certifi
-                ctx = ssl.create_default_context(cafile=certifi.where())
-            except Exception:
-                pass
-            with urllib.request.urlopen(req, timeout=6, context=ctx) as r:
-                d = json.loads(r.read())
+            d = _github_get_json(url, timeout=8)
             items = d.get('items') or []
             if items:
                 it = items[0]
@@ -1465,7 +1535,7 @@ def _mcp_refresh():
             else:
                 results.append({'name': name, 'ok': False, 'error': 'GitHub 无结果'})
         except Exception as e:
-            results.append({'name': name, 'ok': False, 'error': str(e)[:80]})
+            results.append({'name': name, 'ok': False, 'error': str(e)[:180]})
 
     threads = []
     for s in servers.values():
@@ -1586,19 +1656,7 @@ def _mcp_catalog_gh(force=False):
 
     def fetch(repo):
         try:
-            import urllib.request
-            import ssl
-            ctx = None
-            try:
-                import certifi
-                ctx = ssl.create_default_context(cafile=certifi.where())
-            except Exception:
-                ctx = ssl.create_default_context()
-            url = 'https://api.github.com/repos/' + repo
-            req = urllib.request.Request(url, headers={'User-Agent': 'claude-helm',
-                                                       'Accept': 'application/vnd.github+json'})
-            with urllib.request.urlopen(req, timeout=7, context=ctx) as r:
-                d = json.loads(r.read())
+            d = _github_get_json('https://api.github.com/repos/' + repo, timeout=8)
             cache[repo] = {
                 'stars': d.get('stargazers_count'),
                 'description': d.get('description') or '',
@@ -1608,7 +1666,7 @@ def _mcp_catalog_gh(force=False):
                 'ts': now,
             }
         except Exception as e:
-            errors.append(repo + ': ' + str(e)[:70])
+            errors.append(repo + ': ' + str(e)[:140])
 
     threads = []
     for repo in repos:
