@@ -1647,7 +1647,7 @@
     if (!ta) return;
     try {
       ta.style.height = 'auto';
-      ta.style.height = Math.max(36, Math.min(160, ta.scrollHeight || 36)) + 'px';
+      ta.style.height = Math.max(34, Math.min(160, ta.scrollHeight || 34)) + 'px';
     } catch (err) {}
   }
   function renderComposerAttachments() {

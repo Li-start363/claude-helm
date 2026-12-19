@@ -1448,3 +1448,9 @@ body[data-theme="paper"] {
 .btn-ghost:disabled{opacity:.45;cursor:not-allowed;}
 .debug-modal-box{width:min(1180px,96vw);height:88vh;max-height:88vh;}
 .debug-frame{flex:1;width:100%;border:none;border-radius:0 0 12px 12px;background:#fff;}
+
+/* composer-line-same-row-fix: 让「发消息给…」提示与 ❯ 箭头、发送按钮同一行 */
+#view-chat .composer-box.cli-style .composer-line{align-items:flex-start;}
+#view-chat .composer-box.cli-style textarea{min-height:34px;padding:6px 0;line-height:1.6;}
+#view-chat .composer-box.cli-style .composer-prompt{padding:6px 0;line-height:1.6;}
+#view-chat .composer-box.cli-style .send-btn{align-self:flex-start;margin-top:2px;}
