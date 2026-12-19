@@ -1,0 +1,211 @@
+import Cocoa
+import WebKit
+
+class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate {
+    var window: NSWindow!
+    var webView: WKWebView!
+    var serverProcess: Process?
+    var loadTries = 0
+    let baseURL = "http://127.0.0.1:8765"
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        setupMenu()
+
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let w = min(1320, visible.width - 80)
+        let h = min(860, visible.height - 60)
+        let frame = NSRect(x: visible.midX - w / 2, y: visible.midY - h / 2, width: w, height: h)
+        window = NSWindow(contentRect: frame,
+                          styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                          backing: .buffered, defer: false)
+        window.title = "Claude Code 本地视图"
+        window.minSize = NSSize(width: 960, height: 620)
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .default()
+        webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
+        webView.autoresizingMask = [.width, .height]
+        webView.uiDelegate = self
+        webView.navigationDelegate = self
+        window.contentView?.addSubview(webView)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+
+        startServerIfNeeded()
+        waitForServer()
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        if let p = serverProcess, p.isRunning { p.terminate() }
+    }
+
+    func setupMenu() {
+        let mainMenu = NSMenu()
+
+        let appItem = NSMenuItem()
+        mainMenu.addItem(appItem)
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 Claude Code 本地视图",
+                        action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(NSMenuItem.separator())
+        appMenu.addItem(withTitle: "隐藏 Claude Code 本地视图",
+                        action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "退出 Claude Code 本地视图",
+                        action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appItem.submenu = appMenu
+
+        let editItem = NSMenuItem()
+        mainMenu.addItem(editItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(NSMenuItem.separator())
+        editMenu.addItem(withTitle: "剪切", action: Selector(("cut:")), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "复制", action: Selector(("copy:")), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: Selector(("paste:")), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: Selector(("selectAll:")), keyEquivalent: "a")
+        editItem.submenu = editMenu
+
+        let viewItem = NSMenuItem()
+        mainMenu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "显示")
+        let reloadItem = NSMenuItem(title: "重新载入", action: #selector(reloadPage), keyEquivalent: "r")
+        reloadItem.target = self
+        viewMenu.addItem(reloadItem)
+        viewItem.submenu = viewMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc func reloadPage() {
+        webView?.reload()
+    }
+
+    func startServerIfNeeded() {
+        guard let res = Bundle.main.resourceURL else { return }
+        let exe = res.appendingPathComponent("server/ccview-server")
+        guard FileManager.default.isExecutableFile(atPath: exe.path) else { return }
+        let p = Process()
+        p.executableURL = exe
+        p.arguments = ["--port", "8765"]
+        var env = ProcessInfo.processInfo.environment
+        env["CCVIEW_FROM_DESKTOP_APP"] = "1"
+        p.environment = env
+        let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/claude-local-view")
+        try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("server.log")
+        if !FileManager.default.fileExists(atPath: logURL.path) {
+            FileManager.default.createFile(atPath: logURL.path, contents: nil)
+        }
+        if let fh = try? FileHandle(forWritingTo: logURL) {
+            fh.seekToEndOfFile()
+            p.standardOutput = fh
+            p.standardError = fh
+        }
+        do {
+            try p.run()
+            serverProcess = p
+        } catch {
+            // 端口可能已由本软件其它实例占用；下面仍会尝试连接
+        }
+    }
+
+    func waitForServer() {
+        loadTries = 60
+        pollServer()
+    }
+
+    func pollServer() {
+        guard let url = URL(string: baseURL + "/api/diagnostics") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 0.8
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        URLSession.shared.dataTask(with: req) { _, resp, _ in
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            DispatchQueue.main.async {
+                if ok {
+                    self.loadMainPage()
+                } else if self.loadTries > 0 {
+                    self.loadTries -= 1
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.pollServer() }
+                } else {
+                    self.showError("无法连接本地服务 \(self.baseURL)")
+                }
+            }
+        }.resume()
+    }
+
+    func loadMainPage() {
+        if let url = URL(string: baseURL) {
+            webView.load(URLRequest(url: url))
+        }
+    }
+
+    func showError(_ msg: String) {
+        let html = "<html><body style='font-family:-apple-system;padding:40px;color:#333'><h3>Claude Code 本地视图</h3><p>\(msg)</p><p>请检查端口 8765 是否被占用，或查看 ~/.config/claude-local-view/server.log</p></body></html>"
+        webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    // MARK: - WKUIDelegate (JS alert / confirm / prompt)
+    func webView(_ webView: WKWebView,
+                 runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Claude Code 本地视图"
+        alert.informativeText = message
+        alert.addButton(withTitle: "好")
+        if let w = webView.window {
+            alert.beginSheetModal(for: w) { _ in completionHandler() }
+        } else {
+            alert.runModal()
+            completionHandler()
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = "Claude Code 本地视图"
+        alert.informativeText = message
+        alert.addButton(withTitle: "确定")
+        alert.addButton(withTitle: "取消")
+        if let w = webView.window {
+            alert.beginSheetModal(for: w) { resp in
+                completionHandler(resp == .alertFirstButtonReturn)
+            }
+        } else {
+            completionHandler(alert.runModal() == .alertFirstButtonReturn)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        completionHandler(defaultText)
+    }
+
+    func webView(_ webView: WKWebView,
+                 createWebViewWith configuration: WKWebViewConfiguration,
+                 for navigationAction: WKNavigationAction,
+                 windowFeatures: WKWindowFeatures) -> WKWebView? {
+        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
+            webView.load(URLRequest(url: url))
+        }
+        return nil
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

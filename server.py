@@ -646,6 +646,7 @@ def list_windows():
     每个窗口附带 state/state_label/state_reason 与 active 子代理列表。"""
     now = time.time()
     wins = []
+    hooks_check = _hooks_injection_status()
     with MANAGED_LOCK:
         managed_pids = {v.get('pid'): v for v in MANAGED.values() if v.get('proc') is not None and v['proc'].poll() is None}
     if SESS_DIR.is_dir():
@@ -694,6 +695,7 @@ def list_windows():
                 'managed': bool(minfo),
                 'via_router': bool(minfo.get('via_router')) if minfo else False,
                 'model': model, 'context_used': used, 'context_limit': limit, 'context_pct': pct,
+                'hooks': dict(hooks_check),
                 'subagents': subs,
             })
     if JOBS_DIR.is_dir():
@@ -731,6 +733,7 @@ def list_windows():
                 'file_id': pj.stem if pj else None,
                 'mtime': mtime, 'size': pj.stat().st_size if pj else 0,
                 'activity_ts': updated_ts, 'pid': None,
+                'hooks': dict(hooks_check),
                 'subagents': subs,
             })
     # 后台任务若与某个交互窗口同 sessionId，标出关联（只并列展示，不算成第二个窗口）
@@ -792,6 +795,30 @@ def _parse_cmd_script(cmd):
         if tok.endswith('.sh') or tok.endswith('.py'):
             return os.path.expanduser(tok)
     return ''
+
+
+def _hooks_injection_status():
+    """逐窗口可复用的真实检测：读取 settings.json 的 hooks，验证每个 hook 脚本是否存在。"""
+    out = {'total': 0, 'ok': 0, 'injected': False, 'missing': [], 'items': [], 'checked_at': time.time()}
+    try:
+        settings = json.loads(SETTINGS_PATH.read_text(encoding='utf-8'))
+        hk = settings.get('hooks') or {}
+        for ev, arr in hk.items():
+            for grp in arr or []:
+                for h in (grp.get('hooks') or []):
+                    sp = _parse_cmd_script(h.get('command', ''))
+                    ok = bool(sp and os.path.isfile(sp))
+                    name = os.path.basename(sp) if sp else (str(h.get('command') or '')[:60] or 'unknown')
+                    out['total'] += 1
+                    if ok:
+                        out['ok'] += 1
+                    else:
+                        out['missing'].append(name)
+                    out['items'].append({'event': ev, 'script': name, 'ok': ok})
+        out['injected'] = out['total'] > 0 and out['ok'] == out['total']
+    except Exception as e:
+        out['error'] = str(e)[:120]
+    return out
 
 
 def _md_title(path):

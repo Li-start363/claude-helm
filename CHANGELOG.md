@@ -22,7 +22,8 @@
 - 不修改全局 `CLAUDE.md`；不自动安装 hooks；不删除任何会话/记忆。
 
 ### 安装包
-- 提供 macOS Apple Silicon DMG：`Claude-Code-Local-View-1.0.0-arm64.dmg`；App 内置 Python 运行时，双击自动启动服务并打开浏览器（`--open`；源码运行仍默认手动打开）。
+- 提供 macOS Apple Silicon DMG：`Claude-Code-Local-View-1.0.0-arm64.dmg`；App 内置 Python 服务，双击后在系统原生桌面窗口（WKWebView）中打开界面，不跳转浏览器。
+- 每个窗口卡片下方显示独立的钩子注入检测结果（如 `✓ 🪝 钩子注入成功 12/12`）。
 
 ### 已知限制
 - 仅在 macOS 实测；无打包安装器；未适配 Windows/Linux。

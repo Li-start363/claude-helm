@@ -133,6 +133,16 @@
     if (w.kind === 'background') return 'bg:' + (w.id || w.key || w.label);
     return 'i:' + (w.key || w.sessionId || w.label);
   }
+  function hookBadgeHtml(w) {
+    const h = w && w.hooks;
+    if (!h || !h.total) return '';
+    const ok = h.ok || 0, total = h.total || 1;
+    const all = ok >= total;
+    const miss = (h.missing || []).join('、');
+    const tip = `该窗口钩子注入检测：${ok}/${total} 成功` + (all ? '（全部已注入）' : `；未注入：${miss || '未知'}`) + '（点击查看机制页）';
+    const txt = all ? `✓ 🪝 钩子注入成功 ${ok}/${total}` : `✗ 🪝 钩子注入 ${ok}/${total}${miss ? ' · 缺 ' + miss : ''}`;
+    return `<button type="button" class="win-hooks ${all ? 'ok' : 'bad'}" data-hook-win="${esc(winKey(w))}" title="${esc(tip)}">${esc(txt)}</button>`;
+  }
   function sm(w) { return STATE_META[w.state] || STATE_META.unknown; }
 
   async function postJson(url, body) {
@@ -374,16 +384,6 @@
     if (!el || !state.diag) return;
     const items = state.diag.items || [];
     el.innerHTML = items.map((it) => `<span class="diag-chip ${it.ok ? 'ok' : 'bad'}" data-diag-key="${esc(it.key)}" title="${esc(it.label + '：' + it.detail)}">${it.ok ? '✓' : '✗'} ${esc(it.label)}</span>`).join('');
-    const hs = document.getElementById('hook-strip');
-    if (hs) {
-      const hk = state.diag.hooks || {};
-      const total = hk.total || 0, ok = hk.ok || 0;
-      if (!total) { hs.innerHTML = ''; return; }
-      const allOk = ok >= total;
-      const miss = (hk.items || []).filter((x) => !x.ok).map((x) => x.script || '?');
-      const tip = `钩子注入检查：${ok}/${total} 已注入（脚本存在）` + (miss.length ? `；未注入：${miss.join('、')}` : '；全部正常');
-      hs.innerHTML = `<button class="hook-chip-btn ${allOk ? 'ok' : 'bad'}" id="hook-strip-btn" title="${esc(tip)}">${allOk ? '✓' : '✗'} <span class="hook-emoji">🪝</span> 钩子注入 ${ok}/${total}${allOk ? '' : (miss.length ? ' · 缺 ' + esc(miss.join('、')) : '')}</button>`;
-    }
   }
 
   /* ---------- 窗口菜单 / 上下文提醒 / 接续提示词 ---------- */
@@ -573,6 +573,7 @@
         </div>
         <div class="witem-resp">${esc(title)}</div>
         <div class="witem-meta">${model ? `<span class="w-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}${w.kind === 'background' ? '' : (w.managed ? `<span class="tag-managed">${w.via_router ? '视图·路由' : '视图·直连'}</span>` : '<span class="tag-ext">外部</span>')}${link}</div>
+        ${hookBadgeHtml(w)}
         ${subBlockHtml(w, 'side:' + key, false)}
         ${menuHtml}
       </div>`;
@@ -653,6 +654,7 @@
       </div>
       <div class="wc-resp">${esc(title || '（未命名）')}</div>
       ${modelRow}
+      ${hookBadgeHtml(w)}
       <div class="wc-reason">${esc(w.state_reason || '')}</div>
       ${link}
       ${subBlockHtml(w, key, true)}
@@ -2151,7 +2153,7 @@
         });
         return;
       }
-      if (e.target.closest('#hook-strip-btn')) { setTab('mech'); try { history.replaceState(null, '', '#/mech'); } catch (err) {} return; }
+      if (e.target.closest('[data-hook-win]')) { setTab('mech'); try { history.replaceState(null, '', '#/mech'); } catch (err) {} return; }
       const dg = e.target.closest('[data-diag-key]');
       if (dg) { setTab('route'); try { history.replaceState(null, '', '#/route'); } catch (err) {} return; }
       if (e.target.closest('#ob-goto-route') || e.target.closest('[data-goto-route]')) { setTab('route'); try { history.replaceState(null, '', '#/route'); } catch (err) {} return; }

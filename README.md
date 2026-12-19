@@ -2,7 +2,7 @@
 
 > 轻巧的 Claude Code CLI 本机可视化工作台：多窗口巡视、会话接续/压缩、模型路由、定时任务、MCP 与记忆 / Skills，都收在一个本地网页里。
 
-`Claude Code 本地视图` 是一个跑在自己电脑上的本地 Web 运行台（默认 `http://127.0.0.1:8765`）。它不替代 Claude Code CLI，而是把本机已有的 CLI 会话和配置“看得见、点得动”：左边栏同时看所有窗口在干什么，直接给窗口发消息，不用盯着终端；需要时一键做上下文接续或压缩；也可以把模型请求经过本机代理分到「决策层 / 执行层」两个模型。
+`Claude Code 本地视图` 是一个跑在自己电脑上的本地运行台（默认 `http://127.0.0.1:8765`）。macOS App 使用原生桌面窗口承载界面（也可在浏览器访问同一地址）。它不替代 Claude Code CLI，而是把本机已有的 CLI 会话和配置“看得见、点得动”：左边栏同时看所有窗口在干什么，直接给窗口发消息，不用盯着终端；需要时一键做上下文接续或压缩；也可以把模型请求经过本机代理分到「决策层 / 执行层」两个模型。
 
 - **纯本机回环**：服务只监听 `127.0.0.1`，不上传任何数据、不需要注册账号；页面资源无 CDN 依赖。
 - **带自己的 API**：模型仍然用你自己的供应商配置 / API Key；自带「直通」供应商管理（可读取 CC Switch 数据，也可直接新增）。
@@ -15,7 +15,7 @@
 1. 到 [Releases](https://github.com/Li-start363/claude-code-local-view/releases/tag/v1.0.0) 下载 `Claude-Code-Local-View-1.0.0-arm64.dmg`。
 2. 双击打开 DMG，把「Claude Code 本地视图.app」拖到 `Applications`。
 3. 首次打开若提示“无法验证开发者”，请右键 App → 打开（或在 系统设置 → 隐私与安全性 中允许）；本地构建仅做了 ad-hoc 签名，未做 Apple 公证。
-4. 双击 App：会自动启动本地服务并打开默认浏览器 `http://127.0.0.1:8765`。App 已内置 Python 运行时，无需额外安装 Python；但仍要求本机已安装并登录 **Claude Code CLI**。
+4. 双击 App：自动启动内置本地服务，并在**原生桌面窗口**（macOS WebKit，不跳转浏览器）打开界面。App 已内置 Python 运行时，无需额外安装 Python；但仍要求本机已安装并登录 **Claude Code CLI**。
 
 > 目前 DMG 为 Apple Silicon（arm64）版本；Intel Mac 请用下方源码方式运行（Python 3.9+）。
 
@@ -32,7 +32,7 @@
   - 压缩当前会话（compact）：视图内窗口直接发送 Claude Code 原生 `/compact`（摘要历史、释放上下文，窗口不重启）；外部终端窗口提示到对应终端输入 `/compact`
   - 关闭窗口（仅视图内创建的窗口）
 - 侧栏「＋ 新建窗口」：初始任务（可留空）、模型（自动同步当前直连供应商的模型列表）、工作目录（右侧 📁 打开目录浏览器点选，不用手输路径）、是否经双层路由（默认不勾）、是否跳过权限确认（按本机现状探测默认值）。总览页只保留窗口卡片，不再有重复的新建表单。
-- 侧栏状态区包含：当前/决策/执行模型条、5 项体检（Claude CLI / 供应商 / 路由代理 / 双层机制 / 配置目录）、**钩子注入状态**（如 `✓ 🪝 钩子注入 12/12`，悬停看明细，点击进入机制页）。
+- 侧栏/总览的每个窗口卡片下方都带**该窗口的钩子注入检测徽标**（模型 + 上下文进度条下一行，如 `✓ 🪝 钩子注入成功 12/12`；逐个窗口按 settings.json 的 hooks 脚本真实检测，缺失时标红并列出缺项，点击进入机制页）。
 
 ### 2. 会话页（类 Codex 的聊天视图）
 - 用户消息在右（可点击切换 emoji 头像，存 localStorage），Claude 在左（固定 `✳` 头像）。
@@ -124,7 +124,7 @@ macOS 也可以直接双击 `start.command`（等价于 `python3 -I server.py --
 
 ## 已知边界 / 未覆盖
 
-- 主要验证于 macOS；DMG 仅 Apple Silicon（arm64）、ad-hoc 签名未公证；未做 Intel / Windows / Linux 安装包与开机自启。
+- 主要验证于 macOS；DMG 仅 Apple Silicon（arm64）、ad-hoc 签名未公证；未做 Intel / Windows / Linux 安装包与开机自启。原生桌面窗口使用系统 WebKit（WKWebView），不再打开浏览器标签页。
 - 外部终端窗口的权限确认弹窗不能在网页里点击（CLI 限制）；网页发消息依赖跨会话投递设置；`/compact` 只能在外部终端手动输入。
 - 外部窗口「清理后接续」会结束该 CLI 进程（转录保留，有二次确认）；视图内窗口关闭只结束其进程。
 - 双层路由与自定义定时任务依赖本软件持续运行；软件关闭后 8787 代理不可用（可切回直通直连），到点的自定义任务不会触发。
@@ -146,7 +146,8 @@ claude-code-local-view/
 │   ├── switchkit.py       # 双层决策/执行路由（MIT）
 │   ├── exclude_map.json
 │   └── switchkit_LICENSE
-├── start.command          # macOS 快捷启动
+├── macos/desktop.swift    # macOS 原生窗口入口（WKWebView）
+├── start.command          # macOS 快捷启动（源码运行）
 ├── CHANGELOG.md
 └── LICENSE
 ```
