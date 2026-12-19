@@ -85,7 +85,7 @@ CUSTOM_TASKS = HOME / '.config' / 'claude-local-view' / 'custom_tasks.json'
 MANAGED = {}            # sid -> {proc, pid, cwd, model, name, started, stdout_tail, stderr_tail}
 MANAGED_LOCK = threading.Lock()
 SWITCHKIT = None
-PROXY_STATE = {'ok': False, 'error': '未启动', 'port': SWITCHKIT_PORT}
+PROXY_STATE = {'ok': False, 'error': '未启动', 'port': SWITCHKIT_PORT, 'provenance': ''}
 
 META_CACHE = {}
 DETAIL_CACHE = {}
@@ -550,7 +550,7 @@ def _subagent_tail(jf):
 def _list_subagents(session_id, project_key=None):
     """枚举某会话下的子代理（~/.claude/projects/<proj>/<sid>/subagents/agent-*.jsonl + meta）。
     可信度分层：finished=false→active(确认)；无 finished 且 120s 内有更新→probing(推测)；
-    无 finished 且 15 分钟内→uncertain；finished=true 且 15 分钟内→done（完成时间取 meta mtime）。"""
+    无 finished 且 15 分钟内→uncertain；finished=true 且 60 秒内→done（完成时间取 meta mtime，超过 1 分钟不再显示「刚完成」）。"""
     empty = {'active': [], 'recent': []}
     if not session_id:
         return empty
@@ -591,7 +591,7 @@ def _list_subagents(session_id, project_key=None):
         if finished is False:
             st, cert = 'active', 'confirmed'
         elif finished is True:
-            st, cert = ('done', 'confirmed') if now - meta_mtime <= 900 else (None, None)
+            st, cert = ('done', 'confirmed') if now - meta_mtime <= 60 else (None, None)
         elif age <= 120:
             st, cert = 'probing', 'inferred'
         elif age <= 900:
@@ -2529,6 +2529,13 @@ def _start_switchkit_server():
         return
 
     class GuardedHandler(m.Handler):
+        def end_headers(self):
+            try:
+                self.send_header('X-Switchkit-Impl', 'claude-helm')
+            except Exception:
+                pass
+            super().end_headers()
+
         def do_POST(self):
             if not _origin_ok(self):
                 self.send_response(403)
@@ -2541,22 +2548,29 @@ def _start_switchkit_server():
         try:
             srv = ThreadingHTTPServer(('127.0.0.1', SWITCHKIT_PORT), GuardedHandler)
             srv.daemon_threads = True
-            PROXY_STATE.update(ok=True, error='')
+            PROXY_STATE.update(ok=True, error='', provenance='helm')
             srv.serve_forever()
         except OSError:
-            # 端口已被占用：只有确认是本工具 switchkit 的 /api/state 才允许复用
+            # 端口被占用：只信任带 helm 标识的内置实例；外部独立版/未知服务一律不自动路由
             try:
                 import urllib.request
                 with urllib.request.urlopen(f'http://127.0.0.1:{SWITCHKIT_PORT}/api/state', timeout=1.5) as r:
+                    impl = (r.headers.get('X-Switchkit-Impl') or '').strip()
                     d = json.loads(r.read())
-                if isinstance(d, dict) and isinstance(d.get('dual'), dict):
-                    PROXY_STATE.update(ok=True, error='')
+                is_sk = isinstance(d, dict) and isinstance(d.get('dual'), dict)
+                if is_sk and impl == 'claude-helm':
+                    PROXY_STATE.update(ok=True, error='', provenance='helm')
+                elif is_sk:
+                    PROXY_STATE.update(ok=False, provenance='external',
+                                       error=f'{SWITCHKIT_PORT} 端口被独立版/其他 switchkit 实例占用（未确认实例身份与兼容性），已停用双层路由；请关闭该实例后重启 Claude Helm')
                 else:
-                    PROXY_STATE.update(ok=False, error=f'{SWITCHKIT_PORT} 被其他服务占用（非 switchkit）')
+                    PROXY_STATE.update(ok=False, provenance='foreign',
+                                       error=f'{SWITCHKIT_PORT} 被其他服务占用（非 switchkit）')
             except Exception:
-                PROXY_STATE.update(ok=False, error=f'{SWITCHKIT_PORT} 被其他服务占用（无法确认是 switchkit）')
+                PROXY_STATE.update(ok=False, provenance='unknown',
+                                   error=f'{SWITCHKIT_PORT} 被其他服务占用（无法确认是不是 switchkit）')
         except Exception as e:
-            PROXY_STATE.update(ok=False, error=str(e)[:120])
+            PROXY_STATE.update(ok=False, provenance='error', error=str(e)[:120])
     threading.Thread(target=run, daemon=True).start()
 
 
@@ -2639,13 +2653,15 @@ def _route_state():
     out = {'ok': bool(m), 'proxy_url': f'http://127.0.0.1:{SWITCHKIT_PORT}/v1',
            'proxy_root': f'http://127.0.0.1:{SWITCHKIT_PORT}',
            'decision': {}, 'execution': {}, 'proxy_mode': 'split',
-           'datalist': [], 'rules': [], 'log': [], 'channel': _channel_info(),
+           'datalist': [], 'rules': [], 'rules_error': '', 'log': [], 'channel': _channel_info(),
            'router_default': bool(_read_prefs().get('router_default')),
            'injected': bool(_read_prefs().get('mechanism_injected')),
-           'proxy_ok': _proxy_ok(), 'proxy_error': PROXY_STATE.get('error') or ''}
+           'proxy_ok': _proxy_ok(), 'proxy_error': PROXY_STATE.get('error') or '',
+           'proxy_provenance': PROXY_STATE.get('provenance') or '', 'score': {}}
     if not m:
         out['error'] = 'switchkit 模块加载失败'
         return out
+
     def _mask(cfg):
         cfg = dict(cfg or {})
         k = str(cfg.get('key_file') or '')
@@ -2684,15 +2700,39 @@ def _route_state():
     try:
         rec = json.loads((m.CFG / 'routes.json').read_text(encoding='utf-8'))
         rows = rec.get('rows') or []
-        out['rules'] = [{'key': r.get('key'), 'choice': r.get('choice'), 'gain': r.get('gain'),
-                         'enabled': bool(r.get('enabled', True)), 'fresh': bool(m._score_fresh(r))} for r in rows]
+        if not isinstance(rows, list):
+            rows = []
+        rlist = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            enabled = bool(r.get('enabled', True))
+            try:
+                fresh = bool(m._score_fresh(r))
+            except Exception:
+                fresh = False
+            choice = r.get('choice')
+            usable = bool(choice == 'ours' and enabled and fresh)
+            rlist.append({'key': r.get('key'), 'choice': choice, 'gain': r.get('gain'),
+                          'enabled': enabled, 'fresh': fresh, 'usable': usable,
+                          'scored': r.get('gain') is not None,
+                          'bound': r.get('models') if isinstance(r.get('models'), dict) else None})
+        out['rules'] = rlist
+    except FileNotFoundError:
+        out['rules_error'] = ''
+    except Exception as e:
+        out['rules_error'] = str(e)[:120]
+    try:
+        rows = m.read_jsonl(m.DLOG, 300)
+        terminal = [x for x in rows if isinstance(x, dict) and x.get('stage') in ('exec_done', 'pass_done')]
+        out['log'] = list(reversed(terminal[-12:]))
     except Exception:
         pass
     try:
-        rows = m.read_jsonl(m.DLOG, 12)
-        out['log'] = list(reversed(rows[-12:]))
+        init = getattr(m, 'INIT', {}) or {}
+        out['score'] = {k: init.get(k) for k in ('running', 'done', 'total', 'line', 'ts')}
     except Exception:
-        pass
+        out['score'] = {}
     return out
 
 
@@ -3154,28 +3194,45 @@ def _undo_inject():
 
 
 def _inject_route():
-    """一键注入：把决策/执行双层机制的配置、提示词与说明写入本机（不动全局 CLAUDE.md）。"""
+    """一键注入：把决策/执行双层机制的配置、提示词与说明写入本机（不动全局 CLAUDE.md）。
+    写前检查代理可用；任何一步失败回滚本次改动的 dual 配置，且不设置注入标记。"""
     ch = _current_channel_full()
-    if not (ch.get('model') and ch.get('base_url')):
-        return {'ok': False, 'error': '未找到当前通道配置：请先在「直通」里选择或新增一个供应商（含模型 / 请求地址 / API Key）'}
-    r = _sync_route_channel()
-    if not r.get('ok'):
-        return r
     m = _load_switchkit()
     if not m:
         return {'ok': False, 'error': 'switchkit 不可用'}
+    if not (ch.get('model') and ch.get('base_url')):
+        return {'ok': False, 'error': '未找到当前通道配置：请先在「直通」里选择或新增一个供应商（含模型 / 请求地址 / API Key）'}
+    if not _proxy_ok():
+        return {'ok': False, 'error': f'路由代理未就绪（8787）：{PROXY_STATE.get("error") or "未启动"}，已取消注入'}
+    prev_dual = None
+    try:
+        prev_dual = m.load_dual()
+    except Exception:
+        prev_dual = None
+    prev_prefs = _read_prefs()
+
+    def _rollback_dual():
+        if prev_dual is not None:
+            try:
+                m.save_dual(prev_dual)
+            except Exception:
+                pass
+    r = _sync_route_channel()
+    if not r.get('ok'):
+        _rollback_dual()
+        return r
     try:
         cur = m.load_dual()
         cur['proxy_mode'] = 'split'
         m.save_dual(cur)
-    except Exception:
-        pass
-    pf = _read_prefs()
-    pf['router_default'] = True
-    pf['mechanism_injected'] = True
-    pf['injected_at'] = time.strftime('%Y-%m-%d %H:%M:%S')
-    _write_prefs(pf)
+        back = m.load_dual()
+        if str(back.get('proxy_mode')) != 'split':
+            raise RuntimeError('写入后读回模式不是 split')
+    except Exception as e:
+        _rollback_dual()
+        return {'ok': False, 'error': f'写入双层模式失败：{e}'}
     wrote = []
+    injected_at = time.strftime('%Y-%m-%d %H:%M:%S')
     try:
         MECH_DIR.mkdir(parents=True, exist_ok=True)
         decide = getattr(m, 'DECIDE_SYS', '') or ('你是决策层：先想后写。输出结构化执行规格，分四块：【目标】一句话；【前置】需要什么；【步骤】编号列出每步一句；【验收】怎么算完成。不写成品正文，≤200 字。')
@@ -3188,11 +3245,11 @@ def _inject_route():
                 '- 决策层：先产出结构化执行规格（目标 / 前置 / 步骤 / 验收，≤200 字）。\n'
                 '- 执行层：严格按规格完成任务，不自由发挥。\n'
                 '- 分流：本软件内置路由代理（http://127.0.0.1:8787）识别任务类型并按处理规则决定走「双层分工」或「沿用原方式」。\n'
-                '- 生效条件：必须保持本软件运行（代理在软件进程内）；新建窗口勾选/默认「经双层路由」，或把工具 base_url 指向代理。\n'
+                '- 生效条件：保持本软件运行（代理在进程内）；新建窗口勾选/默认「经双层路由」，或把工具 base_url 指向代理；处理规则需「按当前模型打分」后才会走双层分工。\n'
                 '- 已写入：双层路由配置（决策层/执行层模型与端点）、本说明与两份提示词；未修改你的全局 CLAUDE.md。\n'
             ),
             'config.json': json.dumps({
-                'injected_at': pf['injected_at'], 'model': r.get('model'), 'base_url': r.get('base_url'),
+                'injected_at': injected_at, 'model': r.get('model'), 'base_url': r.get('base_url'),
                 'proxy_url': f'http://127.0.0.1:{SWITCHKIT_PORT}/v1', 'proxy_mode': 'split', 'router_default': True,
             }, ensure_ascii=False, indent=2),
         }
@@ -3201,12 +3258,26 @@ def _inject_route():
             fp.write_text(content, encoding='utf-8')
             wrote.append(str(fp))
     except Exception as e:
+        _rollback_dual()
         return {'ok': False, 'error': f'写机制文件失败: {e}'}
+    try:
+        pf = dict(prev_prefs or {})
+        pf['router_default'] = True
+        pf['mechanism_injected'] = True
+        pf['injected_at'] = injected_at
+        _write_prefs(pf)
+    except Exception as e:
+        _rollback_dual()
+        try:
+            _write_prefs(prev_prefs)
+        except Exception:
+            pass
+        return {'ok': False, 'error': f'写入偏好设置失败: {e}'}
     return {'ok': True, 'model': r.get('model'), 'base_url': r.get('base_url'),
             'proxy_url': f'http://127.0.0.1:{SWITCHKIT_PORT}/v1', 'router_default': True,
             'wrote': wrote,
             'steps': ['读取当前通道模型与 API', '写入决策层 / 执行层配置', '开启双层分工 + 新窗口默认经双层路由', '写入机制说明与两份提示词'],
-            'note': '已注入：决策层/执行层配置、机制说明与提示词已就绪；请保持本软件运行以提供路由分流'}
+            'note': '配置已写入，新窗口默认经过路由代理。当前处理规则若未打分/已过期，请到「路由 → 双层路由 → 按当前模型打分」，打分后才会走双层分工。'}
 
 
 def _sync_route_channel():
@@ -3320,6 +3391,51 @@ def _route_ping(layer):
                 'content': (r.get('content') or '')[:200], 'error': r.get('error'), 'sec': r.get('sec')}
     except Exception as e:
         return {'ok': False, 'error': str(e)}
+
+
+_SCORE_LOCK = threading.Lock()
+
+
+def _route_score_state():
+    m = _load_switchkit()
+    init = dict(getattr(m, 'INIT', {}) or {}) if m else {}
+    return {'ok': bool(m), 'running': bool(init.get('running')), 'done': int(init.get('done') or 0),
+            'total': int(init.get('total') or 0), 'line': str(init.get('line') or ''),
+            'ts': str(init.get('ts') or '')}
+
+
+def _route_score_start():
+    m = _load_switchkit()
+    if not m:
+        return {'ok': False, 'error': 'switchkit 不可用'}
+    if not _proxy_ok():
+        return {'ok': False, 'error': '路由代理不可用'}
+    try:
+        if (getattr(m, 'INIT', {}) or {}).get('running'):
+            return {'ok': False, 'error': '打分正在进行中，请等待完成'}
+    except Exception:
+        pass
+    if _SCORE_LOCK.locked():
+        return {'ok': False, 'error': '打分正在进行中，请等待完成'}
+    try:
+        m.INIT.update(running=True, done=0, total=20, line='准备中…', t0=time.time())
+    except Exception:
+        pass
+
+    def run():
+        with _SCORE_LOCK:
+            try:
+                res = m.api_init_rules()
+                if isinstance(res, dict) and not res.get('ok', True):
+                    _log_err('route_score', RuntimeError(str(res)[:200]))
+            except Exception as e:
+                _log_err('route_score', e)
+                try:
+                    m.INIT.update(running=False, line='打分失败：' + str(e)[:100])
+                except Exception:
+                    pass
+    threading.Thread(target=run, daemon=True).start()
+    return {'ok': True, 'started': True, 'note': '已开始按当前模型打分（五类，约 20 次调用，2–5 分钟）'}
 
 
 def _origin_ok(handler):
@@ -3643,6 +3759,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/route':
                 self._send(200, _route_state())
                 return
+            if path == '/api/route/score_status':
+                self._send(200, _route_score_state())
+                return
             if path == '/api/providers':
                 self._send(200, _providers_state())
                 return
@@ -3829,6 +3948,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/route/layer_models':
                 self._send(200, _route_layer_models(d))
+                return
+            if path == '/api/route/score':
+                self._send(200, _route_score_start())
                 return
             if path == '/api/route/inject':
                 self._send(200, _inject_route())

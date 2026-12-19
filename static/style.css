@@ -1454,3 +1454,18 @@ body[data-theme="paper"] {
 #view-chat .composer-box.cli-style textarea{min-height:34px;padding:6px 0;line-height:1.6;}
 #view-chat .composer-box.cli-style .composer-prompt{padding:6px 0;line-height:1.6;}
 #view-chat .composer-box.cli-style .send-btn{align-self:flex-start;margin-top:2px;}
+
+/* ===== 双层路由三步向导 ===== */
+.route-wizard{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:10px 12px;margin:10px 0;display:flex;flex-direction:column;gap:7px;}
+.rw-step{display:flex;align-items:flex-start;gap:8px;}
+.rw-n{flex:none;width:20px;height:20px;border-radius:50%;background:var(--line);color:var(--muted);font-size:11px;font-weight:700;display:flex;align-items:center;justify-content:center;margin-top:1px;}
+.rw-step.ok .rw-n{background:var(--ok);color:#fff;}
+.rw-step.todo .rw-n{background:var(--need);color:#fff;}
+.rw-step.bad .rw-n{background:var(--err);color:#fff;}
+.rw-b{flex:1;min-width:0;}
+.rw-b b{font-size:12.5px;}
+.rw-d{font-size:11.5px;color:var(--muted);line-height:1.5;word-break:break-word;}
+.rw-note{font-size:11px;color:var(--muted);line-height:1.55;padding-top:2px;border-top:1px dashed var(--line);display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.rule-st{font-size:11px;font-weight:600;color:var(--muted);}
+.rule-st.ok{color:var(--ok);}
+.rule-st.warn{color:var(--need);}

@@ -1113,8 +1113,10 @@
   function openDebugModal() {
     const m = document.getElementById('debug-modal');
     if (!m) return;
+    const rt = state.route || {};
+    if (rt.proxy_ok === false) { alert('路由代理不可用：' + (rt.proxy_error || '8787 未就绪')); return; }
     const f = document.getElementById('debug-frame');
-    if (f) f.src = 'http://127.0.0.1:8787/';
+    if (f) f.src = (rt.proxy_root || 'http://127.0.0.1:8787') + '/';
     m.classList.remove('hidden');
   }
   function closeDebugModal() {
@@ -1122,6 +1124,8 @@
     if (m) m.classList.add('hidden');
     const f = document.getElementById('debug-frame');
     if (f) f.src = 'about:blank';
+    state.routeSig = '';
+    fetchRoute(true);
   }
 
   function renderRoute() {
@@ -1147,16 +1151,52 @@
         <label>API Key（key 文本或文件路径）<input id="rt-${id}-key" value="" placeholder="${cfg.key_file_set ? '已配置 ' + esc(cfg.key_file_masked || '***') + '（留空不变）' : 'sk-... 或 ~/.../api_key'}"></label>
         <div class="route-actions-row"><button class="btn-line" data-ping="${id}">测试连接</button><span class="ping-res" id="rt-${id}-ping"></span></div>
       </div>`;
-    const rules = (r.rules || []).map((x) => `<tr><td>${esc(x.key)}</td><td>${esc(x.choice === 'ours' ? '双层分工' : '沿用原方式')}</td><td>${x.gain == null ? '—' : esc(x.gain)}</td><td>${x.enabled ? (x.fresh ? '启用' : '过期') : '停用'}</td></tr>`).join('');
-    const logs = (r.log || []).map((x) => `<tr><td class="mono">${esc(String(x.ts || '').slice(11, 19))}</td><td>${esc(x.source || '')}</td><td>${esc(x.route || '')}</td><td>${esc(x.route_reason || '')}</td><td>${esc(String(x.task || '').slice(0, 24))}</td></tr>`).join('');
+    const ruleStatus = (x) => {
+      if (x.usable) return '<span class="rule-st ok">双层可用</span>';
+      if (x.choice !== 'ours') return '<span class="rule-st">沿用原方式</span>';
+      if (!x.enabled) return '<span class="rule-st warn">已停用</span>';
+      if (x.gain == null) return '<span class="rule-st warn">未打分 → 去打分</span>';
+      return '<span class="rule-st warn">分数已过期 → 重新打分</span>';
+    };
+    const rules = (r.rules || []).map((x) => `<tr><td>${esc(x.key)}</td><td>${esc(x.choice === 'ours' ? '双层分工' : '沿用原方式')}</td><td>${x.gain == null ? '—' : esc(x.gain)}</td><td>${ruleStatus(x)}</td></tr>`).join('');
+    const logStatus = (x) => {
+      if (x.plan_injected) return '<span class="rule-st ok">双层完成</span>';
+      if (x.selected_route === '双层分工') {
+        if (x.decision_status === 'failed') return '<span class="rule-st warn">决策失败→直通执行层</span>';
+        if (x.decision_status === 'empty_plan') return '<span class="rule-st warn">空规格→直通执行层</span>';
+        if (x.decision_status === 'skipped_non_new_turn') return '<span class="rule-st">本轮跳过决策</span>';
+        return '<span class="rule-st">未核实</span>';
+      }
+      if (x.route === '直通执行层' || x.route === '直通决策层') return '<span class="rule-st">' + esc(x.route) + '</span>';
+      if (x.route === '沿用原方式') return '<span class="rule-st">按规则直通</span>';
+      return '<span class="rule-st">未记录</span>';
+    };
+    const logs = (r.log || []).map((x) => `<tr><td class="mono">${esc(String(x.ts || '').slice(11, 19))}</td><td>${esc(x.source || '')}</td><td>${esc(x.selected_route || x.route || '—')}</td><td>${esc(x.actual_route || '—')}</td><td>${logStatus(x)}</td><td>${esc(String(x.task || '').slice(0, 20))}</td></tr>`).join('');
     const ch = r.channel || {};
     const chModel = shortModel(ch.model) || '—';
     const rl = r.rules || [];
-    const freshOn = rl.filter((x) => x.enabled && x.fresh).length;
-    const staleWarn = (r.injected && freshOn === 0) ? '<div class="route-warn" style="border-color:var(--warn)">⚠ 处理规则当前没有「有效分 + 启用」的行（分数已过期，绑定的是旧两层模型）：双层分工暂不会触发，请求会按「沿用原方式」直通执行层。请点右侧调试台 →「处理规则」→「按当前模型打分(试跑对比)」后启用。</div>' : '';
+    const usableN = rl.filter((x) => x.usable).length;
+    const cfgOk = !!(dec.model && dec.base_url && dec.key_file_set && exe.model && exe.base_url && exe.key_file_set);
+    const curSig = routeCfgSig();
+    const pingOk = !!(state.ping && state.ping.dec && state.ping.dec.ok && state.ping.dec.sig === curSig && state.ping.exe && state.ping.exe.ok && state.ping.exe.sig === curSig);
+    const score = r.score || {};
+    const scoring = !!score.running;
+    const lastOk = (r.log || []).some((x) => x.plan_injected && x.actual_route === '双层分工' && x.status === 'ok');
+    const pmode = r.proxy_mode || 'split';
+    const s2cls = pmode !== 'split' ? 'mute' : (r.rules_error ? 'bad' : (usableN > 0 ? 'ok' : 'todo'));
+    const s2text = pmode !== 'split'
+      ? ('当前为强制直通（' + (pmode === 'execution' ? '直通执行层' : '直通决策层') + '），不走规则分流')
+      : (r.rules_error ? ('规则读取失败：' + r.rules_error)
+        : (usableN > 0 ? (usableN + '/' + rl.length + ' 类可用双层分工') : ('0/' + Math.max(rl.length, 5) + ' 类可用双层分工（未打分或分数已过期）')));
+    const wizardHtml = `<div class="route-wizard">
+      <div class="rw-step ${cfgOk ? (pingOk ? 'ok' : 'todo') : 'bad'}"><span class="rw-n">1</span><div class="rw-b"><b>配置两层模型</b><div class="rw-d">${cfgOk ? (esc(shortModel(dec.model || '')) + ' / ' + esc(shortModel(exe.model || '')) + (pingOk ? ' · 连接已测通过' : ' · 已配置，待测试连接')) : '尚未配置完整（模型 / API 地址 / Key）'}</div></div></div>
+      <div class="rw-step ${s2cls}"><span class="rw-n">2</span><div class="rw-b"><b>验证处理规则</b><div class="rw-d">${esc(s2text)}${scoring ? (' · 打分中 ' + esc(score.done || 0) + '/' + esc(score.total || 20) + '：' + esc(score.line || '')) : ''}</div></div>${(pmode === 'split' && usableN === 0 && !r.rules_error) ? `<button class="btn-primary sm" id="rt-score" ${scoring ? 'disabled' : ''}>${scoring ? '打分中…' : '按当前模型打分'}</button>` : ''}</div>
+      <div class="rw-step ${lastOk ? 'ok' : 'mute'}"><span class="rw-n">3</span><div class="rw-b"><b>验证实际请求</b><div class="rw-d">${lastOk ? '已观察到成功的双层分工请求（决策层规格已注入 → 执行层完成）' : '尚未验证：规则可用后，经代理的「代码」类新任务会自动记录'}</div></div></div>
+      <div class="rw-note">处理规则分数绑定打分时的两层模型，换任一层模型需重新打分。打分约 20 次模型调用、2–5 分钟，由你的供应商计费。<button class="btn-ghost sm" id="rt-open-debug">打开完整调试台</button></div>
+    </div>`;
     el.innerHTML = routeTabsHtml() + `<div class="ov-head"><div class="ov-title-row"><h2>双层路由 <span class="ov-count">${r.ok ? '决策 + 执行' : '未就绪'}</span></h2></div></div>
       <div class="route-warn"><b>⚠ 使用双层路由需要保持本软件运行</b>：请求经本软件内置代理 <code>http://127.0.0.1:8787</code> 自动分流到决策层 / 执行层；软件关闭后路由不可用（可切回「直通」直连）。新窗口默认不勾选「经双层路由」，需要路由时手动勾选。${r.proxy_ok === false ? `<br><b style="color:var(--err)">代理异常：${esc(r.proxy_error || '8787 不可用')}</b>` : ''}</div>
-      ${staleWarn}
+      ${wizardHtml}
       <div class="inject-bar">
         <button class="btn-primary" id="rt-inject">${r.injected ? '重新注入机制' : '注入角色分离 / 执行机制'}</button>
         ${r.injected ? '<button class="btn-ghost" id="rt-undo-inject">撤销注入</button>' : ''}
@@ -1165,7 +1205,7 @@
         <label class="rt-debugchk ${r.injected ? '' : 'disabled'}" title="${r.injected ? '需要调试时勾选，再点右侧打开调试台（内置 switchkit 运行台）' : '先注入机制后才能开启调试'}"><input type="checkbox" id="rt-debug-flag" ${r.injected ? '' : 'disabled'} ${state.routeDebug ? 'checked' : ''}> 需要调试</label>
         <button class="btn-ghost" id="rt-debug-open" ${(r.injected && state.routeDebug) ? '' : 'disabled'} title="打开内置 switchkit 调试台">🔧 打开调试台 →</button>
       </div>
-      <div class="route-note">只想用一个模型：切到「直通」选供应商即可。想用决策层 / 执行层分离：点上面按钮一键写入本机机制配置与提示词；新窗口需要路由时手动勾选「经双层路由」（默认不勾选）。${r.router_default ? '（已注入）' : ''}</div>
+      <div class="route-note">只想用一个模型：切到「直通」选供应商即可。想用决策层 / 执行层分离：点上面按钮一键写入本机机制配置与提示词；新窗口需要路由时手动勾选「经双层路由」（默认不勾选）。${r.router_default ? '（已注入）' : ''} 与独立版 switchkit 共用 ~/.config/switchkit 配置；请勿同时运行独立版占用 8787。</div>
       <datalist id="rt-models-route">${list.map(opt).join('')}</datalist>
       <div class="route-top">${layerCard('dec', '决策层（经双层路由时生效）', dec)}${layerCard('exe', '执行层（经双层路由时生效）', exe)}</div>
       <div class="route-bar">
@@ -1182,7 +1222,7 @@
       <div class="route-security">跨会话投递：<b>${state.csMode === 'accept' ? '已允许（外部程序可向运行中窗口注入消息）' : '默认（发送时询问）'}</b>${state.csMode === 'accept' ? ' <button class="btn-ghost" id="cs-restore">恢复默认</button>' : ''} <button class="btn-ghost" id="cs-check">刷新状态</button></div>
       <div class="route-cols">
         <section><h3>处理规则</h3><div class="tbl-wrap"><table class="mech-tbl"><thead><tr><th>类型</th><th>路线</th><th>增益</th><th>状态</th></tr></thead><tbody>${rules || '<tr><td colspan="4" class="muted-line">无规则</td></tr>'}</tbody></table></div></section>
-        <section><h3>最近路由</h3><div class="tbl-wrap"><table class="mech-tbl"><thead><tr><th>时间</th><th>来源</th><th>路线</th><th>原因</th><th>任务</th></tr></thead><tbody>${logs || '<tr><td colspan="5" class="muted-line">暂无记录</td></tr>'}</tbody></table></div></section>
+        <section><h3>最近路由</h3><div class="tbl-wrap"><table class="mech-tbl"><thead><tr><th>时间</th><th>来源</th><th>规则选择</th><th>实际执行</th><th>状态</th><th>任务</th></tr></thead><tbody>${logs || '<tr><td colspan="6" class="muted-line">暂无记录</td></tr>'}</tbody></table></div></section>
       </div>`;
     ['dec', 'exe'].forEach((id) => {
       const p = state.ping[id];
@@ -1215,13 +1255,43 @@
     renderRoute();
   }
 
+  function routeCfgSig() {
+    const r = state.route || {};
+    const g = (x) => [x && x.model, x && x.base_url, x && x.key_file_set ? 1 : 0].join('|');
+    return g(r.decision) + '#' + g(r.execution);
+  }
   async function pingLayer(layer) {
     const apiLayer = layer === 'dec' ? 'decision' : (layer === 'exe' ? 'execution' : layer);
-    state.ping[layer] = { loading: true };
+    const sig = routeCfgSig();
+    state.ping[layer] = { loading: true, sig };
     renderRoute();
     const res = await postJson('/api/route/ping', { layer: apiLayer });
+    res.sig = sig;
     state.ping[layer] = res;
     if (state.tab === 'route') renderRoute();
+  }
+  async function startRouteScore() {
+    if (!confirm('按当前决策层 + 执行层模型，对五类任务各跑一次对比打分。\n预计约 20 次模型调用，耗时约 2–5 分钟，费用由当前供应商收取。\n当前两层使用相同模型时，打分比较的是两种处理流程，结果不保证双层更优。\n\n开始打分？')) return;
+    const res = await postJson('/api/route/score', {});
+    if (!res.ok) { alert(res.error || '启动失败'); return; }
+    state.injectMsg = '已开始按当前模型打分…';
+    await fetchRoute(true);
+    if (state.tab === 'route' && state.routeMode === 'dual') renderRoute();
+    if (state.scoreTimer) clearInterval(state.scoreTimer);
+    state.scoreTimer = setInterval(async () => {
+      try {
+        const s = await (await fetch('/api/route/score_status')).json();
+        if (state.route) state.route.score = s;
+        if (!s.running) {
+          if (state.scoreTimer) clearInterval(state.scoreTimer);
+          state.scoreTimer = null;
+          state.injectMsg = '打分完成';
+          state.routeSig = '';
+          await fetchRoute(true);
+          if (state.tab === 'route' && state.routeMode === 'dual') renderRoute();
+        } else if (state.tab === 'route' && state.routeMode === 'dual') renderRoute();
+      } catch (e) {}
+    }, 2000);
   }
 
   /* ---------- tasks tab ---------- */
@@ -2326,6 +2396,8 @@
         return;
       }
       if (e.target.closest('#rt-debug-open')) { openDebugModal(); return; }
+      if (e.target.closest('#rt-score')) { startRouteScore(); return; }
+      if (e.target.closest('#rt-open-debug')) { openDebugModal(); return; }
       if (e.target.closest('#debug-modal-close') || e.target === document.getElementById('debug-modal')) { closeDebugModal(); return; }
       if (e.target.closest('#rt-inject')) { openInjectModal(); return; }
       if (e.target.closest('#rt-undo-inject')) {

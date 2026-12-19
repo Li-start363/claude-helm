@@ -1973,40 +1973,64 @@ class Handler(BaseHTTPRequestHandler):
         if mode == "split":
             choice, reason = route_for_key(tag["key"])
             layer = "execution"
-            route = "双层分工" if choice == "ours" else "沿用原方式"
+            selected_route = "双层分工" if choice == "ours" else "沿用原方式"
         else:
             layer = "execution" if mode == "execution" else "decision"
             reason = f"强制 {mode} 模式"
-            route = "直通执行层" if layer == "execution" else "直通决策层"
+            selected_route = "直通执行层" if layer == "execution" else "直通决策层"
         dmodel = str((dual.get("decision") or {}).get("model") or "")
         plan = ""
-        if route == "双层分工" and is_new_turn:
-            log_stage(tid, source, "decision_started", tag=tag["label"], task=_digest(user_text, 150))
-            p = api_plan(user_text)
-            if "error" in p:
-                log_stage(tid, source, "decision_failed", tag=tag["label"], error=str(p.get("error"))[:80])
+        plan_injected = False
+        decision_status = "not_needed"
+        fallback_reason = ""
+        if selected_route == "双层分工":
+            if not is_new_turn:
+                decision_status = "skipped_non_new_turn"
+                fallback_reason = "本轮不是新的用户文本轮次，跳过决策层"
             else:
-                plan = str(p.get("plan") or "")
-                dmodel = str(p.get("model") or dmodel)
-                log_stage(tid, source, "plan_ready", tag=tag["label"], task=_digest(user_text, 150),
-                          decision={"model": dmodel, "tok": p.get("tok", 0), "plan": _clean(_digest(plan, 200))})
-                if plan:
-                    inject(payload, "【决策层规格｜执行参考，不是用户原话】\n" + plan.strip())
+                decision_status = "running"
+                log_stage(tid, source, "decision_started", tag=tag["label"], task=_digest(user_text, 150))
+                try:
+                    p = api_plan(user_text)
+                except Exception as ex:
+                    p = {"error": f"决策层异常: {ex}"}
+                if "error" in p:
+                    decision_status = "failed"
+                    fallback_reason = str(p.get("error") or "")[:120]
+                    log_stage(tid, source, "decision_failed", tag=tag["label"], error=fallback_reason[:80])
+                else:
+                    plan = str(p.get("plan") or "").strip()
+                    dmodel = str(p.get("model") or dmodel)
+                    if plan:
+                        plan_injected = True
+                        decision_status = "ok"
+                        log_stage(tid, source, "plan_ready", tag=tag["label"], task=_digest(user_text, 150),
+                                  decision={"model": dmodel, "tok": p.get("tok", 0), "plan": _clean(_digest(plan, 200))})
+                        inject(payload, "【决策层规格｜执行参考，不是用户原话】\n" + plan)
+                    else:
+                        decision_status = "empty_plan"
+                        fallback_reason = "决策层返回空白规格"
+                        log_stage(tid, source, "decision_failed", tag=tag["label"], error=fallback_reason)
         r = self._forward(payload, tail, layer=layer)
         emodel = str((load_dual().get(layer) or {}).get("model") or "")
-        if route == "双层分工" and plan:
+        actual_route = "双层分工" if plan_injected else ("直通执行层" if layer == "execution" else "直通决策层")
+        extra = dict(selected_route=selected_route, actual_route=actual_route,
+                     decision_status=decision_status, plan_injected=bool(plan_injected),
+                     fallback_reason=fallback_reason, proxy_mode=mode)
+        if plan_injected:
             log_stage(tid, source, "exec_done", tag=tag["label"], task=_digest(user_text, 150),
                       status=r.get("status", "ok"),
                       decision={"model": dmodel, "tok": 0, "plan": _digest(plan, 200)},
                       execution={"model": emodel, "tok": r.get("tok", 0), "answer": r.get("answer", ""),
                                  "steps": ["决策层规格已注入", "原样透传（工具/历史/流式保留）"]},
-                      route=route, route_reason=reason,
-                      summary=f"识别「{tag['label']}」→决策层出规格→注入→执行层原样透传")
+                      route="双层分工", route_reason=reason,
+                      summary=f"识别「{tag['label']}」→决策层出规格→注入→执行层原样透传", **extra)
         else:
+            route_label = "双层分工(降级)" if selected_route == "双层分工" else selected_route
             log_stage(tid, source, "pass_done", tag=tag["label"], task=_digest(user_text, 150),
-                      status=r.get("status", "ok"), route=route, route_reason=reason,
+                      status=r.get("status", "ok"), route=route_label, route_reason=reason,
                       passthrough={"model": emodel, "tok": r.get("tok", 0), "answer": r.get("answer", "")},
-                      summary=f"识别「{tag['label']}」→{reason}→原样透传{('执行' if layer == 'execution' else '决策')}层")
+                      summary=f"识别「{tag['label']}」→{reason}→原样透传{('执行' if layer == 'execution' else '决策')}层", **extra)
 
     def proxy_chat(self, payload):
         """OpenAI /v1/chat/completions → 原样透传到执行层（保留 tools / 历史 / 流式）；双层分工时注入决策层规格。"""
