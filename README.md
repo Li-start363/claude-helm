@@ -12,7 +12,7 @@
 
 ## 下载安装（macOS Apple Silicon）
 
-1. 到 [Releases](https://github.com/Li-start363/claude-code-local-view/releases/tag/v1.0.0) 下载 `Claude Code 本地视图-1.0.0-arm64.dmg`。
+1. 到 [Releases](https://github.com/Li-start363/claude-code-local-view/releases/tag/v1.0.0) 下载 `Claude-Code-Local-View-1.0.0-arm64.dmg`。
 2. 双击打开 DMG，把「Claude Code 本地视图.app」拖到 `Applications`。
 3. 首次打开若提示“无法验证开发者”，请右键 App → 打开（或在 系统设置 → 隐私与安全性 中允许）；本地构建仅做了 ad-hoc 签名，未做 Apple 公证。
 4. 双击 App：会自动启动本地服务并打开默认浏览器 `http://127.0.0.1:8765`。App 已内置 Python 运行时，无需额外安装 Python；但仍要求本机已安装并登录 **Claude Code CLI**。
