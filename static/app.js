@@ -20,7 +20,7 @@
     no_beat: { label: '无心跳记录', cls: 'no_beat' },
     missing: { label: '脚本缺失', cls: 'missing' },
   };
-  const TABS = ['overview', 'chat', 'route', 'tasks', 'mech', 'mcp', 'memory'];
+  const TABS = ['overview', 'chat', 'route', 'tasks', 'mech', 'mcp', 'memory', 'contact'];
 
   const state = {
     side: 'windows', tab: 'overview',
@@ -51,7 +51,7 @@
       winCount: $('#win-count'), histCount: $('#hist-count'), routeStrip: $('#route-strip'), topbar: $('#topbar'),
       globalBanner: $('#global-banner'), refreshWarn: $('#refresh-warn'),
       viewOverview: $('#view-overview'), viewChat: $('#view-chat'), viewRoute: $('#view-route'),
-      viewTasks: $('#view-tasks'), viewMech: $('#view-mech'), viewMcp: $('#view-mcp'), viewMemory: $('#view-memory'),
+      viewTasks: $('#view-tasks'), viewMech: $('#view-mech'), viewMcp: $('#view-mcp'), viewMemory: $('#view-memory'), viewContact: $('#view-contact'),
       title: $('#title'), meta: $('#meta'), reload: $('#reload'), winbar: $('#chat-winbar'),
       artifacts: $('#artifacts'), events: $('#events'),
       composer: $('#composer'), composerInput: $('#composer-input'), composerSend: $('#composer-send'), composerNote: $('#composer-note'),
@@ -1110,6 +1110,20 @@
     }
   }
 
+  function openDebugModal() {
+    const m = document.getElementById('debug-modal');
+    if (!m) return;
+    const f = document.getElementById('debug-frame');
+    if (f) f.src = 'http://127.0.0.1:8787/';
+    m.classList.remove('hidden');
+  }
+  function closeDebugModal() {
+    const m = document.getElementById('debug-modal');
+    if (m) m.classList.add('hidden');
+    const f = document.getElementById('debug-frame');
+    if (f) f.src = 'about:blank';
+  }
+
   function renderRoute() {
     if (state.routeMode !== 'dual') { renderDirect(); return; }
     const el = els.viewRoute;
@@ -1143,6 +1157,9 @@
         <button class="btn-primary" id="rt-inject">${r.injected ? '重新注入机制' : '注入角色分离 / 执行机制'}</button>
         ${r.injected ? '<button class="btn-ghost" id="rt-undo-inject">撤销注入</button>' : ''}
         <span class="route-msg">${esc(state.injectMsg || '')}</span>
+        <span style="flex:1"></span>
+        <label class="rt-debugchk ${r.injected ? '' : 'disabled'}" title="${r.injected ? '需要调试时勾选，再点右侧打开调试台（内置 switchkit 运行台）' : '先注入机制后才能开启调试'}"><input type="checkbox" id="rt-debug-flag" ${r.injected ? '' : 'disabled'} ${state.routeDebug ? 'checked' : ''}> 需要调试</label>
+        <button class="btn-ghost" id="rt-debug-open" ${(r.injected && state.routeDebug) ? '' : 'disabled'} title="打开内置 switchkit 调试台">🔧 打开调试台 →</button>
       </div>
       <div class="route-note">只想用一个模型：切到「直通」选供应商即可。想用决策层 / 执行层分离：点上面按钮一键写入本机机制配置与提示词；新窗口需要路由时手动勾选「经双层路由」（默认不勾选）。${r.router_default ? '（已注入）' : ''}</div>
       <datalist id="rt-models-route">${list.map(opt).join('')}</datalist>
@@ -1195,9 +1212,10 @@
   }
 
   async function pingLayer(layer) {
+    const apiLayer = layer === 'dec' ? 'decision' : (layer === 'exe' ? 'execution' : layer);
     state.ping[layer] = { loading: true };
     renderRoute();
-    const res = await postJson('/api/route/ping', { layer });
+    const res = await postJson('/api/route/ping', { layer: apiLayer });
     state.ping[layer] = res;
     if (state.tab === 'route') renderRoute();
   }
@@ -1261,10 +1279,36 @@
       sel.innerHTML = '<option value="">选择执行窗口（必选）</option>' + wins.map((w) => `<option value="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}">${esc(w.label)} · ${esc((w.responsibility || '').slice(0, 36))}</option>`).join('');
     }
     ['ct-title', 'ct-cron', 'ct-desc', 'ct-res'].forEach((id) => { const e = document.getElementById(id); if (e) e.value = ''; });
+    const cpk = document.getElementById('cron-picker'); if (cpk) cpk.classList.add('hidden');
+    updateCronPicker();
     updateTaskPreview();
     m.classList.remove('hidden');
   }
   function closeTaskModal() { const m = document.getElementById('task-modal'); if (m) m.classList.add('hidden'); }
+  function cronFromPicker() {
+    const s = (document.getElementById('cron-start') || {}).value || '09:00';
+    const e = (document.getElementById('cron-end') || {}).value || '18:00';
+    const freq = (document.getElementById('cron-freq') || {}).value || 'hour';
+    const sp = s.split(':'), ep = e.split(':');
+    if (sp.length < 2 || ep.length < 2) return { cron: '', hint: '' };
+    const sh = Number(sp[0]), smn = Number(sp[1]);
+    const eh = Number(ep[0]), emn = Number(ep[1]);
+    if (sh === eh && smn === emn) {
+      return { cron: smn + ' ' + sh + ' * * *', hint: '每天 ' + s + ' 执行一次' };
+    }
+    const hours = sh <= eh ? (sh + '-' + eh) : (sh + '-23,0-' + eh);
+    if (freq === 'hour') {
+      return { cron: smn + ' ' + hours + ' * * *', hint: '每天 ' + s + '–' + e + ' 之间，每小时第 ' + smn + ' 分执行' };
+    }
+    return { cron: '*/' + freq + ' ' + hours + ' * * *', hint: '每天 ' + s + '–' + e + ' 之间，每 ' + freq + ' 分钟执行' };
+  }
+  function updateCronPicker() {
+    const r = cronFromPicker();
+    const code = document.getElementById('cron-result');
+    const hint = document.getElementById('cron-hint');
+    if (code) code.textContent = r.cron || '—';
+    if (hint) hint.textContent = r.hint ? '（' + r.hint + '）' : '';
+  }
   async function saveCustomTask() {
     const val = (id) => (document.getElementById(id) || {}).value || '';
     const winSel = document.getElementById('ct-window');
@@ -2130,7 +2174,7 @@
   function setTab(tab) {
     state.tab = tab;
     $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-    const map = { overview: els.viewOverview, chat: els.viewChat, route: els.viewRoute, tasks: els.viewTasks, mech: els.viewMech, mcp: els.viewMcp, memory: els.viewMemory };
+    const map = { overview: els.viewOverview, chat: els.viewChat, route: els.viewRoute, tasks: els.viewTasks, mech: els.viewMech, mcp: els.viewMcp, memory: els.viewMemory, contact: els.viewContact };
     Object.entries(map).forEach(([k, el]) => el.classList.toggle('hidden', k !== tab));
     if (tab === 'chat') {
       if (!state.chatHasContent) renderChatPlaceholder();
@@ -2146,7 +2190,7 @@
     let h = location.hash || '';
     try { h = decodeURIComponent(h); } catch (e) {}
     if (!h || h === '#/' || h === '#/overview') { setTab('overview'); return true; }
-    if (['#/chat', '#/route', '#/tasks', '#/mech', '#/mcp', '#/memory'].includes(h)) { setTab(h.slice(2)); return true; }
+    if (['#/chat', '#/route', '#/tasks', '#/mech', '#/mcp', '#/memory', '#/contact'].includes(h)) { setTab(h.slice(2)); return true; }
     let m = h.match(/^#\/sub\/([^/]+)\/([^/]+)\/([^/]+)$/);
     if (m) { openSubagent(m[1], m[2], m[3], { fromHash: true }); return true; }
     m = h.match(/^#\/w\/(.+)$/);
@@ -2199,6 +2243,8 @@
     document.addEventListener('click', (e) => {
       const arm = e.target.closest && e.target.closest('[data-att-rm]');
       if (arm) { e.preventDefault(); removeComposerImage(arm.dataset.attRm); return; }
+      const ext = e.target.closest && e.target.closest('[data-ext-url]');
+      if (ext) { e.preventDefault(); postJson('/api/open_url', { url: ext.dataset.extUrl }).then((r) => { if (!r.ok) alert(r.error || '打开失败'); }); return; }
       const si = e.target.closest('.sub-item[data-aid]');
       if (si) {
         e.preventDefault();
@@ -2270,6 +2316,13 @@
       if (e.target.closest('#dir-modal-close') || e.target.closest('#dir-cancel') || e.target === document.getElementById('dir-modal')) { closeDirPicker(); return; }
       if (e.target.closest('#nw-create')) { createFromNewWinModal(); return; }
       if (e.target.closest('#nw-cancel') || e.target.closest('#nw-close') || e.target === document.getElementById('new-win-modal')) { closeNewWinModal(); return; }
+      if (e.target.id === 'rt-debug-flag') {
+        state.routeDebug = !!e.target.checked;
+        if (state.tab === 'route' && state.routeMode === 'dual') renderRoute();
+        return;
+      }
+      if (e.target.closest('#rt-debug-open')) { openDebugModal(); return; }
+      if (e.target.closest('#debug-modal-close') || e.target === document.getElementById('debug-modal')) { closeDebugModal(); return; }
       if (e.target.closest('#rt-inject')) { openInjectModal(); return; }
       if (e.target.closest('#rt-undo-inject')) {
         if (!confirm('撤销注入？将取消“新窗口默认经双层路由”，并把双层机制标为未注入（已写的机制文档保留在配置目录）。')) return;
@@ -2512,8 +2565,27 @@
     bindEls();
     bindEvents();
     applyTheme(document.body.getAttribute('data-theme') || 'white');
+    const scb = document.getElementById('side-contact');
+    if (scb) scb.addEventListener('click', () => { setTab('contact'); try { history.replaceState(null, '', '#/contact'); } catch (e) {} });
     const tsw = document.getElementById('theme-switch');
     if (tsw) tsw.addEventListener('click', (e) => { const b = e.target.closest('button[data-theme]'); if (b) applyTheme(b.dataset.theme); });
+    const cpb = document.getElementById('ct-cron-pick');
+    if (cpb) cpb.addEventListener('click', () => {
+      const pk = document.getElementById('cron-picker');
+      if (pk) { pk.classList.toggle('hidden'); updateCronPicker(); }
+    });
+    ['cron-start', 'cron-end', 'cron-freq'].forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.addEventListener('input', updateCronPicker);
+      if (el) el.addEventListener('change', updateCronPicker);
+    });
+    const cap = document.getElementById('cron-apply');
+    if (cap) cap.addEventListener('click', () => {
+      const r = cronFromPicker();
+      const inp = document.getElementById('ct-cron');
+      if (inp && r.cron) inp.value = r.cron;
+      const pk = document.getElementById('cron-picker'); if (pk) pk.classList.add('hidden');
+    });
     setSide('windows');
     state.tab = 'overview';
     await Promise.all([refreshAll(), fetchRoute(), fetchCsMode()]);

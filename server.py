@@ -3286,6 +3286,7 @@ def _http_list_models(base, key):
 
 def _route_layer_models(payload):
     layer = str(payload.get('layer') or 'decision')
+    layer = {'dec': 'decision', 'exe': 'execution'}.get(layer, layer)
     if layer not in ('decision', 'execution'):
         return {'ok': False, 'error': 'bad layer'}
     m = _load_switchkit()
@@ -3309,6 +3310,7 @@ def _route_ping(layer):
     m = _load_switchkit()
     if not m:
         return {'ok': False, 'error': 'switchkit 不可用'}
+    layer = {'dec': 'decision', 'exe': 'execution'}.get(str(layer or ''), layer)
     if layer not in ('decision', 'execution'):
         return {'ok': False, 'error': 'bad layer'}
     try:
@@ -3777,6 +3779,9 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, send_to_session(d.get('sessionId') or '', d.get('text') or '', pid=d.get('pid'),
                                                 images=d.get('images')))
                 return
+            if path == '/api/open_url':
+                self._send(200, _open_external_url(d))
+                return
             if path == '/api/window/title':
                 self._send(200, _set_window_title(d))
                 return
@@ -3851,6 +3856,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(500, {'error': str(e)})
             except Exception:
                 pass
+
+
+def _open_external_url(d):
+    url = str(d.get('url') or '').strip()
+    if not re.fullmatch(r'https://github\.com/[A-Za-z0-9._/-]*', url):
+        return {'ok': False, 'error': '只允许打开 GitHub 链接'}
+    try:
+        _open_browser(url)
+        return {'ok': True}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
 
 
 def _open_browser(url):

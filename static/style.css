@@ -1408,3 +1408,43 @@ body[data-theme="paper"] {
 #view-chat .composer-att .att-rm{color:var(--term-chip-ink);}
 #view-chat .cli-foot-hint{display:flex;align-items:center;gap:6px;font-family:var(--mono);font-size:11px;color:var(--term-dim);padding:5px 0 0;}
 #view-chat .cli-foot-hint .sp{flex:1;}
+
+/* ===== 定时规则：时间范围选择 ===== */
+.cron-pick-wrap{position:relative;display:block;}
+.cron-pick-wrap input{padding-right:44px;}
+.cron-clock-btn{position:absolute;right:5px;top:50%;transform:translateY(-50%);border:none;background:transparent;font-size:16px;line-height:1;cursor:pointer;padding:3px 7px;border-radius:7px;}
+.cron-clock-btn:hover{background:var(--accent-soft);}
+.cron-picker{margin:6px 0 10px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);font-size:12px;display:flex;flex-direction:column;gap:8px;}
+.cron-picker.hidden{display:none;}
+.cron-picker-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
+.cron-picker-row .cpl{font-size:11.5px;color:var(--muted);}
+.cron-picker input[type="time"]{width:auto;flex:0 0 auto;padding:4px 8px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);font-family:var(--mono);font-size:12.5px;}
+.cron-picker select{width:auto;flex:0 0 auto;padding:4px 8px;border:1px solid var(--line);border-radius:7px;background:var(--panel);color:var(--text);font-size:12px;}
+.cron-picker-foot{font-size:11.5px;color:var(--muted);}
+.cron-picker-foot code{font-family:var(--mono);color:var(--accent);background:var(--accent-soft);border-radius:4px;padding:1px 6px;}
+.cron-picker-foot .cron-hint{font-size:11px;color:var(--muted);}
+.cron-picker-foot .sp{flex:1;}
+
+/* ===== Contact me ===== */
+.contact-card{display:flex;gap:16px;max-width:720px;background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:20px 22px;box-shadow:var(--shadow);}
+.contact-ava{width:48px;height:48px;border-radius:12px;background:var(--accent);color:#fff;display:flex;align-items:center;justify-content:center;font-size:22px;flex:none;}
+.contact-main{min-width:0;}
+.contact-main h3{margin:0 0 4px;font-size:16px;}
+.contact-desc{margin:0 0 12px;font-size:12.5px;color:var(--muted);line-height:1.6;}
+.contact-meta{display:flex;flex-direction:column;gap:7px;font-size:12.5px;}
+.contact-meta > div{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;}
+.contact-k{color:var(--muted);width:64px;flex:none;font-size:11.5px;}
+.contact-link{color:var(--accent);text-decoration:none;cursor:pointer;}
+.contact-link:hover{text-decoration:underline;}
+.contact-thanks{margin:14px 0 0;font-size:12.5px;color:var(--text);}
+.side-contact-link{border:none;background:transparent;color:var(--muted);font-size:11px;cursor:pointer;font-family:inherit;padding:2px 6px;border-radius:5px;margin-left:auto;margin-right:2px;}
+.side-contact-link:hover{color:var(--accent);background:var(--accent-soft);}
+
+/* ===== 双层路由：调试台入口 ===== */
+.inject-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}
+.rt-debugchk{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap;user-select:none;}
+.rt-debugchk input{width:auto;margin:0;padding:0;accent-color:var(--accent);}
+.rt-debugchk.disabled{opacity:.5;cursor:not-allowed;}
+.btn-ghost:disabled{opacity:.45;cursor:not-allowed;}
+.debug-modal-box{width:min(1180px,96vw);height:88vh;max-height:88vh;}
+.debug-frame{flex:1;width:100%;border:none;border-radius:0 0 12px 12px;background:#fff;}

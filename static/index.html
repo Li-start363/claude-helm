@@ -32,6 +32,7 @@
     </div>
     <div class="side-foot">
       <span id="stat" class="stat">加载中…</span>
+      <button id="side-contact" class="side-contact-link" title="作者与反馈">Contact me</button>
       <button id="refresh" class="btn-ghost" title="刷新">↻</button>
     </div>
   </aside>
@@ -44,6 +45,7 @@
       <button class="tab" data-tab="mech">机制</button>
       <button class="tab" data-tab="mcp">MCP</button>
       <button class="tab" data-tab="memory">记忆与Skills</button>
+      <button class="tab" data-tab="contact">Contact me</button>
       <span class="topbar-spacer"></span>
       <div class="theme-switch" id="theme-switch" role="group" aria-label="界面样式">
         <span>样式</span>
@@ -99,6 +101,24 @@
     <div id="view-mech" class="view hidden"></div>
     <div id="view-mcp" class="view hidden"></div>
     <div id="view-memory" class="view hidden"></div>
+
+    <div id="view-contact" class="view hidden">
+      <div class="ov-head"><div class="ov-title-row"><h2>Contact me <span class="ov-count">作者</span></h2></div></div>
+      <div class="contact-card">
+        <div class="contact-ava">◈</div>
+        <div class="contact-main">
+          <h3>Claude Helm</h3>
+          <p class="contact-desc">轻巧的 Claude Code 本机可视化工作台。自己写的小工具，纯本机运行（只监听 127.0.0.1），开源、免费，不上传任何数据。</p>
+          <div class="contact-meta">
+            <div><span class="contact-k">作者</span><span>Li-start363（GitHub）</span></div>
+            <div><span class="contact-k">GitHub</span><a class="contact-link" href="https://github.com/Li-start363" data-ext-url="https://github.com/Li-start363">github.com/Li-start363</a></div>
+            <div><span class="contact-k">项目仓库</span><a class="contact-link" href="https://github.com/Li-start363/claude-helm" data-ext-url="https://github.com/Li-start363/claude-helm">github.com/Li-start363/claude-helm</a></div>
+            <div><span class="contact-k">反馈</span><span>欢迎提意见、报 bug 或提需求 → <a class="contact-link" href="https://github.com/Li-start363/claude-helm/issues" data-ext-url="https://github.com/Li-start363/claude-helm/issues">Issues</a></span></div>
+          </div>
+          <p class="contact-thanks">欢迎提意见，一起把它做得更好用。</p>
+        </div>
+      </div>
+    </div>
   </main>
 </div>
 <div id="doc-modal" class="modal hidden">
@@ -205,7 +225,25 @@
     <div class="prov-form">
       <label>任务名称<input id="ct-title" placeholder="如：每日情报汇总（可留空）"></label>
       <label>执行窗口（必选）<select id="ct-window"></select></label>
-      <label>定时规则（cron）<input id="ct-cron" placeholder="分 时 日 月 周，如 37 8 * * *（每天 08:37）"></label>
+      <label>定时规则（cron）<span class="cron-pick-wrap"><input id="ct-cron" placeholder="分 时 日 月 周，如 37 8 * * *（每天 08:37）"><button type="button" class="cron-clock-btn" id="ct-cron-pick" title="按时间范围选择" aria-label="按时间范围选择">🕒</button></span></label>
+      <div id="cron-picker" class="cron-picker hidden">
+        <div class="cron-picker-row">
+          <span class="cpl">从</span><input type="time" id="cron-start" value="09:00">
+          <span class="cpl">到</span><input type="time" id="cron-end" value="18:00">
+          <span class="cpl">频率</span>
+          <select id="cron-freq">
+            <option value="hour">每小时（开始时间的分钟）</option>
+            <option value="30">每 30 分钟</option>
+            <option value="15">每 15 分钟</option>
+            <option value="5">每 5 分钟</option>
+          </select>
+        </div>
+        <div class="cron-picker-row cron-picker-foot">
+          <span>将生成：<code id="cron-result">—</code></span><span id="cron-hint" class="cron-hint"></span>
+          <span class="sp"></span>
+          <button type="button" class="btn-primary sm" id="cron-apply">填入规则</button>
+        </div>
+      </div>
       <label>定时任务描述（必选）<textarea id="ct-desc" rows="3" placeholder="要窗口做什么、怎么做…"></textarea></label>
       <label>可用资源 / 环境（可选）<textarea id="ct-res" rows="2" placeholder="如：GPT 可用；当前正在科学上网；某目录可读…"></textarea></label>
       <div class="inj-hint" style="font-size:11px">定时任务由本软件进程内调度：请保持本软件运行，关闭后到点不会触发。</div>
@@ -225,6 +263,13 @@
     </div>
     <div id="mcp-rec-status" class="pf-status"></div>
     <div id="mcp-rec-list" class="mcp-rec-list"><div class="ov-empty">加载中…</div></div>
+  </div>
+</div>
+
+<div id="debug-modal" class="modal hidden">
+  <div class="modal-box debug-modal-box">
+    <div class="modal-head"><b>switchkit 调试台 · 双层路由</b><button class="btn-ghost" id="debug-modal-close">×</button></div>
+    <iframe id="debug-frame" class="debug-frame" title="switchkit 调试台"></iframe>
   </div>
 </div>
 
