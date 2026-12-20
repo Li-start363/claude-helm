@@ -47,6 +47,7 @@
     userEmoji: (() => { try { return localStorage.getItem('ccview_user_emoji') || '🧑'; } catch (e) { return '🧑'; } })(),
     stopping: false, composerNoteSeq: 0,
     cliVer: null, cliVerLoading: false, cliVerCheckedAt: 0, cliUpdating: false, cliVerMsg: '', cliVerMsgErr: false, cliUpdOut: '',
+    appVer: null, appVerLoading: false, appVerCheckedAt: 0, appUpd: null, appUpdTimer: null, appApplying: false, appStarting: false, appPollSince: 0,
   };
 
   const els = {};
@@ -160,6 +161,19 @@
   async function postJson(url, body, opts) {
     const r = await fetch(url, Object.assign({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, opts || {}));
     return r.json().catch(() => ({ ok: false, error: 'HTTP ' + r.status }));
+  }
+  async function fetchJsonTimeout(url, opts, ms) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => { try { ctrl.abort(); } catch (e) {} }, ms || 12000);
+    try {
+      const r = await fetch(url, Object.assign({}, opts || {}, { signal: ctrl.signal }));
+      return await r.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  async function postJsonTimeout(url, body, ms) {
+    return fetchJsonTimeout(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, ms || 20000);
   }
 
   /* ---------- markdown-ish renderer ---------- */
@@ -3009,11 +3023,16 @@
   function updateContactTabBadge() {
     const tab = document.querySelector('.tab[data-tab="contact"]');
     if (!tab) return;
+    const av = state.appVer;
+    const appLat = (av && av.has_update) ? (av.latest_version || av.latest || '') : '';
+    const appHas = !!(appLat && appLat !== _appSkippedVersion());
     const v = state.cliVer;
     const lat = v && (v.latest_version || v.latest || '');
-    const has = !!(v && v.has_update && lat && lat !== _cliSkippedVersion());
-    tab.classList.toggle('has-update', has);
-    tab.title = has ? `Claude Code CLI 有新版本 v${lat}，点击查看` : '';
+    const cliHas = !!(v && v.has_update && lat && lat !== _cliSkippedVersion());
+    tab.classList.toggle('has-update', appHas || cliHas);
+    if (appHas) tab.title = `Claude Helm 有新版本 v${appLat}，点击查看`;
+    else if (cliHas) tab.title = `Claude Code CLI 有新版本 v${lat}，点击查看`;
+    else tab.title = '';
   }
   async function fetchCliVersion(force) {
     if (state.cliVerLoading) return;
@@ -3099,6 +3118,218 @@
     renderCliVersion();
   }
 
+  /* ---------- Contact me: Claude Helm App 版本检测 / 自动更新 ---------- */
+  function _appSkippedVersion() {
+    try { return localStorage.getItem('helm_app_skip_version') || ''; } catch (e) { return ''; }
+  }
+  async function fetchAppVersion(force) {
+    if (state.appVerLoading) return;
+    state.appVerLoading = true;
+    if (state.tab === 'contact') renderAppVersion();
+    try {
+      const d = await fetchJsonTimeout('/api/app/version' + (force ? '?force=1' : ''), {}, 15000);
+      state.appVer = d;
+      if (d && d.update) state.appUpd = d.update;
+    } catch (e) {
+      state.appVer = {
+        ok: false,
+        current_version: (state.appVer && state.appVer.current_version) || '',
+        has_update: false,
+        error: '无法连接本机服务：' + ((e && e.message) || '网络错误'),
+      };
+    }
+    state.appVerLoading = false;
+    state.appVerCheckedAt = Date.now();
+    updateContactTabBadge();
+    if (state.tab === 'contact') renderAppVersion();
+    const p = (state.appUpd || {}).phase || 'idle';
+    if (p === 'downloading' || p === 'staging' || p === 'applying') startAppUpdatePoll();
+  }
+  function startAppUpdatePoll() {
+    if (state.appUpdTimer) { clearTimeout(state.appUpdTimer); state.appUpdTimer = null; }
+    if (!state.appPollSince) state.appPollSince = Date.now();
+    const tick = async () => {
+      state.appUpdTimer = null;
+      try {
+        state.appUpd = await fetchJsonTimeout('/api/app/update/status', {}, 8000);
+      } catch (e) { /* 保持上次进度，继续重试 */ }
+      if (state.tab === 'contact') renderAppVersion();
+      const p = (state.appUpd || {}).phase || 'idle';
+      if (Date.now() - state.appPollSince > 10 * 60 * 1000) {
+        state.appPollSince = 0;
+        if (p === 'downloading' || p === 'staging' || p === 'applying') {
+          alert('更新任务等待超时，请查看 ~/.config/claude-local-view/updates/update.log 或重新检查更新。');
+        }
+        return;
+      }
+      if (p === 'downloading' || p === 'staging' || p === 'applying') {
+        state.appUpdTimer = setTimeout(tick, 600);
+      } else {
+        state.appPollSince = 0;
+      }
+    };
+    state.appUpdTimer = setTimeout(tick, 450);
+  }
+  function renderAppVersion() {
+    const box = document.getElementById('app-ver-box');
+    if (!box) return;
+    const v = state.appVer;
+    const u = state.appUpd || (v && v.update) || {};
+    const phase = u.phase || 'idle';
+    const cur = (v && (v.current_version || v.app_version)) || '';
+    const lat = (v && (v.latest_version || v.latest)) || '';
+    const relUrl = (v && v.release_url) || 'https://github.com/Li-start363/claude-helm/releases';
+    const releaseLink = `<a class="btn-ghost sm" href="${esc(relUrl)}" data-ext-url="${esc(relUrl)}">打开发布页</a>`;
+    let line = '尚未检测', actions = '', prompt = '', extra = '';
+    if (!v && state.appVerLoading) {
+      line = '正在检查 Claude Helm 是否有新版本…';
+    } else if (!v) {
+      actions = `<button class="btn-ghost sm" id="app-ver-recheck" type="button">${state.appVerLoading ? '检测中…' : '检查更新'}</button>`;
+    } else {
+      if (cur) line = `当前版本 <b>v${esc(cur)}</b>`;
+      if (v.has_update && lat) line += ` → 最新版本 <b>v${esc(lat)}</b>`;
+      else if (lat) line += `${cur ? ' · ' : ''}已是最新版本（最新 v${esc(lat)}）`;
+      if (!lat && v.error) line = `${cur ? `当前版本 <b>v${esc(cur)}</b> · ` : ''}<span class="err">检查更新失败：${esc(v.error)}</span>`;
+      if (v.error) extra += `<div class="cli-ver-time">${esc(v.error)}</div>`;
+      if (v.mode === 'source') extra += `<div class="cli-ver-time">源码运行模式：不支持应用内整包更新；可到发布页下载 DMG 或 git pull。</div>`;
+      if (v.last_apply && v.last_apply.ok === '0' && v.last_apply.error) {
+        const la = v.last_apply;
+        const rb = la.rollback || '';
+        if (rb === 'failed' || /rollback_failed/.test(la.error || '')) {
+          extra += `<div class="cli-ver-time err">上次更新失败且自动回滚未完成：${esc(la.error)}${la.backup ? '；旧版备份在 ' + esc(la.backup) : ''}</div>`;
+        } else if (rb === 'ok' || /backup_failed|install_failed/.test(la.error || '')) {
+          extra += `<div class="cli-ver-time err">上次更新失败，已回到旧版本（${esc(la.error)}）</div>`;
+        } else {
+          extra += `<div class="cli-ver-time err">上次更新未执行完成（${esc(la.error)}）</div>`;
+        }
+      }
+      const busy = phase === 'downloading' || phase === 'staging' || phase === 'applying';
+      if (!busy) {
+        if (v.has_update && lat) {
+          const skipped = _appSkippedVersion() === lat;
+          if (!v.can_install) {
+            prompt = `<div class="cli-ver-prompt skipped"><span>发现新版本 <b>v${esc(lat)}</b>，但当前不能自动安装：${esc(v.disabled_reason || '请前往发布页')}</span><span class="cli-ver-btns">${releaseLink}<button class="btn-ghost sm" id="app-ver-recheck" type="button">重新检测</button></span></div>`;
+          } else if (skipped) {
+            prompt = `<div class="cli-ver-prompt skipped"><span>已忽略 Claude Helm v${esc(lat)} 的更新提示。</span><span class="cli-ver-btns"><button class="btn-ghost sm" id="app-upd-install" type="button">仍要更新</button><button class="btn-ghost sm" id="app-ver-recheck" type="button">重新检测</button></span></div>`;
+          } else {
+            const sz = v.asset_size ? ` · 安装包 ${fmtSize(v.asset_size)}` : '';
+            prompt = `<div class="cli-ver-prompt"><span>发现 Claude Helm 新版本 <b>v${esc(lat)}</b>（当前 v${esc(cur)}${sz}），是否下载并更新？</span><span class="cli-ver-btns"><button class="btn-primary sm" id="app-upd-install" type="button"${state.appStarting ? ' disabled' : ''}>${state.appStarting ? '正在开始…' : '立即更新'}</button><button class="btn-ghost sm" id="app-upd-skip" type="button">暂不</button></span></div>`;
+          }
+        } else if (v.has_update) {
+          prompt = `<div class="cli-ver-prompt skipped"><span>发现新版本，但未找到对应平台（${esc(v.platform || '')}）的可用安装包。</span><span class="cli-ver-btns">${releaseLink}</span></div>`;
+        }
+        if (v.error && !lat) {
+          actions = `<button class="btn-ghost sm" id="app-ver-recheck" type="button">重新检测</button>${releaseLink}`;
+        } else if (!prompt) {
+          actions = `<button class="btn-ghost sm" id="app-ver-recheck" type="button">${state.appVerLoading ? '检测中…' : '重新检测'}</button>${releaseLink}`;
+        }
+      }
+      if (phase === 'downloading' || phase === 'staging') {
+        const pct = Math.max(0, Math.min(100, Number(u.percent) || 0));
+        const meta = phase === 'downloading'
+          ? `正在下载 v${esc(u.version || lat)}… ${pct}%${u.total ? `（${fmtSize(u.downloaded || 0)} / ${fmtSize(u.total)}）` : ''}`
+          : (u.message || '正在校验并准备安装包…');
+        prompt = `<div class="app-upd-progress"><div class="app-upd-bar"><div class="app-upd-fill" style="width:${phase === 'staging' ? 95 : pct}%"></div></div><div class="app-upd-meta">${esc(meta)}</div></div>`;
+        actions = '';
+      } else if (phase === 'ready') {
+        const tv = u.version || lat;
+        prompt = `<div class="cli-ver-prompt"><span>Claude Helm <b>v${esc(tv)}</b> 已下载并通过校验。重启 App 后生效，配置与历史记录不会丢失。</span><span class="cli-ver-btns"><button class="btn-primary sm" id="app-upd-apply" type="button"${state.appApplying ? ' disabled' : ''}>${state.appApplying ? '正在重启…' : '立即重启并更新'}</button></span></div>`;
+        actions = '';
+      } else if (phase === 'applying') {
+        prompt = `<div class="app-upd-progress"><div class="app-upd-bar"><div class="app-upd-fill" style="width:100%"></div></div><div class="app-upd-meta">${esc(u.message || '正在重启并更新 Claude Helm…')}（如长时间无响应，请手动退出并重新打开 App）</div></div>`;
+        actions = '';
+      } else if (phase === 'error') {
+        const err = u.error || '未知错误';
+        const retry = (lat && v.has_update && v.can_install)
+          ? '<button class="btn-primary sm" id="app-upd-install" type="button">重试</button>' : '';
+        prompt = `<div class="cli-ver-prompt skipped"><span>更新失败：${esc(err)}</span><span class="cli-ver-btns">${retry}<button class="btn-ghost sm" id="app-ver-recheck" type="button">重新检测</button>${releaseLink}</span></div>`;
+        actions = '';
+      }
+    }
+    const time = (v && v.checked_at)
+      ? `<div class="cli-ver-time">上次检测：${esc(fmtTime(v.checked_at))}${v.asset_name ? ' · ' + esc(v.asset_name) : ''}</div>`
+      : '';
+    box.innerHTML = `<div class="cli-ver-head"><div class="cli-ver-mark">◈</div><div class="cli-ver-main"><h3>Claude Helm 版本</h3><div class="cli-ver-line">${line}</div>${extra}${time}</div><div class="cli-ver-actions">${actions}</div></div>${prompt}`;
+  }
+  async function startAppUpdate() {
+    if (state.appStarting) return;
+    const v = state.appVer || {};
+    const lat = v.latest_version || v.latest || '';
+    if (!lat) return;
+    const sz = v.asset_size ? `（约 ${fmtSize(v.asset_size)}）` : '';
+    if (!confirm(`将下载 Claude Helm v${lat}${sz} 并校验 SHA-256 与发布签名；下载完成后可选择重启并更新。\n\n配置与历史记录不会改动。现在开始下载？`)) return;
+    state.appStarting = true;
+    if (state.tab === 'contact') renderAppVersion();
+    let res;
+    try { res = await postJsonTimeout('/api/app/update/start', { version: lat }, 20000); }
+    catch (e) { res = { ok: false, error: (e && e.message) || '请求超时或网络错误' }; }
+    state.appStarting = false;
+    if (!res.ok) {
+      alert('无法开始更新：' + (res.error || '未知错误'));
+      if (res.state) { state.appVer = res.state; if (res.state.update) state.appUpd = res.state.update; }
+      if (res.update) state.appUpd = res.update;
+      updateContactTabBadge();
+      if (state.tab === 'contact') renderAppVersion();
+      return;
+    }
+    if (res.state) state.appVer = res.state;
+    if (res.update) state.appUpd = res.update;
+    updateContactTabBadge();
+    if (state.tab === 'contact') renderAppVersion();
+    startAppUpdatePoll();
+  }
+  async function applyAppUpdate() {
+    if (state.appApplying) return;
+    let fresh = null;
+    try { fresh = await fetchJsonTimeout('/api/app/update/status', {}, 6000); } catch (e) {}
+    if (fresh) state.appUpd = fresh;
+    const u = state.appUpd || {};
+    const tv = u.version || (state.appVer && (state.appVer.latest_version || state.appVer.latest)) || '新版本';
+    const aw = (fresh && fresh.active_work) || (state.appVer && state.appVer.active_work) || {};
+    let awNote = '';
+    if (aw.unknown) awNote = '当前无法确认活跃窗口/待发消息状态，更新可能中断正在进行的任务。\n';
+    else if (aw.managed_windows || aw.pending_messages) awNote = `当前有 ${aw.managed_windows || 0} 个运行中的托管窗口、${aw.pending_messages || 0} 条待发消息，更新会中断它们。\n`;
+    if (!confirm(`将退出 Claude Helm 并用 v${tv} 替换当前应用，随后自动重新打开。\n\n${awNote}正在运行的任务和 8787 双层路由会短暂中断；配置、会话历史与设置不受影响。\n\n现在重启并更新？`)) return;
+    state.appApplying = true;
+    if (state.tab === 'contact') renderAppVersion();
+    const payload = { token: (u && u.confirm_token) || '', version: tv, confirm_active: true };
+    let res;
+    try { res = await postJsonTimeout('/api/app/update/apply', payload, 20000); }
+    catch (e) { res = { ok: false, error: (e && e.message) || '请求超时或网络错误' }; }
+    if (!res.ok) {
+      state.appApplying = false;
+      alert('无法启动更新：' + (res.error || '未知错误'));
+      if (res.update) state.appUpd = res.update;
+      if (state.tab === 'contact') renderAppVersion();
+      return;
+    }
+    if (res.update) state.appUpd = res.update;
+    if (state.tab === 'contact') renderAppVersion();
+    let sent = false;
+    try {
+      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.helm) {
+        window.webkit.messageHandlers.helm.postMessage({ action: 'quit' });
+        sent = true;
+      } else {
+        await postJsonTimeout('/api/app/quit', {}, 4000);
+        sent = true;
+      }
+    } catch (e) {}
+    if (!sent) { try { await postJsonTimeout('/api/app/quit', {}, 4000); } catch (e) {} }
+    setTimeout(async () => {
+      if (!state.appApplying) return;
+      state.appApplying = false;
+      try {
+        const d = await fetchJsonTimeout('/api/app/version', {}, 8000);
+        state.appVer = d;
+        if (d.update) state.appUpd = d.update;
+      } catch (e) {}
+      updateContactTabBadge();
+      if (state.tab === 'contact') renderAppVersion();
+      alert('更新器未能在预期时间内退出 App；请查看 ~/.config/claude-local-view/updates/update.log 或手动退出后重新打开 App。');
+    }, 20000);
+  }
+
   function setTab(tab) {
     state.tab = tab;
     $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
@@ -3114,7 +3345,9 @@
     else if (tab === 'mcp') { if (state.mcp) renderMcp(); fetchMcp(); }
     else if (tab === 'memory') { if (state.memory) renderMemory(); fetchMemory(); }
     else if (tab === 'contact') {
+      renderAppVersion();
       renderCliVersion();
+      if (!state.appVer || Date.now() - state.appVerCheckedAt > 600000) fetchAppVersion(false);
       if (!state.cliVer || Date.now() - state.cliVerCheckedAt > 600000) fetchCliVersion(false);
     }
   }
@@ -3373,6 +3606,15 @@
         return;
       }
       if (e.target.closest('#pf-fetch')) { fetchProviderModels(); return; }
+      if (e.target.closest('#app-ver-recheck')) { fetchAppVersion(true); return; }
+      if (e.target.closest('#app-upd-install')) { startAppUpdate(); return; }
+      if (e.target.closest('#app-upd-apply')) { applyAppUpdate(); return; }
+      if (e.target.closest('#app-upd-skip')) {
+        try { localStorage.setItem('helm_app_skip_version', (state.appVer && (state.appVer.latest_version || state.appVer.latest)) || ''); } catch (err) {}
+        updateContactTabBadge();
+        renderAppVersion();
+        return;
+      }
       if (e.target.closest('#cli-ver-recheck')) { fetchCliVersion(true); return; }
       if (e.target.closest('#cli-ver-update')) { updateCliVersion(); return; }
       if (e.target.closest('#cli-ver-skip')) {
@@ -3632,10 +3874,12 @@
     setSide('windows');
     state.tab = 'overview';
     await Promise.all([refreshAll(), fetchRoute(), fetchCsMode()]);
+    fetchAppVersion(false);
     fetchCliVersion(false);
     await checkOnboarding();
     if (location.hash) parseHash(); else setTab('overview');
     setInterval(() => { if (!document.hidden) refreshAll(); }, 2000);
+    setInterval(() => { if (!document.hidden) fetchAppVersion(false); }, 6 * 3600 * 1000);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);

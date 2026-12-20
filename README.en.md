@@ -21,11 +21,11 @@
 3. **Scheduled tasks, memory, Skills and MCP, visualised**: task list plus **New daily / weekly task** with start/end date-time pickers and frequency (cron auto-generated, delivered to a chosen window; the window shows a running-scheduled-task state); MCP servers with descriptions and a one-click recommended catalog; browse memory and Skills; hooks-injection and heartbeat on the Mechanism page.
 4. **A real input box — click anywhere to edit**: in a typical terminal, moving inside a line means arrow keys. Claude Helm's composer is a normal editable box: **click any character to place the caret**, drag/double-click to select, copy/paste, attach pasted images as part of the message; Enter sends, Shift+Enter newline, ↑/↓ history, Esc cancels / recalls undelivered messages.
 
-Current version: **v1.0.0** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **v1.1.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Download (macOS Apple Silicon)
 
-1. Get `Claude-Helm-1.0.0-arm64.dmg` from [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.0.0).
+1. Get `Claude-Helm-1.1.0-arm64.dmg` from [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.1.0).
 2. Open the DMG and drag **Claude Helm.app** to `Applications`.
 3. First launch: if macOS warns about an unidentified developer, right-click the app → **Open** (or allow it in System Settings → Privacy & Security). The build is ad-hoc signed and not Apple-notarized.
 4. Double-click **Claude Helm**: it starts the embedded server and opens a native desktop window (no browser tab). Closing the app stops the server.
@@ -72,6 +72,12 @@ With only Claude Code CLI installed (no custom hooks, providers, or memory), the
 
 ### Page closed? The backend keeps running
 The web UI is only a presentation layer (2-second polling for display). All mechanisms run in the backend process, so closing the browser tab or the macOS app window does not stop them: route decisions (in-process 8787 proxy reads `routes.json` / `dual.json` per request), direct scoring (background thread writes `routes.json`), injection/rollback, custom cron tasks (in-process scheduler thread delivers via stdin or Unix socket), the 1-minute subagent "just finished" expiry (computed at request time from file mtimes), `/api/windows`, `/api/diagnostics`, and port identity protection (startup check for `X-Switchkit-Impl: claude-helm`). Only user-triggered actions (spawn window, inject, start scoring, create task) need the page or a direct local API call; and if the backend process itself stops (quit the app / stop the terminal server), the 8787 proxy and scheduled tasks stop as well (missed runs are not replayed).
+
+## Auto-update and releasing
+
+- The **Contact me** page checks the latest GitHub Release (cached for 6 hours) and shows current vs. latest version. When an update is available, a red dot appears on the Contact me tab and a one-click update flow downloads the DMG, verifies `SHA256SUMS.txt`, checks the bundle with `codesign --verify --deep --strict`, and stages it.
+- On restart, a detached helper waits for the old App to exit, pre-copies the new `.app` beside the old one and re-validates its signature/version/bundle ID, keeps an independent backup + `updates/restore_backup.sh`, swaps atomically with the bundled `helm-swap` (`renamex_np(RENAME_SWAP)`; no non-atomic fallback), launches by exact PID, and requires `/api/diagnostics` to report both the new `app_version` and `app_pid`. Otherwise it rolls back to the old App. Only `Claude Helm.app` is replaced; configs, sessions, history and WebView localStorage stay intact. Source-mode users are prompted to download a DMG or `git pull`.
+- Release with `python3 scripts/build_release.py <version>` (runs the full test suite first) to build the App + DMG + `dist/SHA256SUMS.txt` + `dist/SHA256SUMS.txt.sig`; add `--publish` from `main` to commit `VERSION`, tag, push, and create the GitHub Release with all three assets. Keep the signing private key (`~/.config/claude-helm-release-signing-key.pem`, override with `CLAUDE_HELM_RELEASE_KEY`) backed up; the public key is pinned in `RELEASE_PUBKEY.pem`.
 
 ## Privacy and safety
 - Loopback only; write APIs verify Host/Origin.

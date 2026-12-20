@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Claude Helm v1.0.0
+"""Claude Helm
 - 本机可视化工作台：只读 ~/.claude 会话转录展示；仅在用户操作时写配置（写前留快照）
 - 只用 Python 标准库；默认只监听 127.0.0.1:8765
 用法: python3 -I server.py [--port 8765]
 """
 import argparse
+import hashlib
 import json
 import os
+import platform
+import plistlib
 import re
 import sys
+import tempfile
 import time
 import threading
 import subprocess
@@ -68,6 +72,7 @@ try:
     SWITCHKIT_PORT = int(os.environ.get('CLAUDE_HELM_PROXY_PORT') or 8787)
 except ValueError:
     SWITCHKIT_PORT = 8787
+SERVER_PORT = 8765
 DIRECT_CFG = HOME / '.config' / 'claude-local-view' / 'direct.json'
 PREFS_CFG = HOME / '.config' / 'claude-local-view' / 'prefs.json'
 CCSWITCH_DB = HOME / '.cc-switch' / 'cc-switch.db'
@@ -3019,6 +3024,1574 @@ def _cli_update():
         _CLI_UPDATE_LOCK.release()
 
 
+# ---- Claude Helm App 版本检测与自动更新（Contact me 页）----
+APP_VERSION_FALLBACK = '1.0.0'
+APP_REPO = 'Li-start363/claude-helm'
+APP_RELEASES_PAGE = 'https://github.com/Li-start363/claude-helm/releases'
+APP_RELEASE_API = os.environ.get('CLAUDE_HELM_RELEASE_API_URL') or (
+    'https://api.github.com/repos/Li-start363/claude-helm/releases/latest')
+APP_VER_TTL = 6 * 3600
+APP_CHECKSUM_TTL = 3600
+APP_CONFIRM_TTL = 3600
+APP_STAGED_TTL = 24 * 3600
+APP_JSON_MAX = 2 * 1024 * 1024
+APP_DOWNLOAD_MAX = 512 * 1024 * 1024
+APP_DOWNLOAD_TOTAL_TIMEOUT = 300
+APP_UPDATE_TIMEOUT = 30
+APP_BUNDLE_ID = 'com.li-start363.claude-helm'
+APP_UPDATES_DIR = HOME / '.config' / 'claude-local-view' / 'updates'
+APP_UPDATE_LOCK = threading.RLock()
+APP_UPDATE = {
+    'phase': 'idle', 'version': '', 'percent': 0, 'downloaded': 0, 'total': 0,
+    'message': '', 'error': '', 'asset_name': '', 'staged_app': '', 'staged_dir': '',
+    'started_at': 0.0, 'finished_at': 0.0, 'from': '', 'config_backup': '',
+    'confirm_token': '', 'confirm_expires': 0.0, 'sha256': '', 'staged_ts': 0.0,
+}
+_APP_LOCK = threading.Lock()
+_APP_RELEASE_CACHE = {'rel': None, 'ts': 0.0}
+_APP_CHECKSUM_CACHE = {}
+_APP_UPDATE_THREAD = None
+
+UPDATER_SH = r'''#!/bin/sh
+# Claude Helm updater helper. Runs detached; waits for the old App to exit,
+# prepares + validates the new .app beside the old one, makes an independent
+# backup of the old .app, swaps atomically via helm-swap (renamex_np), launches
+# by exact PID, verifies the new server's app_version + app_pid, and rolls back
+# on failure. Refuses to touch the installed App if atomic swap is unavailable.
+set -u
+APP_PID="$1"; SERVER_PID="$2"; APP_PATH="$3"; STAGED_APP="$4"
+BACKUP_APP="$5"; LOG="$6"; RESULT="$7"; OLD_VER="$8"; NEW_VER="$9"; STAGED_DIR="${10:-}"; SWAP_TOOL="${11:-}"; HEALTH_PORT="${12:-8765}"
+if ! exec >>"$LOG" 2>&1; then exec >/dev/null 2>&1; fi
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+write_result() {
+  _ok="$1"; _err="$2"; _rb="${3:-none}"
+  _tmp="$RESULT.tmp.$$"
+  {
+    printf 'ok=%s\n' "$_ok"
+    printf 'error=%s\n' "$_err"
+    printf 'rollback=%s\n' "$_rb"
+    printf 'from=%s\n' "$OLD_VER"
+    printf 'to=%s\n' "$NEW_VER"
+    printf 'ts=%s\n' "$(date +%s)"
+    printf 'backup=%s\n' "$BACKUP_APP"
+  } > "$_tmp" 2>/dev/null && mv "$_tmp" "$RESULT" 2>/dev/null || true
+}
+write_txn() {
+  _txn="$LOG.txn"
+  printf '%s\n' "$1" > "$_txn.tmp.$$" 2>/dev/null && mv "$_txn.tmp.$$" "$_txn" 2>/dev/null || true
+}
+wait_gone() {
+  _pid="$1"; _tries="$2"; _i=0
+  [ -z "$_pid" ] && return 0
+  while kill -0 "$_pid" 2>/dev/null; do
+    _i=$((_i + 1))
+    [ "$_i" -ge "$_tries" ] && return 1
+    sleep 0.2
+  done
+  return 0
+}
+relaunch_old() {
+  if [ -d "$APP_PATH" ]; then
+    open "$APP_PATH" >/dev/null 2>&1 || true
+  fi
+}
+APP_PARENT="$(dirname "$APP_PATH")"
+APP_BASE="$(basename "$APP_PATH")"
+SIBLING="$APP_PARENT/.$APP_BASE.helm-new-$$"
+cleanup_sibling() { rm -rf "$SIBLING" 2>/dev/null || true; }
+health_ok() {
+  [ -n "$SWAP_TOOL" ] && [ -x "$SWAP_TOOL" ] || return 1
+  "$SWAP_TOOL" health "$HEALTH_PORT" "$NEW_VER" "$NEW_PID" >/dev/null 2>&1
+}
+kill_pid_exact() {
+  _kp="$1"
+  [ -n "$_kp" ] || return 0
+  kill -TERM "$_kp" 2>/dev/null || true
+  if ! wait_gone "$_kp" 10; then
+    kill -KILL "$_kp" 2>/dev/null || true
+    wait_gone "$_kp" 5 || true
+  fi
+}
+rollback_new() {
+  # 只在原子交换成功后调用：此时 APP_PATH=新 App，SIBLING=旧 App。
+  kill_pid_exact "$NEW_PID"
+  NEW_PID=""
+  if [ "$ATOMIC" = "1" ] && [ -n "$SWAP_TOOL" ] && [ -x "$SWAP_TOOL" ] \
+     && "$SWAP_TOOL" swap "$APP_PATH" "$SIBLING" >/dev/null 2>&1; then
+    # 换回后：APP_PATH=旧 App，SIBLING=失败的新 App
+    if verify_app "$APP_PATH" "$OLD_VER"; then
+      rm -rf "$SIBLING" 2>/dev/null || true
+      return 0
+    fi
+    log "rollback restored path but old app verification failed"
+    return 1
+  fi
+  log "atomic rollback failed; old backup remains at $BACKUP_APP"
+  return 1
+}
+verify_app() {
+  _va="$1"; _vwant="$2"
+  [ -d "$_va" ] || return 1
+  codesign --verify --deep --strict "$_va" >/dev/null 2>&1 || return 1
+  _gv="$(defaults read "$_va/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
+  _gi="$(defaults read "$_va/Contents/Info" CFBundleIdentifier 2>/dev/null || true)"
+  [ "$_gv" = "$_vwant" ] && [ "$_gi" = "com.li-start363.claude-helm" ]
+}
+log "updater start old=$OLD_VER new=$NEW_VER app_pid=$APP_PID server_pid=$SERVER_PID"
+log "app=$APP_PATH staged=$STAGED_APP backup=$BACKUP_APP swap_tool=$SWAP_TOOL"
+if [ ! -d "$STAGED_APP" ]; then
+  log "staged app missing; abort"
+  write_result 0 "staged_missing" none
+  relaunch_old
+  exit 1
+fi
+if [ ! -d "$APP_PATH" ]; then
+  log "installed app path missing; abort"
+  write_result 0 "app_missing" none
+  exit 1
+fi
+if [ -z "$SWAP_TOOL" ] || [ ! -x "$SWAP_TOOL" ]; then
+  log "helm-swap missing; refusing non-atomic update"
+  write_result 0 "swap_unavailable" none
+  relaunch_old
+  exit 1
+fi
+write_txn "phase=waiting_old_exit"
+if ! wait_gone "$APP_PID" 50; then
+  log "app still alive after 10s; sending TERM"
+  kill -TERM "$APP_PID" 2>/dev/null || true
+  if ! wait_gone "$APP_PID" 25; then
+    log "app still alive after TERM; sending KILL"
+    kill -KILL "$APP_PID" 2>/dev/null || true
+    wait_gone "$APP_PID" 10 || true
+  fi
+fi
+if ! wait_gone "$APP_PID" 5; then
+  log "old app did not exit; abort before modifying files"
+  write_result 0 "old_app_not_stopped" none
+  exit 1
+fi
+if ! wait_gone "$SERVER_PID" 25; then
+  log "server still alive; sending TERM"
+  kill -TERM "$SERVER_PID" 2>/dev/null || true
+  if ! wait_gone "$SERVER_PID" 25; then
+    kill -KILL "$SERVER_PID" 2>/dev/null || true
+    wait_gone "$SERVER_PID" 10 || true
+  fi
+fi
+if ! wait_gone "$SERVER_PID" 5; then
+  log "old server did not exit; abort before modifying files"
+  write_result 0 "old_server_not_stopped" none
+  relaunch_old
+  exit 1
+fi
+log "old processes stopped"
+write_txn "phase=preparing_new"
+cleanup_sibling
+if ! ditto "$STAGED_APP" "$SIBLING" 2>/dev/null; then
+  log "prepare sibling failed; old app untouched"
+  cleanup_sibling
+  write_result 0 "prepare_sibling_failed" none
+  relaunch_old
+  exit 1
+fi
+if ! codesign --verify --deep --strict "$SIBLING" >/dev/null 2>&1; then
+  log "prepared sibling signature invalid; old app untouched"
+  cleanup_sibling
+  write_result 0 "staged_signature_invalid" none
+  relaunch_old
+  exit 1
+fi
+SIB_VER="$(defaults read "$SIBLING/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
+SIB_ID="$(defaults read "$SIBLING/Contents/Info" CFBundleIdentifier 2>/dev/null || true)"
+if [ "$SIB_VER" != "$NEW_VER" ] || [ "$SIB_ID" != "com.li-start363.claude-helm" ]; then
+  log "prepared sibling identity mismatch ver=$SIB_VER id=$SIB_ID; abort"
+  cleanup_sibling
+  write_result 0 "staged_identity_invalid" none
+  relaunch_old
+  exit 1
+fi
+xattr -dr com.apple.quarantine "$SIBLING" >/dev/null 2>&1 || true
+log "new app prepared and validated at $SIBLING"
+write_txn "phase=backing_up_old"
+mkdir -p "$(dirname "$BACKUP_APP")" 2>/dev/null || true
+rm -rf "$BACKUP_APP" 2>/dev/null || true
+if ! ditto "$APP_PATH" "$BACKUP_APP" 2>/dev/null || ! verify_app "$BACKUP_APP" "$OLD_VER"; then
+  log "independent backup of old app failed or invalid; abort"
+  cleanup_sibling
+  write_result 0 "backup_failed" none
+  relaunch_old
+  exit 1
+fi
+write_txn "phase=swapping"
+ATOMIC=0
+if ! "$SWAP_TOOL" swap "$SIBLING" "$APP_PATH" >/dev/null 2>&1; then
+  log "atomic swap failed; old app untouched"
+  cleanup_sibling
+  write_result 0 "swap_failed" none
+  relaunch_old
+  exit 1
+fi
+ATOMIC=1
+# 交换成功后：APP_PATH=新 App，SIBLING=旧 App，BACKUP_APP=旧 App 独立副本
+xattr -dr com.apple.quarantine "$APP_PATH" >/dev/null 2>&1 || true
+log "atomic swap succeeded"
+write_txn "phase=launching_new"
+NEW_PID="$("$SWAP_TOOL" launch "$APP_PATH" 2>/dev/null || true)"
+case "$NEW_PID" in
+  ''|*[!0-9]*)
+    log "launch new app failed (pid=$NEW_PID); rolling back"
+    if rollback_new; then
+      write_txn "phase=rolled_back"
+      write_result 0 "launch_failed" ok
+      relaunch_old
+    else
+      write_txn "phase=rollback_failed"
+      write_result 0 "launch_failed_rollback_failed" failed
+      if verify_app "$BACKUP_APP" "$OLD_VER"; then open "$BACKUP_APP" >/dev/null 2>&1 || true; fi
+    fi
+    exit 1
+    ;;
+esac
+log "new app launched pid=$NEW_PID"
+OK=0
+TRIES="${HELM_UPDATER_HEALTH_TRIES:-30}"
+i=0
+while [ "$i" -lt "$TRIES" ]; do
+  if health_ok && kill -0 "$NEW_PID" 2>/dev/null; then
+    sleep 0.8
+    if health_ok && kill -0 "$NEW_PID" 2>/dev/null; then
+      OK=1
+      break
+    fi
+  fi
+  i=$((i + 1))
+  sleep 0.5
+done
+if [ "$OK" = "1" ]; then
+  log "new app healthy (version $NEW_VER pid $NEW_PID); update success"
+  rm -rf "$SIBLING" 2>/dev/null || true
+  write_txn "phase=done"
+  # 成功提交后保留本次备份，清理更早备份副本
+  BACKUP_DIR="$(dirname "$BACKUP_APP")"
+  for _ob in "$BACKUP_DIR"/Claude\ Helm.app.*.bak; do
+    [ "$_ob" = "$BACKUP_APP" ] && continue
+    if [ -d "$_ob" ] && [ ! -L "$_ob" ]; then rm -rf "$_ob" 2>/dev/null || true; fi
+  done
+  write_result 1 "" none
+  UPDATES_DIR="$(dirname "$LOG")"
+  EXPECTED_STAGED="$UPDATES_DIR/staged/$NEW_VER"
+  if [ -n "$STAGED_DIR" ] && [ "$STAGED_DIR" = "$EXPECTED_STAGED" ] \
+     && [ -d "$UPDATES_DIR/staged" ] && [ ! -L "$UPDATES_DIR/staged" ] \
+     && [ -d "$STAGED_DIR" ] && [ ! -L "$STAGED_DIR" ]; then
+    rm -rf "$STAGED_DIR" 2>/dev/null || true
+  fi
+  exit 0
+fi
+log "health check failed; rolling back"
+write_txn "phase=rolling_back"
+if rollback_new; then
+  write_txn "phase=rolled_back"
+  write_result 0 "health_check_failed" ok
+  relaunch_old
+else
+  write_txn "phase=rollback_failed"
+  write_result 0 "health_check_failed_rollback_failed" failed
+  if verify_app "$BACKUP_APP" "$OLD_VER"; then open "$BACKUP_APP" >/dev/null 2>&1 || true; fi
+fi
+exit 1
+'''
+
+
+def _app_read_plist(path):
+    with open(path, 'rb') as f:
+        return plistlib.load(f) or {}
+
+
+def _app_sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, 'rb') as f:
+        while True:
+            b = f.read(1024 * 1024)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
+
+
+def _app_ssl_context():
+    import ssl
+    ctx = ssl.create_default_context()
+    try:
+        import certifi
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        pass
+    return ctx
+
+
+def _app_version():
+    v = (os.environ.get('CLAUDE_HELM_APP_VERSION') or '').strip()
+    if v:
+        return v.lstrip('vV')
+    for cand in (HERE / 'VERSION', Path(__file__).resolve().parent / 'VERSION'):
+        try:
+            if cand.is_file():
+                raw = cand.read_text(encoding='utf-8').strip().split()[0]
+                if _semver_tuple(raw):
+                    return raw.lstrip('vV')
+        except Exception:
+            pass
+    return APP_VERSION_FALLBACK
+
+
+def _app_bundle_path():
+    if not getattr(sys, 'frozen', False):
+        return ''
+    p = (os.environ.get('CLAUDE_HELM_APP_BUNDLE') or '').strip()
+    if p:
+        try:
+            pp = Path(p).resolve()
+            if pp.is_dir() and pp.suffix == '.app' and not pp.is_symlink():
+                return str(pp)
+        except Exception:
+            pass
+    try:
+        cur = Path(sys.executable).resolve()
+        for par in [cur.parent] + list(cur.parents):
+            if par.suffix == '.app' and par.is_dir() and not par.is_symlink():
+                return str(par)
+            if par.name == 'Contents' and par.parent.suffix == '.app' and par.parent.is_dir():
+                return str(par.parent)
+    except Exception:
+        pass
+    return ''
+
+
+def _app_pid():
+    raw = (os.environ.get('CLAUDE_HELM_APP_PID') or '').strip()
+    if raw.isdigit():
+        return int(raw)
+    if (os.environ.get('CLAUDE_HELM_APP_BUNDLE') or '').strip() and getattr(sys, 'frozen', False):
+        try:
+            return os.getppid()
+        except Exception:
+            return 0
+    return 0
+
+
+def _app_arch():
+    m = (platform.machine() or '').lower()
+    if m in ('arm64', 'aarch64'):
+        return 'arm64'
+    if m in ('x86_64', 'amd64'):
+        return 'x86_64'
+    return m or 'unknown'
+
+
+def _app_is_safe_subpath(path, base):
+    try:
+        rp = Path(path).resolve()
+        rb = Path(base).resolve()
+        return rp != rb and rb in rp.parents
+    except Exception:
+        return False
+
+
+def _app_safe_write_bytes(path, data, mode=0o600):
+    p = Path(path)
+    if p.is_symlink():
+        p.unlink()
+    if p.exists() and not p.is_file():
+        raise ValueError('更新写入目标不是普通文件')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(str(p), flags, mode)
+    with os.fdopen(fd, 'wb') as f:
+        f.write(data)
+    try:
+        os.chmod(p, mode)
+    except Exception as e:
+        raise ValueError(f'无法设置更新文件权限：{e}')
+
+
+def _app_safe_write_text(path, text, mode=0o600):
+    _app_safe_write_bytes(path, str(text).encode('utf-8'), mode)
+
+
+def _app_ensure_updates_dir():
+    if APP_UPDATES_DIR.is_symlink():
+        raise ValueError('更新目录异常（符号链接），已拒绝操作')
+    APP_UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def _app_make_redirect_handler():
+    import urllib.request
+
+    class _RH(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            if not _app_url_allowed(newurl):
+                raise ValueError('重定向地址不在允许的 GitHub 域名内')
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    return _RH()
+
+
+def _app_open_url(req, timeout=8):
+    import urllib.request
+    handlers = [_app_make_redirect_handler()]
+    if str(req.full_url).startswith('https://'):
+        handlers.append(urllib.request.HTTPSHandler(context=_app_ssl_context()))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
+
+
+def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_bytes=APP_JSON_MAX):
+    import urllib.request
+    hdrs = {
+        'User-Agent': f'claude-helm/{_app_version()}',
+        'Accept': accept,
+    }
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    deadline = time.monotonic() + float(timeout)
+    chunks = []
+    total = 0
+    with _app_open_url(req, timeout=timeout) as r:
+        while True:
+            if time.monotonic() > deadline:
+                raise TimeoutError('请求超时')
+            chunk = r.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > int(max_bytes):
+                raise ValueError(f'响应过大（超过 {max_bytes} 字节）')
+            chunks.append(chunk)
+    return b''.join(chunks)
+
+
+def _app_http_error_text(e):
+    code = getattr(e, 'code', None)
+    body = ''
+    try:
+        body = e.read(1024).decode('utf-8', 'replace')
+    except Exception:
+        pass
+    low = body.lower()
+    if code == 403 and ('rate limit' in low or 'api rate' in low):
+        return 'GitHub API 访问受限（可能限流），请稍后重试或前往发布页'
+    if code == 404:
+        return '仓库还没有已发布的 Release，请前往发布页查看'
+    if code in (301, 302, 307, 308):
+        return '下载地址重定向异常，请前往发布页手动下载'
+    msg = str(e)
+    if code:
+        msg = f'HTTP {code}'
+    return f'联网检查失败：{msg}'
+
+
+APP_ALLOWED_HOSTS = {
+    'api.github.com', 'github.com', 'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+}
+
+
+def _app_url_allowed(url):
+    try:
+        p = urlparse(str(url or ''))
+        host = (p.hostname or '').lower()
+        if p.scheme == 'https' and (host in APP_ALLOWED_HOSTS or host.endswith('.githubusercontent.com')):
+            return True
+        if (os.environ.get('CLAUDE_HELM_ALLOW_LOCAL_UPDATE_URL') == '1'
+                and p.scheme == 'http' and host in ('127.0.0.1', 'localhost')):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _app_normalize_release(raw):
+    if not isinstance(raw, dict):
+        raise ValueError('Release 数据格式错误')
+    tag = str(raw.get('tag_name') or '').strip()
+    ver = tag.lstrip('vV')
+    if not re.fullmatch(r'\d+\.\d+\.\d+', ver):
+        raise ValueError('Release 版本号无法解析')
+    assets = []
+    for a in (raw.get('assets') or []):
+        if not isinstance(a, dict):
+            continue
+        url = str(a.get('browser_download_url') or a.get('url') or '')
+        if url and not _app_url_allowed(url):
+            continue
+        assets.append({
+            'name': str(a.get('name') or ''),
+            'url': url,
+            'size': int(a.get('size') or 0),
+            'digest': str(a.get('digest') or ''),
+        })
+    html_url = str(raw.get('html_url') or APP_RELEASES_PAGE)
+    if not _app_url_allowed(html_url):
+        html_url = APP_RELEASES_PAGE
+    return {
+        'version': ver, 'tag': tag,
+        'html_url': html_url,
+        'name': str(raw.get('name') or ''),
+        'body': str(raw.get('body') or '')[:1500],
+        'published_at': str(raw.get('published_at') or ''),
+        'assets': assets,
+    }
+
+
+def _app_latest_release(force=False):
+    now = time.time()
+    cache_file = APP_UPDATES_DIR / 'latest_release.json'
+    with _APP_LOCK:
+        rel = _APP_RELEASE_CACHE.get('rel')
+        ts = float(_APP_RELEASE_CACHE.get('ts') or 0.0)
+    if (not force) and rel and (now - ts) < APP_VER_TTL:
+        return rel, ''
+    disk_rel, disk_ts = None, 0.0
+    if (not force) and (now - ts) >= APP_VER_TTL:
+        try:
+            d = json.loads(cache_file.read_text(encoding='utf-8'))
+            if isinstance(d.get('release'), dict) and d.get('ts'):
+                disk_rel, disk_ts = d['release'], float(d['ts'])
+        except Exception:
+            pass
+        if disk_rel and (now - disk_ts) < APP_VER_TTL:
+            with _APP_LOCK:
+                _APP_RELEASE_CACHE.update({'rel': disk_rel, 'ts': disk_ts})
+            return disk_rel, ''
+    err = ''
+    if not _app_url_allowed(APP_RELEASE_API):
+        return None, 'Release API 地址不在允许的 GitHub/测试本机白名单内'
+    try:
+        raw = json.loads(_app_http_get(APP_RELEASE_API, timeout=8,
+                                       accept='application/vnd.github+json').decode('utf-8', 'replace'))
+        rel = _app_normalize_release(raw)
+        ts = time.time()
+        with _APP_LOCK:
+            _APP_RELEASE_CACHE.update({'rel': rel, 'ts': ts})
+        try:
+            APP_UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+            cache_file.write_text(json.dumps({'release': rel, 'ts': ts}, ensure_ascii=False), encoding='utf-8')
+        except Exception:
+            pass
+        return rel, ''
+    except Exception as e:
+        err = _app_http_error_text(e)
+    with _APP_LOCK:
+        stale = _APP_RELEASE_CACHE.get('rel')
+    if stale:
+        return stale, err
+    if not disk_rel and cache_file.is_file():
+        try:
+            d = json.loads(cache_file.read_text(encoding='utf-8'))
+            if isinstance(d.get('release'), dict) and d.get('ts'):
+                with _APP_LOCK:
+                    _APP_RELEASE_CACHE.update({'rel': d['release'], 'ts': float(d['ts'])})
+                return d['release'], err
+        except Exception:
+            pass
+    if disk_rel:
+        with _APP_LOCK:
+            _APP_RELEASE_CACHE.update({'rel': disk_rel, 'ts': disk_ts})
+        return disk_rel, err
+    return None, err
+
+
+def _app_arch_matches(name, arch):
+    low = (name or '').lower()
+    if not low.endswith('.dmg'):
+        return False
+    if 'claude' not in low and 'helm' not in low:
+        return False
+    if 'universal' in low:
+        return True
+    if arch == 'arm64':
+        return 'arm64' in low or 'aarch64' in low
+    if arch == 'x86_64':
+        return any(x in low for x in ('x86_64', 'x64', 'amd64', 'intel'))
+    return arch in low
+
+
+def _app_pick_asset(rel):
+    if not rel:
+        return None
+    ver = str(rel.get('version') or '')
+    arch = _app_arch()
+    expected = f'Claude-Helm-{ver}-{arch}.dmg'
+    exact = [a for a in (rel.get('assets') or [])
+             if a.get('url') and (a.get('name') or '') == expected]
+    if len(exact) == 1:
+        return exact[0]
+    return None
+
+
+def _app_sha_from_digest(asset):
+    m = re.search(r'sha256:([0-9a-fA-F]{64})', str((asset or {}).get('digest') or ''))
+    return m.group(1).lower() if m else ''
+
+
+def _app_verify_checksum_signature(checksum_bytes, sig_bytes):
+    if not checksum_bytes or not sig_bytes:
+        return False, '缺少校验文件或签名文件'
+    pub = HERE / 'RELEASE_PUBKEY.pem'
+    if not pub.is_file():
+        return False, '缺少内置发布公钥'
+    openssl = shutil.which('openssl') or '/usr/bin/openssl'
+    if not os.path.isfile(openssl):
+        return False, '缺少签名校验工具 openssl'
+    try:
+        with tempfile.TemporaryDirectory(prefix='helm-verify-') as td:
+            tdp = Path(td)
+            (tdp / 'sums.txt').write_bytes(checksum_bytes)
+            (tdp / 'sums.sig').write_bytes(sig_bytes)
+            r = subprocess.run([openssl, 'dgst', '-sha256', '-verify', str(pub),
+                                '-signature', str(tdp / 'sums.sig'), str(tdp / 'sums.txt')],
+                               capture_output=True, text=True, timeout=10)
+            out = ((r.stdout or '') + (r.stderr or '')).strip()
+            if r.returncode == 0 and 'Verified OK' in out:
+                return True, ''
+            return False, '发布签名校验失败'
+    except Exception as e:
+        return False, f'发布签名校验异常：{e}'
+
+
+def _app_parse_sums_sha(text, name):
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        m = re.match(r'^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$', line)
+        if m and (m.group(2).strip() == name or m.group(2).strip().endswith('/' + name)):
+            return m.group(1).lower()
+        m2 = re.match(r'^(.+?)\s*[: ]\s*([0-9a-fA-F]{64})\s*$', line)
+        if m2 and m2.group(1).strip() == name:
+            return m2.group(2).lower()
+    return ''
+
+
+def _app_signed_manifest(rel, asset):
+    """验证并返回发布者签名的校验清单中的安装包摘要与原始清单/签名。"""
+    if not rel or not asset:
+        return '', b'', b'', '缺少安装包信息'
+    assets = rel.get('assets') or []
+    name = str(asset.get('name') or '')
+    chk = next((a for a in assets if (a.get('name') or '') == 'SHA256SUMS.txt' and a.get('url')), None)
+    if not chk:
+        return '', b'', b'', '发布包缺少 SHA256SUMS.txt 校验清单'
+    sig = next((a for a in assets if (a.get('name') or '') == 'SHA256SUMS.txt.sig' and a.get('url')), None)
+    if not sig:
+        return '', b'', b'', '发布包缺少 SHA256SUMS.txt.sig 发布签名'
+    for a in (chk, sig):
+        if not _app_url_allowed(a.get('url') or ''):
+            return '', b'', b'', '校验文件下载地址不在允许的 GitHub 域名内'
+    cache_key = f"{rel.get('version') or ''}|{chk['url']}|{sig['url']}"
+    now = time.time()
+    cached = _APP_CHECKSUM_CACHE.get(cache_key)
+    if not cached or (now - float(cached.get('ts') or 0)) > APP_CHECKSUM_TTL:
+        try:
+            raw_chk = _app_http_get(chk['url'], timeout=8, accept='application/octet-stream',
+                                    max_bytes=APP_JSON_MAX)
+            raw_sig = _app_http_get(sig['url'], timeout=8, accept='application/octet-stream',
+                                    max_bytes=1024 * 1024)
+        except Exception as e:
+            return '', b'', b'', f'校验文件下载失败：{_app_http_error_text(e)}'
+        ok, verr = _app_verify_checksum_signature(raw_chk, raw_sig)
+        if not ok:
+            return '', b'', b'', verr
+        cached = {'text': raw_chk.decode('utf-8', 'replace'), 'chk': raw_chk, 'sig': raw_sig, 'ts': now}
+        _APP_CHECKSUM_CACHE[cache_key] = cached
+    raw_chk = cached.get('chk') or (cached.get('text') or '').encode('utf-8')
+    raw_sig = cached.get('sig') or b''
+    text = cached.get('text') or raw_chk.decode('utf-8', 'replace')
+    sha = _app_parse_sums_sha(text, name)
+    if not sha:
+        return '', raw_chk, raw_sig, f'校验清单中未找到 {name} 的摘要'
+    dsha = _app_sha_from_digest(asset)
+    if dsha and dsha != sha:
+        return '', raw_chk, raw_sig, '安装包摘要与已签名校验清单不一致'
+    return sha, raw_chk, raw_sig, ''
+
+
+def _app_checksum_for(rel, asset):
+    sha, _chk, _sig, err = _app_signed_manifest(rel, asset)
+    return sha, err
+
+
+def _app_validate_bundle(app_path, version):
+    app = Path(app_path)
+    if app.is_symlink() or not app.is_dir():
+        raise ValueError('应用包路径无效或为符号链接')
+    info_path = app / 'Contents' / 'Info.plist'
+    if info_path.is_symlink() or not info_path.is_file():
+        raise ValueError('应用包缺少 Info.plist')
+    info = _app_read_plist(info_path)
+    got = str(info.get('CFBundleShortVersionString') or '').strip().lstrip('vV')
+    if not re.fullmatch(r'\d+\.\d+\.\d+', got) or _semver_tuple(got) != _semver_tuple(version):
+        raise ValueError(f'安装包版本不匹配（期望 {version}，包内 {got or "未知"}）')
+    if str(info.get('CFBundleIdentifier') or '') != APP_BUNDLE_ID:
+        raise ValueError(f'安装包应用标识不匹配（包内 {info.get("CFBundleIdentifier") or "缺失"}）')
+    exe_name = str(info.get('CFBundleExecutable') or '')
+    if not exe_name or exe_name.startswith('/') or '..' in exe_name:
+        raise ValueError('应用包可执行文件名不合法')
+    exe = app / 'Contents' / 'MacOS' / exe_name
+    if exe.is_symlink() or not exe.is_file():
+        raise ValueError('安装包缺少可执行文件')
+    codesign = shutil.which('codesign') or '/usr/bin/codesign'
+    if not os.path.isfile(codesign):
+        raise ValueError('缺少代码签名校验工具 codesign，已拒绝更新')
+    try:
+        rc = subprocess.run([codesign, '--verify', '--deep', '--strict', str(app)],
+                            capture_output=True, text=True, timeout=90)
+    except Exception as e:
+        raise ValueError(f'无法执行代码签名校验：{e}')
+    if rc.returncode != 0:
+        msg = ((rc.stderr or '') + (rc.stdout or '')).strip()[:240]
+        raise ValueError('新版本代码签名校验失败：' + (msg or f'退出码 {rc.returncode}'))
+    return True
+
+
+def _app_active_work_summary():
+    managed = 0
+    pending = 0
+    unknown = False
+    try:
+        with MANAGED_LOCK:
+            for info in MANAGED.values():
+                proc = info.get('proc')
+                if proc is not None and proc.poll() is None:
+                    managed += 1
+    except Exception:
+        unknown = True
+    try:
+        with PENDING_LOCK:
+            pending = sum(len(v or []) for v in PENDING.values())
+    except Exception:
+        unknown = True
+    return {'managed_windows': managed, 'pending_messages': pending, 'unknown': unknown}
+
+
+def _app_read_last_apply():
+    try:
+        p = APP_UPDATES_DIR / 'last_apply.txt'
+        if not p.is_file():
+            return None
+        out = {}
+        for line in p.read_text(encoding='utf-8', errors='ignore').splitlines():
+            if '=' in line:
+                k, v = line.split('=', 1)
+                out[k.strip()] = v.strip()
+        return out or None
+    except Exception:
+        return None
+
+
+def _app_version_state(force=False):
+    if force:
+        _APP_CHECKSUM_CACHE.clear()
+    cur = _app_version()
+    mode = 'app' if _app_bundle_path() else 'source'
+    rel, err = _app_latest_release(force=force)
+    latest = (rel or {}).get('version') or ''
+    cur_v, lat_v = _semver_tuple(cur), _semver_tuple(latest)
+    has_update = bool(cur_v and lat_v and lat_v > cur_v)
+    asset, sha, reason, asset_err = None, '', '', ''
+    if rel:
+        asset = _app_pick_asset(rel)
+        if not asset:
+            reason = f'最新版本没有适用于当前平台（{_app_arch()}）的安装包，请前往发布页下载'
+        else:
+            sha, asset_err = _app_checksum_for(rel, asset)
+            if not sha:
+                reason = asset_err or '发布包缺少 SHA-256 校验值，无法自动更新，请前往发布页手动下载'
+    if not reason and mode != 'app':
+        reason = '源码运行模式不支持应用内整包更新；请 git pull 或前往发布页下载安装包'
+    if not reason and sys.platform != 'darwin':
+        reason = '仅 macOS 桌面 App 支持应用内更新，请前往发布页下载'
+    fresh = bool(rel) and not err
+    if not reason and err:
+        reason = f'检查更新失败：{err}'
+    can_install = bool(has_update and asset and sha and not reason and fresh)
+    with _APP_LOCK:
+        fetched_ts = float(_APP_RELEASE_CACHE.get('ts') or 0.0)
+    out = {
+        'ok': bool(rel),
+        'app_version': cur, 'current_version': cur,
+        'latest_version': latest, 'latest': latest,
+        'has_update': has_update,
+        'tag': (rel or {}).get('tag') or '',
+        'release_url': (rel or {}).get('html_url') or APP_RELEASES_PAGE,
+        'release_name': (rel or {}).get('name') or '',
+        'published_at': (rel or {}).get('published_at') or '',
+        'asset_name': (asset or {}).get('name') or '',
+        'asset_size': int((asset or {}).get('size') or 0),
+        'sha256': sha or '',
+        'mode': mode,
+        'platform': _app_arch(),
+        'installed_bundle': _app_bundle_path(),
+        'can_install': can_install,
+        'disabled_reason': reason,
+        'error': err or '',
+        'checked_at': fetched_ts or time.time(),
+        'checked_now': time.time(),
+        'update': _app_update_state(),
+        'last_apply': _app_read_last_apply(),
+        'active_work': _app_active_work_summary(),
+    }
+    return out
+
+
+def _app_snapshot_configs(ts_tag):
+    """更新前给用户配置做配置快照；失败则中止更新（不静默继续）。"""
+    dst = APP_UPDATES_DIR / 'backup' / f'config-{ts_tag}'
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+        os.chmod(dst, 0o700)
+        pairs = [
+            (HOME / '.config' / 'claude-local-view', dst / 'claude-local-view'),
+            (HOME / '.config' / 'switchkit', dst / 'switchkit'),
+        ]
+        for src, target in pairs:
+            if not src.is_dir():
+                continue
+            if src.name == 'claude-local-view':
+                shutil.copytree(src, target, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns('updates', '__pycache__', 'errors.log'))
+            else:
+                shutil.copytree(src, target, dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns('__pycache__'))
+        return str(dst)
+    except Exception:
+        shutil.rmtree(dst, ignore_errors=True)
+        raise
+
+
+def _app_update_restore_locked():
+    """App 重启后若上次已下载并校验好 staged App，恢复「ready」状态。"""
+    if APP_UPDATE.get('phase') not in ('idle', ''):
+        return
+    try:
+        sf = APP_UPDATES_DIR / 'staged.json'
+        if not sf.is_file() or sf.is_symlink():
+            return
+        d = json.loads(sf.read_text(encoding='utf-8'))
+        ver = str(d.get('version') or '').lstrip('vV')
+        if not re.fullmatch(r'\d+\.\d+\.\d+', ver):
+            try:
+                sf.unlink()
+            except Exception:
+                pass
+            return
+        staged_dir = APP_UPDATES_DIR / 'staged' / ver
+        staged_app = staged_dir / 'Claude Helm.app'
+        cur_v, new_v = _semver_tuple(_app_version()), _semver_tuple(ver)
+        ts = float(d.get('ts') or 0.0)
+        expired = (time.time() - ts) > APP_STAGED_TTL
+        if (not cur_v or not new_v or new_v <= cur_v or expired
+                or staged_dir.is_symlink() or staged_app.is_symlink()
+                or not staged_app.is_dir()
+                or not _app_is_safe_subpath(staged_dir, APP_UPDATES_DIR / 'staged')
+                or not _app_is_safe_subpath(staged_app, staged_dir)):
+            try:
+                sf.unlink()
+            except Exception:
+                pass
+            if expired and _app_is_safe_subpath(staged_dir, APP_UPDATES_DIR / 'staged'):
+                shutil.rmtree(staged_dir, ignore_errors=True)
+            return
+        info = _app_read_plist(staged_app / 'Contents' / 'Info.plist')
+        if (str(info.get('CFBundleIdentifier') or '') != 'com.li-start363.claude-helm'
+                or _semver_tuple(str(info.get('CFBundleShortVersionString') or '')) != new_v):
+            try:
+                sf.unlink()
+            except Exception:
+                pass
+            return
+        APP_UPDATE.update({
+            'phase': 'ready', 'version': ver, 'percent': 100,
+            'message': '已下载并通过校验', 'error': '',
+            'asset_name': str(d.get('asset_name') or ''),
+            'staged_app': str(staged_app), 'staged_dir': str(staged_dir),
+            'sha256': str(d.get('sha256') or ''), 'staged_ts': ts,
+            'from': _app_version(), 'finished_at': ts or time.time(),
+        })
+    except Exception:
+        pass
+
+
+def _app_update_state():
+    with APP_UPDATE_LOCK:
+        _app_update_restore_locked()
+        now = time.time()
+        if APP_UPDATE.get('phase') == 'ready':
+            if (not APP_UPDATE.get('confirm_token')
+                    or float(APP_UPDATE.get('confirm_expires') or 0) < now):
+                APP_UPDATE['confirm_token'] = uuid.uuid4().hex
+                APP_UPDATE['confirm_expires'] = now + APP_CONFIRM_TTL
+        else:
+            APP_UPDATE['confirm_token'] = ''
+            APP_UPDATE['confirm_expires'] = 0.0
+        return dict(APP_UPDATE)
+
+
+def _app_download(asset, dest, version):
+    import urllib.request
+    url = str((asset or {}).get('url') or '')
+    if not _app_url_allowed(url):
+        raise ValueError('安装包下载地址不在允许的 GitHub 域名内')
+    total = int((asset or {}).get('size') or 0)
+    with APP_UPDATE_LOCK:
+        APP_UPDATE.update({'phase': 'downloading', 'version': version, 'downloaded': 0,
+                           'total': total, 'percent': 0, 'message': '正在下载安装包…',
+                           'error': '', 'started_at': time.time(), 'finished_at': 0.0,
+                           'from': _app_version(), 'asset_name': (asset or {}).get('name') or ''})
+    req = urllib.request.Request(url, headers={
+        'User-Agent': f'claude-helm/{_app_version()}',
+        'Accept': 'application/octet-stream',
+    })
+    deadline = time.monotonic() + APP_DOWNLOAD_TOTAL_TIMEOUT
+    downloaded = 0
+    last_pct = 0.0
+    if dest.is_symlink():
+        raise ValueError('下载目标路径异常（符号链接）')
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, 'O_NOFOLLOW'):
+        flags |= os.O_NOFOLLOW
+    with _app_open_url(req, timeout=APP_UPDATE_TIMEOUT) as r:
+        cl = r.headers.get('Content-Length')
+        if cl and not total:
+            try:
+                total = int(cl)
+            except Exception:
+                pass
+        fd = os.open(str(dest), flags, 0o600)
+        with os.fdopen(fd, 'wb') as f:
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError('下载超时（总计超过 300 秒）')
+                chunk = r.read(64 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk)
+                downloaded += len(chunk)
+                if downloaded > APP_DOWNLOAD_MAX:
+                    raise ValueError('安装包尺寸异常（超过 512MB）')
+                now = time.time()
+                if now - last_pct >= 0.12:
+                    last_pct = now
+                    pct = int(min(88, downloaded * 88.0 / total)) if total else 5
+                    with APP_UPDATE_LOCK:
+                        APP_UPDATE.update({'downloaded': downloaded, 'total': total or downloaded,
+                                           'percent': pct})
+    with APP_UPDATE_LOCK:
+        APP_UPDATE.update({'downloaded': downloaded, 'total': total or downloaded,
+                           'percent': 88 if total else 5})
+
+
+def _app_stage_from_dmg(dmg_path, version, staged_dir):
+    """挂载只读 DMG → 校验版本/签名 → ditto 到暂存目录；绝不改动旧 App。"""
+    if staged_dir.is_symlink():
+        raise ValueError('暂存目录异常（符号链接）')
+    if staged_dir.exists():
+        shutil.rmtree(staged_dir, ignore_errors=True)
+    staged_dir.mkdir(parents=True, exist_ok=True)
+    mnt = Path(tempfile.mkdtemp(prefix='mount-', dir=str(APP_UPDATES_DIR)))
+    try:
+        r = subprocess.run(['hdiutil', 'attach', '-nobrowse', '-readonly', '-noautoopen',
+                            '-mountpoint', str(mnt), str(dmg_path)],
+                           capture_output=True, text=True, timeout=90)
+        if r.returncode != 0:
+            msg = ((r.stderr or '') + (r.stdout or '')).strip()[:240]
+            raise ValueError('挂载安装包失败：' + (msg or f'退出码 {r.returncode}'))
+        src = mnt / 'Claude Helm.app'
+        if not src.is_dir():
+            apps = [p for p in mnt.iterdir() if p.suffix == '.app' and p.is_dir()]
+            if len(apps) == 1:
+                src = apps[0]
+            else:
+                raise ValueError('安装包内未找到 Claude Helm.app')
+        _app_validate_bundle(src, version)
+        dst = staged_dir / 'Claude Helm.app'
+        r = subprocess.run(['ditto', str(src), str(dst)],
+                           capture_output=True, text=True, timeout=180)
+        if r.returncode != 0:
+            msg = ((r.stderr or '') + (r.stdout or '')).strip()[:240]
+            raise ValueError('复制新版本失败：' + (msg or f'退出码 {r.returncode}'))
+        _app_validate_bundle(dst, version)
+        try:
+            subprocess.run(['xattr', '-dr', 'com.apple.quarantine', str(dst)],
+                           capture_output=True, text=True, timeout=30)
+        except Exception:
+            pass
+        return dst
+    finally:
+        try:
+            rd = subprocess.run(['hdiutil', 'detach', str(mnt), '-force'],
+                                capture_output=True, text=True, timeout=30)
+            if rd.returncode != 0:
+                _log_err('app_update_detach', RuntimeError(((rd.stderr or '') + (rd.stdout or ''))[:200]))
+        except Exception as e:
+            _log_err('app_update_detach', e)
+        try:
+            if mnt.exists():
+                shutil.rmtree(mnt, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _app_update_worker(version, asset, sha256_expected):
+    tmp = APP_UPDATES_DIR / f'download-{version}-{int(time.time())}.dmg.part'
+    staged_dir = APP_UPDATES_DIR / 'staged' / version
+    verified_dmg = APP_UPDATES_DIR / f'verified-{version}.dmg'
+    try:
+        _app_ensure_updates_dir()
+        _app_download(asset, tmp, version)
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'staging', 'percent': 92, 'message': '正在校验安装包…'})
+        actual = _app_sha256_file(tmp)
+        if actual.lower() != str(sha256_expected).lower():
+            raise ValueError(f'SHA-256 校验失败（期望 {str(sha256_expected)[:12]}…，实际 {actual[:12]}…）')
+        if verified_dmg.is_symlink():
+            verified_dmg.unlink()
+        os.replace(str(tmp), str(verified_dmg))
+        try:
+            os.chmod(verified_dmg, 0o600)
+        except Exception:
+            pass
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'staging', 'percent': 95, 'message': '正在解包并校验签名…'})
+        staged_app = _app_stage_from_dmg(verified_dmg, version, staged_dir)
+        ts_now = time.time()
+        meta = {
+            'version': version, 'staged_app': str(staged_app), 'staged_dir': str(staged_dir),
+            'asset_name': (asset or {}).get('name') or '',
+            'sha256': sha256_expected, 'dmg_path': str(verified_dmg), 'ts': ts_now,
+        }
+        _app_safe_write_text(APP_UPDATES_DIR / 'staged.json',
+                             json.dumps(meta, ensure_ascii=False), 0o600)
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({
+                'phase': 'ready', 'percent': 100,
+                'message': '已下载并通过校验，可重启更新',
+                'error': '', 'staged_app': str(staged_app), 'staged_dir': str(staged_dir),
+                'sha256': sha256_expected, 'staged_ts': ts_now, 'finished_at': time.time(),
+            })
+    except Exception as e:
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'error', 'error': str(e),
+                               'message': '更新准备失败', 'finished_at': time.time()})
+        for p in (tmp, verified_dmg, staged_dir):
+            try:
+                if p.is_symlink() or p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    shutil.rmtree(p, ignore_errors=True)
+            except Exception:
+                pass
+        _app_release_lock()
+
+
+def _app_update_start(version=None):
+    global _APP_UPDATE_THREAD
+    with APP_UPDATE_LOCK:
+        if APP_UPDATE.get('phase') in ('downloading', 'staging', 'applying'):
+            return {'ok': False, 'error': '已有更新任务正在进行，请稍候', 'update': dict(APP_UPDATE)}
+        _app_update_restore_locked()
+        if APP_UPDATE.get('phase') == 'ready':
+            want = str(version or APP_UPDATE.get('version') or '').lstrip('vV')
+            if not want or want == APP_UPDATE.get('version'):
+                return {'ok': True, 'already_ready': True, 'update': dict(APP_UPDATE)}
+        if not _app_bundle_path():
+            return {'ok': False, 'error': '源码运行模式不支持应用内整包更新；请 git pull 或到发布页下载安装包',
+                    'update': _app_update_state()}
+    st = _app_version_state(force=True)
+    if st.get('error'):
+        return {'ok': False, 'error': '检查更新失败，已取消（不使用过期缓存）：' + str(st.get('error')), 'state': st}
+    latest = st.get('latest_version') or ''
+    if not latest:
+        return {'ok': False, 'error': '未找到可用的 Release', 'state': st}
+    if version and str(version).lstrip('vV') != latest:
+        return {'ok': False, 'error': f'目标版本与最新 Release 不一致（最新 {latest}）', 'state': st}
+    if not st.get('has_update'):
+        return {'ok': False, 'error': '当前已是最新版本', 'state': st}
+    if not st.get('can_install'):
+        return {'ok': False, 'error': st.get('disabled_reason') or '当前无法自动更新', 'state': st}
+    rel, rel_err = _app_latest_release(force=False)
+    if rel_err or not rel:
+        return {'ok': False, 'error': '最新 Release 信息不可用：' + (rel_err or '空'), 'state': st}
+    asset = _app_pick_asset(rel)
+    sha, chk_bytes, sig_bytes, sha_err = _app_signed_manifest(rel, asset) if (rel and asset) else ('', b'', b'', '缺少安装包')
+    if not (asset and sha):
+        return {'ok': False, 'error': sha_err or '缺少安装包或校验值', 'state': st}
+    lock = _app_try_lock()
+    if not lock:
+        return {'ok': False, 'error': '另一个更新事务正在进行，请稍候', 'update': _app_update_state()}
+    try:
+        _app_ensure_updates_dir()
+        _app_safe_write_bytes(APP_UPDATES_DIR / 'signed_checksums.txt', chk_bytes, 0o600)
+        _app_safe_write_bytes(APP_UPDATES_DIR / 'signed_checksums.txt.sig', sig_bytes, 0o600)
+    except Exception as e:
+        _app_release_lock()
+        return {'ok': False, 'error': f'无法保存签名校验清单：{e}', 'state': st}
+    with APP_UPDATE_LOCK:
+        if APP_UPDATE.get('phase') in ('downloading', 'staging', 'applying'):
+            return {'ok': False, 'error': '已有更新任务正在进行，请稍候', 'update': dict(APP_UPDATE)}
+        APP_UPDATE.update({
+            'phase': 'downloading', 'version': latest, 'percent': 0,
+            'downloaded': 0, 'total': int(asset.get('size') or 0),
+            'message': '准备下载…', 'error': '', 'asset_name': asset.get('name') or '',
+            'staged_app': '', 'staged_dir': '', 'started_at': time.time(),
+            'finished_at': 0.0, 'from': _app_version(), 'config_backup': '',
+            'sha256': sha, 'staged_ts': 0.0,
+        })
+        t = threading.Thread(target=_app_update_worker, args=(latest, asset, sha),
+                             daemon=True, name='helm-app-updater')
+        _APP_UPDATE_THREAD = t
+        t.start()
+    return {'ok': True, 'update': dict(APP_UPDATE), 'state': st}
+
+
+_APP_FLOCK_FILE = None
+
+
+def _app_try_lock():
+    global _APP_FLOCK_FILE
+    if _APP_FLOCK_FILE is not None:
+        return _APP_FLOCK_FILE
+    try:
+        import fcntl
+    except Exception:
+        return None
+    try:
+        if APP_UPDATES_DIR.is_symlink():
+            return None
+        APP_UPDATES_DIR.mkdir(parents=True, exist_ok=True)
+        f = open(APP_UPDATES_DIR / 'update.lock', 'a+')
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            return None
+        _APP_FLOCK_FILE = f
+        return f
+    except Exception:
+        return None
+
+
+def _app_release_lock():
+    global _APP_FLOCK_FILE
+    f = _APP_FLOCK_FILE
+    _APP_FLOCK_FILE = None
+    if f not in (None, True):
+        try:
+            f.close()
+        except Exception:
+            pass
+
+
+def _app_prune_updates(keep_version):
+    """只清理本应用在 updates/staged 与 updates/backup 下生成的严格子目录（保留最近 1 份旧备份与 2 份配置快照）。"""
+    try:
+        if APP_UPDATES_DIR.is_symlink():
+            return
+        updates_root = APP_UPDATES_DIR.resolve()
+        if updates_root.name != 'updates':
+            return
+        staged_root = APP_UPDATES_DIR / 'staged'
+        if staged_root.is_dir() and not staged_root.is_symlink():
+            sr = staged_root.resolve()
+            if sr.parent != updates_root:
+                return
+            for d in list(staged_root.iterdir()):
+                if (d.is_dir() and not d.is_symlink() and d.parent == staged_root
+                        and re.fullmatch(r'\d+\.\d+\.\d+', d.name)
+                        and d.name != str(keep_version)
+                        and _app_is_safe_subpath(d, staged_root) and d.resolve().parent == sr):
+                    shutil.rmtree(d, ignore_errors=True)
+        bdir = APP_UPDATES_DIR / 'backup'
+        if bdir.is_dir() and not bdir.is_symlink():
+            br = bdir.resolve()
+            if br.parent != updates_root:
+                return
+            apps = []
+            for p in bdir.iterdir():
+                if (p.is_dir() and not p.is_symlink() and p.parent == bdir
+                        and p.name.startswith('Claude Helm.app.') and p.name.endswith('.bak')
+                        and _app_is_safe_subpath(p, bdir) and p.resolve().parent == br):
+                    apps.append(p)
+            apps.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for p in apps[1:]:
+                shutil.rmtree(p, ignore_errors=True)
+            configs = []
+            for p in bdir.iterdir():
+                if (p.is_dir() and not p.is_symlink() and p.parent == bdir
+                        and re.fullmatch(r'config-\d{8}-\d{6}', p.name)
+                        and _app_is_safe_subpath(p, bdir) and p.resolve().parent == br):
+                    configs.append(p)
+            configs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+            for p in configs[2:]:
+                shutil.rmtree(p, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def _app_verify_staged_transaction(version, asset_name, sha_expected):
+    """最终安装前：验签本地清单、重算并核对已保存 DMG、从该 DMG 重新暂存并校验 App。"""
+    if not re.fullmatch(r'\d+\.\d+\.\d+', str(version or '')):
+        return False, '版本号格式无效'
+    expected_name = f'Claude-Helm-{version}-{_app_arch()}.dmg'
+    if asset_name and asset_name != expected_name:
+        return False, '暂存资产名与版本/架构不匹配'
+    chk_path = APP_UPDATES_DIR / 'signed_checksums.txt'
+    sig_path = APP_UPDATES_DIR / 'signed_checksums.txt.sig'
+    for p in (chk_path, sig_path):
+        if p.is_symlink() or not p.is_file():
+            return False, '缺少签名校验清单或签名文件'
+    try:
+        chk_bytes = chk_path.read_bytes()
+        sig_bytes = sig_path.read_bytes()
+    except Exception as e:
+        return False, f'读取签名校验清单失败：{e}'
+    ok, verr = _app_verify_checksum_signature(chk_bytes, sig_bytes)
+    if not ok:
+        return False, verr
+    signed_sha = _app_parse_sums_sha(chk_bytes.decode('utf-8', 'replace'), expected_name)
+    if not signed_sha:
+        return False, f'签名校验清单中没有 {expected_name}'
+    if sha_expected and str(sha_expected).lower() != signed_sha:
+        return False, '暂存摘要与签名校验清单不一致'
+    dmg_path = APP_UPDATES_DIR / f'verified-{version}.dmg'
+    if dmg_path.is_symlink() or not dmg_path.is_file():
+        return False, '缺少已校验的安装包 DMG，请重新下载更新'
+    try:
+        if _app_sha256_file(dmg_path).lower() != signed_sha:
+            return False, '已保存安装包 DMG 的 SHA-256 与签名清单不一致，请重新下载'
+    except Exception as e:
+        return False, f'读取安装包 DMG 失败：{e}'
+    staged_dir = APP_UPDATES_DIR / 'staged' / version
+    try:
+        _app_stage_from_dmg(dmg_path, version, staged_dir)
+        _app_validate_bundle(staged_dir / 'Claude Helm.app', version)
+    except Exception as e:
+        return False, f'从已签名 DMG 重新暂存失败：{e}'
+    return True, ''
+
+
+def _app_txn_paths():
+    return APP_UPDATES_DIR / 'update_txn.json', APP_UPDATES_DIR / 'update.log.txn'
+
+
+def _app_read_txn_phase():
+    try:
+        _meta, pf = _app_txn_paths()
+        if not pf.is_file() or pf.is_symlink():
+            return ''
+        for line in pf.read_text(encoding='utf-8', errors='ignore').splitlines():
+            if line.startswith('phase='):
+                return line.split('=', 1)[1].strip()
+    except Exception:
+        pass
+    return ''
+
+
+def _app_clear_txn():
+    for p in _app_txn_paths():
+        try:
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+        except Exception:
+            pass
+
+
+_APP_RECOVERY_DONE = False
+
+
+def _app_recover_pending_txn():
+    """启动时核对上次中断的更新事务；只有在拿不到 helper 的更新锁（无活跃更新器）时才处理。"""
+    global _APP_RECOVERY_DONE
+    if _APP_RECOVERY_DONE:
+        return
+    meta_path = APP_UPDATES_DIR / 'update_txn.json'
+    if not meta_path.is_file() or meta_path.is_symlink():
+        _APP_RECOVERY_DONE = True
+        return
+    lock = _app_try_lock()
+    if not lock:
+        return
+    try:
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        phase = _app_read_txn_phase()
+        cur_bundle = _app_bundle_path()
+        app_path = Path(str(meta.get('app_path') or ''))
+        if not cur_bundle or not app_path.is_dir() or Path(cur_bundle).resolve() != app_path.resolve():
+            return
+        from_v = str(meta.get('from') or '')
+        to_v = str(meta.get('to') or '')
+        backup = Path(str(meta.get('backup_app') or ''))
+        backup_safe = str(backup) if _app_is_safe_subpath(backup, APP_UPDATES_DIR / 'backup') else ''
+        inst = ''
+        try:
+            info = _app_read_plist(app_path / 'Contents' / 'Info.plist')
+            inst = str(info.get('CFBundleShortVersionString') or '').strip().lstrip('vV')
+        except Exception:
+            pass
+        if phase == 'done':
+            _app_clear_txn()
+            return
+        rollback_phase = (phase.startswith('rollback') or phase == 'rolled_back')
+        if inst == to_v and re.fullmatch(r'\d+\.\d+\.\d+', to_v) and not rollback_phase:
+            try:
+                _app_validate_bundle(app_path, to_v)
+                ok = True
+            except Exception as e:
+                ok = False
+                _app_safe_write_text(
+                    APP_UPDATES_DIR / 'last_apply.txt',
+                    f'ok=0\nerror=recovery_required_{str(e)[:60]}\nrollback=failed\nfrom={from_v}\nto={to_v}\nts={int(time.time())}\nbackup={backup_safe}\n', 0o600)
+            if ok:
+                _app_safe_write_text(
+                    APP_UPDATES_DIR / 'last_apply.txt',
+                    f'ok=1\nerror=recovered_after_interrupt\nrollback=none\nfrom={from_v}\nto={to_v}\nts={int(time.time())}\nbackup={backup_safe}\n', 0o600)
+                sd = APP_UPDATES_DIR / 'staged' / to_v
+                if sd.is_dir() and not sd.is_symlink() and _app_is_safe_subpath(sd, APP_UPDATES_DIR / 'staged'):
+                    shutil.rmtree(sd, ignore_errors=True)
+                try:
+                    vd = APP_UPDATES_DIR / f'verified-{to_v}.dmg'
+                    if vd.is_file() and not vd.is_symlink():
+                        vd.unlink()
+                except Exception:
+                    pass
+            _app_clear_txn()
+            return
+        if inst == to_v and rollback_phase:
+            _app_safe_write_text(
+                APP_UPDATES_DIR / 'last_apply.txt',
+                f'ok=0\nerror=rollback_failed_recovery_required\nrollback=failed\nfrom={from_v}\nto={to_v}\nts={int(time.time())}\nbackup={backup_safe}\n', 0o600)
+            _app_clear_txn()
+            return
+        if inst == from_v:
+            _app_clear_txn()
+            return
+        _app_safe_write_text(
+            APP_UPDATES_DIR / 'last_apply.txt',
+            f'ok=0\nerror=recovery_required_version_mismatch\nrollback=failed\nfrom={from_v}\nto={to_v}\nts={int(time.time())}\nbackup={backup_safe}\n', 0o600)
+        _app_clear_txn()
+    except Exception:
+        pass
+    finally:
+        _app_release_lock()
+        _APP_RECOVERY_DONE = True
+
+
+def _app_restore_script_text(swap_tool, app_path, backup_app, old_ver):
+    return (
+        '#!/bin/sh\nset -u\n'
+        f'SWAP={shlex.quote(str(swap_tool))}\n'
+        f'APP={shlex.quote(str(app_path))}\n'
+        f'BAK={shlex.quote(str(backup_app))}\n'
+        f'OLD_VER={shlex.quote(str(old_ver))}\n'
+        'verify_app() {\n'
+        '  _va="$1"; _vwant="$2"\n'
+        '  [ -d "$_va" ] || return 1\n'
+        '  codesign --verify --deep --strict "$_va" >/dev/null 2>&1 || return 1\n'
+        '  _gv="$(defaults read "$_va/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"\n'
+        '  _gi="$(defaults read "$_va/Contents/Info" CFBundleIdentifier 2>/dev/null || true)"\n'
+        '  [ "$_gv" = "$_vwant" ] && [ "$_gi" = "com.li-start363.claude-helm" ]\n'
+        '}\n'
+        'if ! verify_app "$BAK" "$OLD_VER"; then echo "备份缺失、损坏或版本不符，拒绝恢复" >&2; exit 1; fi\n'
+        'if verify_app "$APP" "$OLD_VER"; then echo "当前已为旧版本，无需恢复"; open "$APP" >/dev/null 2>&1 || true; exit 0; fi\n'
+        'PARENT="$(dirname "$APP")"; BASE="$(basename "$APP")"; TMP="$PARENT/.$BASE.restore-$$"\n'
+        'rm -rf "$TMP" 2>/dev/null || true\n'
+        'if ! ditto "$BAK" "$TMP" 2>/dev/null || ! verify_app "$TMP" "$OLD_VER"; then rm -rf "$TMP" 2>/dev/null || true; echo "恢复副本创建或校验失败" >&2; exit 1; fi\n'
+        'if [ -d "$APP" ]; then\n'
+        '  if [ -x "$SWAP" ] && "$SWAP" swap "$TMP" "$APP" >/dev/null 2>&1; then\n'
+        '    if ! verify_app "$APP" "$OLD_VER"; then echo "换回后校验失败" >&2; exit 1; fi\n'
+        '    rm -rf "$TMP" 2>/dev/null || true\n'
+        '  else rm -rf "$TMP" 2>/dev/null || true; echo "原子恢复失败（缺少 helm-swap 或换位失败）" >&2; exit 1; fi\n'
+        'else\n'
+        '  if ! mv "$TMP" "$APP" 2>/dev/null; then ditto "$TMP" "$APP" 2>/dev/null || { rm -rf "$TMP" 2>/dev/null || true; echo "恢复旧版失败" >&2; exit 1; }; rm -rf "$TMP" 2>/dev/null || true; fi\n'
+        '  if ! verify_app "$APP" "$OLD_VER"; then echo "恢复后校验失败" >&2; exit 1; fi\n'
+        'fi\n'
+        'open "$APP" >/dev/null 2>&1 || true\n'
+        'exit 0\n'
+    )
+
+
+def _app_update_apply(d=None):
+    d = d if isinstance(d, dict) else {}
+    token = str(d.get('token') or '')
+    want_ver = str(d.get('version') or '').lstrip('vV')
+    with APP_UPDATE_LOCK:
+        if APP_UPDATE.get('phase') == 'applying':
+            return {'ok': False, 'error': '正在应用更新，请稍候', 'update': dict(APP_UPDATE)}
+        _app_update_restore_locked()
+        if APP_UPDATE.get('phase') != 'ready':
+            return {'ok': False, 'error': '没有已下载并校验完成的新版本', 'update': dict(APP_UPDATE)}
+        if (not token or token != APP_UPDATE.get('confirm_token')
+                or float(APP_UPDATE.get('confirm_expires') or 0) < time.time()):
+            return {'ok': False, 'error': '更新确认已失效，请重新确认更新', 'update': _app_update_state()}
+        version = str(APP_UPDATE.get('version') or '')
+        if not want_ver or want_ver != version:
+            return {'ok': False, 'error': '确认的版本缺失或与暂存版本不一致，请重新检查更新', 'update': _app_update_state()}
+        if (time.time() - float(APP_UPDATE.get('staged_ts') or 0.0)) > APP_STAGED_TTL:
+            with APP_UPDATE_LOCK:
+                APP_UPDATE.update({'phase': 'error', 'error': '暂存更新已过期，请重新检查更新',
+                                   'message': '更新已过期', 'staged_app': '', 'staged_dir': ''})
+            return {'ok': False, 'error': '暂存更新已超过 24 小时有效期，请重新检查更新', 'update': _app_update_state()}
+        staged_dir = APP_UPDATES_DIR / 'staged' / version
+        staged_app = staged_dir / 'Claude Helm.app'
+        bundle = _app_bundle_path()
+        if not bundle:
+            return {'ok': False, 'error': '当前不是 macOS App 运行模式，无法自动安装', 'update': dict(APP_UPDATE)}
+        if (staged_dir.is_symlink() or staged_app.is_symlink() or not staged_app.is_dir()
+                or not _app_is_safe_subpath(staged_dir, APP_UPDATES_DIR / 'staged')
+                or not _app_is_safe_subpath(staged_app, staged_dir)):
+            with APP_UPDATE_LOCK:
+                APP_UPDATE.update({'phase': 'error', 'error': '暂存的更新包不存在或路径异常，请重新下载',
+                                   'message': '更新失败'})
+            return {'ok': False, 'error': '暂存的更新包不存在或路径异常，请重新检查更新', 'update': dict(APP_UPDATE)}
+        try:
+            ok_tx, tx_err = _app_verify_staged_transaction(
+                version, str(APP_UPDATE.get('asset_name') or ''), str(APP_UPDATE.get('sha256') or ''))
+            if not ok_tx:
+                raise ValueError(tx_err)
+            _app_validate_bundle(staged_app, version)
+            cur_v, new_v = _semver_tuple(_app_version()), _semver_tuple(version)
+            if not (new_v and cur_v and new_v > cur_v):
+                raise ValueError('暂存版本号无效或不是升级版本')
+        except Exception as e:
+            with APP_UPDATE_LOCK:
+                APP_UPDATE.update({'phase': 'error', 'error': str(e), 'message': '更新失败'})
+            return {'ok': False, 'error': str(e), 'update': _app_update_state()}
+        app_path = Path(bundle)
+        try:
+            inst_info = _app_read_plist(app_path / 'Contents' / 'Info.plist')
+            inst_v = _semver_tuple(str(inst_info.get('CFBundleShortVersionString') or ''))
+            cur_v = _semver_tuple(_app_version())
+            if str(inst_info.get('CFBundleIdentifier') or '') != APP_BUNDLE_ID or inst_v != cur_v:
+                raise ValueError('安装位置上的 App 与当前运行版本不一致（可能已被移动或替换），已取消更新；请重新打开 App 再试')
+        except Exception as e:
+            return {'ok': False, 'error': str(e), 'update': _app_update_state()}
+        if not os.access(str(app_path.parent), os.W_OK):
+            return {'ok': False,
+                    'error': f'没有写入 {app_path.parent} 的权限；请把 Claude Helm 移到可写目录，或到发布页手动下载安装',
+                    'update': _app_update_state()}
+        swap_src = app_path / 'Contents' / 'MacOS' / 'helm-swap'
+        if swap_src.is_symlink() or not swap_src.is_file() or not os.access(str(swap_src), os.X_OK):
+            return {'ok': False, 'error': '缺少更新交换工具（helm-swap），已取消更新；请手动重新安装新版 App',
+                    'update': dict(APP_UPDATE)}
+        pid = _app_pid()
+        if not pid:
+            return {'ok': False, 'error': '无法定位 Claude Helm App 进程；请手动退出 App 后再打开完成更新',
+                    'update': dict(APP_UPDATE)}
+        work = _app_active_work_summary()
+        if (work.get('unknown') or work.get('managed_windows') or work.get('pending_messages')) and not d.get('confirm_active'):
+            if work.get('unknown'):
+                msg = '暂时无法确认当前活跃窗口/待发消息状态；更新可能中断它们，请确认后重试'
+            else:
+                msg = f'当前有 {work["managed_windows"]} 个运行中的托管窗口、{work["pending_messages"]} 条待发消息；更新会中断它们，请确认后重试'
+            return {'ok': False, 'error': msg, 'active_work': work, 'update': _app_update_state()}
+        lock = _app_try_lock()
+        if not lock:
+            return {'ok': False, 'error': '另一个更新事务正在进行，请稍候', 'update': _app_update_state()}
+        APP_UPDATE.update({'phase': 'applying', 'percent': 100,
+                           'message': '正在准备重启并安装…', 'error': '',
+                           'confirm_token': '', 'confirm_expires': 0.0})
+    try:
+        _app_ensure_updates_dir()
+        ts_tag = time.strftime('%Y%m%d-%H%M%S')
+        backup_dir = APP_UPDATES_DIR / 'backup'
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        backup_app = backup_dir / f'Claude Helm.app.{_app_version()}-{ts_tag}.bak'
+        snap = _app_snapshot_configs(ts_tag)
+        _app_prune_updates(version)
+        swap_tool = ''
+        cand = app_path / 'Contents' / 'MacOS' / 'helm-swap'
+        dst_tool = APP_UPDATES_DIR / 'helm-swap'
+        if dst_tool.is_symlink():
+            dst_tool.unlink()
+        shutil.copyfile(cand, dst_tool)
+        os.chmod(dst_tool, 0o700)
+        swap_tool = str(dst_tool)
+        helper = APP_UPDATES_DIR / 'helm_updater.sh'
+        _app_safe_write_text(helper, UPDATER_SH, 0o700)
+        log_path = APP_UPDATES_DIR / 'update.log'
+        result_path = APP_UPDATES_DIR / 'last_apply.txt'
+        # 写一份独立恢复入口，供极端情况下（App 无法启动）在终端恢复备份
+        restore_sh = APP_UPDATES_DIR / 'restore_backup.sh'
+        restore_body = _app_restore_script_text(swap_tool, app_path, backup_app, _app_version())
+        _app_safe_write_text(restore_sh, restore_body, 0o700)
+        args = ['/bin/sh', str(helper), str(pid), str(os.getpid()), str(app_path),
+                str(staged_app), str(backup_app), str(log_path), str(result_path),
+                _app_version(), version, str(staged_dir), swap_tool, str(SERVER_PORT)]
+        popen_kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        fd = lock.fileno() if (lock is not True and hasattr(lock, 'fileno')) else None
+        if fd is not None:
+            popen_kwargs['pass_fds'] = (fd,)
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'config_backup': snap})
+        meta_path, phase_path = _app_txn_paths()
+        _app_safe_write_text(meta_path, json.dumps({
+            'version': 1, 'from': _app_version(), 'to': version,
+            'app_path': str(app_path), 'backup_app': str(backup_app),
+            'asset_name': str(APP_UPDATE.get('asset_name') or ''),
+            'sha256': str(APP_UPDATE.get('sha256') or ''),
+            'ts': time.time(),
+        }, ensure_ascii=False), 0o600)
+        _app_safe_write_text(phase_path, 'phase=prepared\n', 0o600)
+        proc = subprocess.Popen(args, **popen_kwargs)
+        if proc is not None:
+            try:
+                time.sleep(0.15)
+                if proc.poll() is not None:
+                    res = _app_read_last_apply() or {}
+                    raise RuntimeError('更新器提前退出：' + (str(res.get('error') or '未知原因')))
+            except Exception:
+                _app_release_lock()
+                raise
+            # 把跨进程锁交给 helper 继承（关闭父进程副本后，helper 仍持有）
+            if fd is not None:
+                global _APP_FLOCK_FILE
+                _APP_FLOCK_FILE = None
+                try:
+                    lock.close()
+                except Exception:
+                    pass
+        else:
+            _app_release_lock()
+        return {'ok': True, 'quit': True, 'update': _app_update_state(),
+                'message': '更新器已启动，Claude Helm 即将退出并重新打开'}
+    except Exception as e:
+        _app_release_lock()
+        _app_clear_txn()
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'ready', 'message': '准备更新失败，可重试',
+                               'error': f'启动更新器失败：{e}'})
+        return {'ok': False, 'error': f'启动更新器失败：{e}', 'update': _app_update_state()}
+
+
+def _app_quit():
+    if APP_UPDATE.get('phase') != 'applying':
+        return {'ok': False, 'error': '当前没有处于应用阶段的更新事务，拒绝退出请求'}
+    pid = _app_pid()
+    if not pid:
+        return {'ok': False, 'error': '未找到 Claude Helm App 进程；请手动退出并重新打开应用'}
+    def _do():
+        time.sleep(0.35)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+    threading.Thread(target=_do, daemon=True).start()
+    return {'ok': True, 'message': 'Claude Helm 即将退出'}
+
+
 def _onboard_prereqs():
     return [_cmd_ver('git'), _cmd_ver('node'), _cmd_ver('npm')]
 
@@ -4853,6 +6426,8 @@ def _diagnostics():
     except Exception:
         pass
     return {'items': items, 'hooks': hooks_info, 'skip_perms_default': _default_skip_perms(),
+            'app_version': _app_version(), 'app_pid': _app_pid(),
+            'instance_token': os.environ.get('CLAUDE_HELM_INSTANCE_TOKEN') or '',
             'ok': all(i['ok'] for i in items if i['key'] in ('cli', 'provider')), 'ts': time.time()}
 
 
@@ -5111,14 +6686,25 @@ def _route_score_start():
 
 
 def _origin_ok(handler):
-    """写接口防跨站：Host 必须是本机回环；带 Origin 时也必须是本机回环。"""
+    """写接口防跨站：Host 必须是精确的本机回环主机；带 Origin 时必须与 Host 同源（host:port 一致）。"""
     try:
-        host = (handler.headers.get('Host') or '').lower()
-        if not (host.startswith('127.0.0.1') or host.startswith('localhost') or host.startswith('[::1]')):
+        from urllib.parse import urlsplit
+        host_raw = (handler.headers.get('Host') or '').strip().lower()
+        if not host_raw:
+            return False
+        hp = urlsplit('//' + host_raw)
+        hostname = (hp.hostname or '').lower()
+        if hostname not in ('127.0.0.1', 'localhost', '::1'):
             return False
         origin = handler.headers.get('Origin')
-        if origin and not (origin.startswith('http://127.0.0.1') or origin.startswith('http://localhost') or origin.startswith('http://[::1]')):
-            return False
+        if origin:
+            op = urlsplit(origin)
+            if op.scheme != 'http' or op.username or op.password:
+                return False
+            if (op.hostname or '').lower() not in ('127.0.0.1', 'localhost', '::1'):
+                return False
+            if (op.netloc or '').lower() != host_raw:
+                return False
         return True
     except Exception:
         return False
@@ -5473,6 +7059,15 @@ class Handler(BaseHTTPRequestHandler):
                 qs = parse_qs(parsed.query)
                 self._send(200, _cli_version_state(force=((qs.get('force') or [''])[0] in ('1', 'true'))))
                 return
+            if path == '/api/app/version':
+                qs = parse_qs(parsed.query)
+                self._send(200, _app_version_state(force=((qs.get('force') or [''])[0] in ('1', 'true'))))
+                return
+            if path == '/api/app/update/status':
+                _st = _app_update_state()
+                _st['active_work'] = _app_active_work_summary()
+                self._send(200, _st)
+                return
             if path == '/api/fs/dirs':
                 qs = parse_qs(parsed.query)
                 self._send(200, _list_dirs((qs.get('path') or [''])[0]))
@@ -5594,6 +7189,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/cli/update':
                 self._send(200, _cli_update())
+                return
+            if path == '/api/app/update/start':
+                self._send(200, _app_update_start(d.get('version')))
+                return
+            if path == '/api/app/update/apply':
+                self._send(200, _app_update_apply(d))
+                return
+            if path == '/api/app/quit':
+                self._send(200, _app_quit())
                 return
             if path == '/api/session/continuation':
                 self._send(200, _session_continuation(d.get('sessionId') or ''))
@@ -5732,6 +7336,8 @@ def main():
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--open', action='store_true', help='启动后自动在默认浏览器打开界面')
     a = ap.parse_args()
+    global SERVER_PORT
+    SERVER_PORT = int(a.port)
     want_open = bool(a.open or (getattr(sys, 'frozen', False) and not os.environ.get('CCVIEW_NO_OPEN')))
     base_url = f'http://127.0.0.1:{a.port}'
     try:
@@ -5754,7 +7360,8 @@ def main():
     _start_custom_scheduler()
     _pending_init()
     _start_desktop_cache()
-    _say(f'Claude Helm v1.0.0 → {base_url}')
+    _app_recover_pending_txn()
+    _say(f'Claude Helm v{_app_version()} → {base_url}')
     if want_open:
         def _delayed_open():
             time.sleep(0.6)

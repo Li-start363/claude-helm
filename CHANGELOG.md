@@ -1,7 +1,14 @@
 # 更新日志
 
-## 未发布
+## v1.1.0（2026-12-20）
 
+- 新增：**Contact me 页：Claude Helm 应用版本检测与自动更新**——读取 GitHub 最新 Release，显示当前/最新版本；发现新版本时 Contact me 页签出现红点，可「立即更新」：只接受白名单 GitHub 域名并逐跳校验重定向 → 下载到 `~/.config/claude-local-view/updates/` → 用内置公钥验证 `SHA256SUMS.txt.sig` 与 `SHA256SUMS.txt` → 挂载 DMG、校验版本/应用标识/`codesign --verify --deep --strict` → 暂存；确认后独立更新器等待旧 App 退出，把新 App 预复制到同卷并再次校验签名/版本/标识，独立备份旧包（含 `updates/restore_backup.sh`），用随包 `helm-swap` 的 `renamex_np(RENAME_SWAP)` 原子换位、以精确 PID 启动，核对 `/api/diagnostics` 的 `app_version` 与 `app_pid` 才判成功；失败自动换回旧版（`rollback=ok/failed` 如实上报）。不支持原子交换、缺少签名/校验值或校验失败时拒绝更新。只替换 `.app`，配置、会话与 WebView localStorage 不变；源码运行模式提示手动下载 / `git pull`。
+- 新增：**更新安全加固**——`/api/app/update/apply` 强制一次性确认令牌 + 版本绑定 + 活跃窗口/待发消息/未知状态确认；`/api/app/quit` 仅允许应用阶段事务；写接口 `Host/Origin` 精确同源校验；Swift 壳校验服务实例 token、主框架与本机来源；最终安装前验签本地 `signed_checksums`、重算并用已签名 DMG 重新暂存校验；暂存有效期 24h；重启恢复核对中断事务（旧版/新版/异常）；清理严格限定 `updates` 直接子目录并拒绝符号链接；配置快照 `chmod 700` 失败即中止；下载/错误响应有总时限与尺寸上限；过期缓存不可自动安装；跨进程 flock 锁并传给 helper；不支持的原子交换直接拒绝；失败与恢复结果如实入 `last_apply.txt`。
+- 新增：**独立发布签名**——`RELEASE_PUBKEY.pem` 内置公钥，`SHA256SUMS.txt.sig` 由发布私钥签名（私钥默认 `~/.config/claude-helm-release-signing-key.pem`，不进仓库）；App 安装前强制验签（openssl 不可用/签名不存在均拒绝）。
+- 新增：`macos/desktop.swift` 传入 App 路径/版本/PID/服务实例 token，并注册 WKWebView `helm` 消息桥（仅信任主框架 + `127.0.0.1:8765`）；`VERSION` 统一版本号；`/api/diagnostics` 返回 `app_version` / `app_pid` / `instance_token`；新增 `macos/helm_swap.swift`（原子交换 + NSWorkspace 精确 PID 启动）。
+- 新增：`tests/test_app_update.py`（41 项离线回归：版本比较、精确资产名、资产主机白名单、发布签名真实 OpenSSL 验签/篡改拒绝、SHA-256 校验、暂存版本/标识/签名校验、过期缓存与 24h 暂存过期拒绝、source/frozen 模式、确认令牌/版本/活跃工作拒绝、跨进程锁/清理与符号链接边界、初始事务恢复、回滚失败恢复不误报成功、helper 原子交换成功/健康失败回滚/版本不符回滚/缺原子工具拒绝、真实 OpenSSL 与真实签名 App 包验证、Origin 精确校验、`/api/app/version` HTTP 路由）；全套 113 项通过。
+- 新增：**真实端到端验收与恢复脚本**——隔离 HOME/Applications/端口下真实构建 1.0.0 → 1.1.0 经 Swift App + 服务 + 签名发布包 + 原子交换 + `helm-swap health`（版本与 PID）+ 重启 1.1.0 成功（如 `updates/last_apply.txt` ok=1、旧 1.0.0 独立备份、staged 清理）；`updates/restore_backup.sh` 幂等恢复旧版并在备份损坏时拒绝；真实签名 App 包自动回滚通过。
+- 新增：`scripts/build_release.py`（默认先跑全量测试；PyInstaller onedir + Swift 壳定向 macOS 11 + `helm-swap` + 签名校验 + DMG + 仅按本次实测产物生成 `SHA256SUMS.txt` 与 `SHA256SUMS.txt.sig`；`--publish` 仅允许 `main`，发布前预检 gh/私钥/工作区，标签冲突在提交前拒绝，推送后创建 GitHub Release 上传三件套）；补充 `macos/AppIcon.icns`、`macos/helm_swap.swift`、`RELEASE_PUBKEY.pem` 与 `VERSION`。
 - 新增：**会话窗格「停止」按钮**——输入框「发送」左侧新增「停止」，当前窗口正在执行（运行中/执行定时任务）时可用；托管窗口通过 Claude Code stream-json 协议发送 `interrupt` 控制请求（不结束进程，之后可继续发消息），外部 CLI 窗口在身份复核（pid + 启动时间 + 命令行）通过后发送 SIGINT。
 - 新增：**左侧窗口「窗口功能」菜单补上「关闭窗口」**——外部 CLI 窗口的窗口功能菜单此前只有 4 项（打开会话 / 新窗接续 / 本窗接续 / 压缩当前会话），现在也含「关闭窗口」：复核进程身份后发送 SIGTERM，确认退出才算成功（会话转录保留）；托管窗口关闭逻辑不变。
 - 新增：**Contact me 页：Claude Code CLI 版本检测与更新**——自动检测本机 CLI 版本并与 npm registry 最新版比对（缓存 6 小时）；发现新版本时在该页提示「发现新版本 … 是否更新？」（「立即更新」经二次确认后执行 `claude update` 并展示输出；「暂不」记住忽略该版本），顶栏 Contact me 页签出现红点提示。

@@ -21,11 +21,11 @@
 3. **定时任务、记忆、Skills、MCP 全可视化**：定时任务列表 +「新增每日任务 / 每周任务」（直接选开始/结束日期时间与频率，自动生成 cron，到点发到指定窗口，执行中窗口显示「执行定时任务」）；MCP 已配置列表 / 中文描述 / 推荐目录一键添加；记忆与 Skills 直接浏览；机制页看 hooks 注入与心跳。
 4. **输入框：鼠标点哪改哪**：常见终端里改一行字只能靠方向键 / 行编辑；Claude Helm 底部是完整的编辑框——**鼠标点任意一个字就能定位光标**、拖选/双击选词、复制粘贴，还能直接粘贴图片随消息发送；同时保留 Enter 发送、Shift+Enter 换行、↑/↓ 翻历史、Esc 撤回 / 收回未投递消息。
 
-当前版本：**v1.0.0**（首个公开版本，详见 [CHANGELOG.md](CHANGELOG.md)）。
+当前版本：**v1.1.0**（新增 Contact me 应用版本检测与自动更新、安全加固等，详见 [CHANGELOG.md](CHANGELOG.md)）。
 
 ## 下载安装（macOS Apple Silicon）
 
-1. 到 [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.0.0) 下载 `Claude-Helm-1.0.0-arm64.dmg`。
+1. 到 [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.1.0) 下载 `Claude-Helm-1.1.0-arm64.dmg`。
 2. 双击打开 DMG，把「Claude Helm.app」拖到 `Applications`。
 3. 首次打开若提示“无法验证开发者”，请右键 App → 打开（或在 系统设置 → 隐私与安全性 中允许）；本地构建仅做了 ad-hoc 签名，未做 Apple 公证。
 4. 双击 App：自动启动内置本地服务，并在**原生桌面窗口**（macOS WebKit，不跳转浏览器）打开界面。App 已内置 Python 运行时，无需额外安装 Python；但仍要求本机已安装并登录 **Claude Code CLI**。
@@ -169,6 +169,25 @@ macOS 也可以直接双击 `start.command`（等价于 `python3 -I server.py --
 
 写入类操作都会先在 `~/.claude/snapshot-*` 留备份；本工具不会自动删除任何会话或记忆。
 
+## 应用自动更新与发版
+
+- **应用内更新**：打开 App 或进入「Contact me」页会自动检查 GitHub 最新 Release（缓存 6 小时，并带「检查更新」按钮）；发现新版本时 Contact me 页签出现红点，可查看当前/最新版本并点「立即更新」。
+- **无损更新**：只接受 GitHub 域名的资产地址且逐跳校验重定向；下载 DMG 到 `~/.config/claude-local-view/updates/` → 用内置 `RELEASE_PUBKEY.pem` 验证 `SHA256SUMS.txt.sig` 发布签名与 `SHA256SUMS.txt` 的 SHA-256 → 挂载 DMG、核对新 `.app` 版本与应用标识（`com.li-start363.claude-helm`）并做 `codesign --verify --deep --strict` → 暂存。确认重启后由独立更新器等待 App 退出，把新 App 预复制到同卷临时目录并再次校验签名/版本/标识，备份旧 App（含独立恢复脚本 `updates/restore_backup.sh`），再通过随包 `helm-swap`（`renamex_np(RENAME_SWAP)`）原子换位、以精确 PID 启动；启动后核对 `/api/diagnostics` 的 `app_version == 新版本` 与 `app_pid` 才判成功，失败滚回旧版；不支持原子交换时拒绝更新。更新前给 `~/.config/claude-local-view`、`~/.config/switchkit` 做配置快照并清理过期暂存/备份。
+- **用户数据不变**：只替换 `Claude Helm.app`；配置、会话、历史、MCP、定时任务和 WebView localStorage 都在 App 包外，更新过程不会清空或改动。
+- **源码运行模式**不支持整包替换（会提示到 Releases 下载或 `git pull`）。
+- **发版流程**：修改 `VERSION`（或 `CHANGELOG.md`）后执行
+
+```bash
+python3 scripts/build_release.py 1.1.0            # 跑全量测试 → 构建 App + DMG + dist/SHA256SUMS.txt
+python3 scripts/build_release.py 1.1.0 --publish  # 仅 main 分支：提交 VERSION、打 tag、推送并创建 GitHub Release
+```
+
+如确需跳过构建前测试，可加 `--skip-tests`（不建议用于正式发版）。
+
+> **发布签名私钥**：默认保存在 `~/.config/claude-helm-release-signing-key.pem`（`chmod 600`，可用 `CLAUDE_HELM_RELEASE_KEY` 指定路径），释放到 GitHub 时还需上传 `SHA256SUMS.txt.sig`。**请务必备份私钥**；公钥固定在仓库 `RELEASE_PUBKEY.pem` 并内置进 App，私钥丢失后已安装用户将无法自动验证后续更新，只能手动重装新版。私钥不要提交到仓库或外发。
+
+`--publish` 会把 `dist/Claude-Helm-<版本>-<arch>.dmg`、`dist/SHA256SUMS.txt` 与 `dist/SHA256SUMS.txt.sig` 三件一起上传到 GitHub Release；旧版 App 的自动更新靠 Release 的 `tag_name` 与这三个资产工作。暂存更新有效期为 24 小时，超时需重新检查下载。
+
 ## 安全与隔离说明
 
 - 服务只绑定 `127.0.0.1`；所有写接口校验 `Host` 与 `Origin`，非本机回环来源返回 403。
@@ -201,7 +220,12 @@ claude-helm/
 │   ├── switchkit.py       # 双层决策/执行路由（MIT）
 │   ├── exclude_map.json
 │   └── switchkit_LICENSE
-├── macos/desktop.swift    # macOS 原生窗口入口（WKWebView）
+├── macos/desktop.swift    # macOS 原生窗口入口（WKWebView）+ 更新退出桥接
+├── macos/helm_swap.swift  # 更新用原子交换 / 精确 PID 启动工具（编译为 App 内 helm-swap）
+├── macos/AppIcon.icns     # App 图标
+├── RELEASE_PUBKEY.pem     # 发布校验清单签名公钥（私钥不进仓库）
+├── scripts/build_release.py # 构建 App/DMG + SHA256 + GitHub Release
+├── VERSION                # 当前应用版本号
 ├── start.command          # macOS 快捷启动（源码运行）
 ├── CHANGELOG.md
 └── LICENSE

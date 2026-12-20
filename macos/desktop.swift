@@ -1,12 +1,14 @@
 import Cocoa
 import WebKit
 
-class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate {
+class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var webView: WKWebView!
     var serverProcess: Process?
     var loadTries = 0
-    let baseURL = "http://127.0.0.1:8765"
+    let appPort: String = ProcessInfo.processInfo.environment["CLAUDE_HELM_PORT"] ?? "8765"
+    var baseURL: String { "http://127.0.0.1:\(appPort)" }
+    let instanceToken = UUID().uuidString
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -26,6 +28,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
 
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
+        config.userContentController.add(self, name: "helm")
         webView = WKWebView(frame: window.contentView!.bounds, configuration: config)
         webView.autoresizingMask = [.width, .height]
         webView.uiDelegate = self
@@ -124,10 +127,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
         guard FileManager.default.isExecutableFile(atPath: exe.path) else { return }
         let p = Process()
         p.executableURL = exe
-        p.arguments = ["--port", "8765"]
+        p.arguments = ["--port", appPort]
         var env = ProcessInfo.processInfo.environment
         env["CCVIEW_FROM_DESKTOP_APP"] = "1"
         env["CCVIEW_NO_OPEN"] = "1"   // 由原生窗口承载界面，服务端不要再弹浏览器标签页
+        env["CLAUDE_HELM_APP_BUNDLE"] = Bundle.main.bundleURL.path
+        env["CLAUDE_HELM_APP_PID"] = String(ProcessInfo.processInfo.processIdentifier)
+        env["CLAUDE_HELM_INSTANCE_TOKEN"] = instanceToken
+        if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+            env["CLAUDE_HELM_APP_VERSION"] = ver
+        }
         p.environment = env
         let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/claude-local-view")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
@@ -158,8 +167,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
         var req = URLRequest(url: url)
         req.timeoutInterval = 0.8
         req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
+        let expectedToken = instanceToken
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            var ok = (resp as? HTTPURLResponse)?.statusCode == 200
+            if ok, let d = data,
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] {
+                ok = (obj["instance_token"] as? String) == expectedToken
+            } else {
+                ok = false
+            }
             DispatchQueue.main.async {
                 if ok {
                     self.loadMainPage()
@@ -167,7 +183,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
                     self.loadTries -= 1
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { self.pollServer() }
                 } else {
-                    self.showError("无法连接本地服务 \(self.baseURL)")
+                    self.showError("无法连接本实例的本地服务 \(self.baseURL)（端口 8765 可能被其他实例占用）")
                 }
             }
         }.resume()
@@ -182,6 +198,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
     func showError(_ msg: String) {
         let html = "<html><body style='font-family:-apple-system;padding:40px;color:#333'><h3>Claude Helm</h3><p>\(msg)</p><p>请检查端口 8765 是否被占用，或查看 ~/.config/claude-local-view/server.log</p></body></html>"
         webView.loadHTMLString(html, baseURL: nil)
+    }
+
+    // MARK: - WKScriptMessageHandler (页内按钮触发 App 优雅退出，供自动更新替换应用包)
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        guard message.name == "helm", message.frameInfo.isMainFrame else { return }
+        if let pageURL = message.webView?.url,
+           pageURL.scheme == "http", pageURL.host == "127.0.0.1",
+           pageURL.port == (Int(appPort) ?? 8765) {
+            // 仅信任本机 8765 的本页主框架
+        } else {
+            return
+        }
+        if let body = message.body as? [String: Any],
+           let action = body["action"] as? String, action == "quit" {
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        }
     }
 
     // MARK: - WKUIDelegate (JS alert / confirm / prompt)

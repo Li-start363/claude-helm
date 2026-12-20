@@ -14,3 +14,7 @@ GITHUB_简介.md
 .DS_Store
 
 PROMO/
+
+# build outputs
+build/
+dist/
