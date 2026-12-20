@@ -14,6 +14,13 @@
 - **Bring your own API**: uses your existing Claude Code configuration or providers / API keys you add in the app.
 - **CLI under the hood**: reads `~/.claude` sessions, config, MCP and Skills; snapshots config files before writing, never modifies global `CLAUDE.md` or installs hooks automatically.
 
+## Highlights
+
+1. **Context management**: every window's context usage at a glance — progress bar + percentage, red `!` warning at ≥80%. Inline **Continue in new window / Clear-and-continue** generates the continuation prompt and opens a window, or run native `/compact` on in-app windows — no manual summarising. Subagent progress and background tasks sit on the same window card.
+2. **Multi-window coordination in one place**: see every Claude Code window (running / waiting / needs your action), model and hooks status; message any chosen window from one place (stdin for in-app windows; targeted UDS cross-session delivery for existing terminal windows — never broadcast) with busy queueing, ordered delivery and Esc recall. **＋ New window** syncs models from your provider, has a folder picker for the working directory, and an optional dual-layer router. No more alt-tabbing between terminals.
+3. **Scheduled tasks, memory, Skills and MCP, visualised**: task list plus **New daily / weekly task** with start/end date-time pickers and frequency (cron auto-generated, delivered to a chosen window; the window shows a running-scheduled-task state); MCP servers with descriptions and a one-click recommended catalog; browse memory and Skills; hooks-injection and heartbeat on the Mechanism page.
+4. **A real input box — click anywhere to edit**: in a typical terminal, moving inside a line means arrow keys. Claude Helm's composer is a normal editable box: **click any character to place the caret**, drag/double-click to select, copy/paste, attach pasted images as part of the message; Enter sends, Shift+Enter newline, ↑/↓ history, Esc cancels / recalls undelivered messages.
+
 Current version: **v1.0.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Download (macOS Apple Silicon)
