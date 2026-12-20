@@ -23,6 +23,28 @@
 
 Current version: **v1.1.0** — see [CHANGELOG.md](CHANGELOG.md).
 
+## Screenshots
+
+Screenshots use demo data (`demo-*`) and contain no real user information.
+
+![Overview (White theme)](docs/screenshots/01-总览-白玉.png)
+*Overview (White theme): windows, context usage, hooks status, subagents and background tasks*
+
+![Chat pane (CLI replica, White theme)](docs/screenshots/02-会话-CLI复刻-白玉.png)
+*Chat pane: Claude Code CLI-style output (White theme)*
+
+![Chat pane (Night theme)](docs/screenshots/03-会话-墨夜主题.png)
+*Chat pane: Night theme*
+
+![Dual-layer router wizard](docs/screenshots/04-双层路由-三步向导.png)
+*Routing → dual-layer router: three-step wizard and two-layer configuration*
+
+![Scheduled task time picker](docs/screenshots/05-定时任务-时间选择器.png)
+*New scheduled task: time-range / frequency picker generating cron*
+
+![Contact me](docs/screenshots/06-Contact-作者与反馈.png)
+*Contact me: author and feedback*
+
 ## Download (macOS Apple Silicon)
 
 1. Get `Claude-Helm-1.1.0-arm64.dmg` from [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.1.0).

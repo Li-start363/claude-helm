@@ -23,6 +23,28 @@
 
 当前版本：**v1.1.0**（新增 Contact me 应用版本检测与自动更新、安全加固等，详见 [CHANGELOG.md](CHANGELOG.md)）。
 
+## 界面截图
+
+截图为演示数据（`demo-*`），不涉及真实用户信息。
+
+![总览（白玉主题）](docs/screenshots/01-总览-白玉.png)
+*总览（白玉主题）：多窗口、上下文进度、钩子注入状态、子代理与后台任务*
+
+![会话窗格（CLI 复刻，白玉主题）](docs/screenshots/02-会话-CLI复刻-白玉.png)
+*会话窗格：Claude Code CLI 风格输出（白玉主题）*
+
+![会话窗格（墨夜主题）](docs/screenshots/03-会话-墨夜主题.png)
+*会话窗格：墨夜主题*
+
+![双层路由三步向导](docs/screenshots/04-双层路由-三步向导.png)
+*路由 → 双层路由：三步调试向导与双层配置*
+
+![定时任务时间选择器](docs/screenshots/05-定时任务-时间选择器.png)
+*新增定时任务：时间范围 / 频率选择器自动生成 cron*
+
+![Contact me](docs/screenshots/06-Contact-作者与反馈.png)
+*Contact me：作者与反馈*
+
 ## 下载安装（macOS Apple Silicon）
 
 1. 到 [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.1.0) 下载 `Claude-Helm-1.1.0-arm64.dmg`。
