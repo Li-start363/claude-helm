@@ -1575,3 +1575,27 @@ body[data-theme="paper"] {
 .ob-err { margin-top: 8px; font-size: 12px; color: var(--err); line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 .ob-form { padding: 0; gap: 8px; }
 .ob-form input { width: 100%; box-sizing: border-box; }
+
+/* 会话输入框：停止按钮（发送左侧） */
+.stop-btn { padding: 0 14px; height: 38px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); color: var(--text); font-size: 13px; font-weight: 600; cursor: pointer; font-family: inherit; flex: none; }
+.stop-btn:hover:not(:disabled) { border-color: var(--err); color: var(--err); background: var(--c-fbe9e3, #fbe9e3); }
+.stop-btn:disabled { color: var(--muted); background: var(--panel); opacity: .5; cursor: default; }
+.composer-box.cli-style .stop-btn { height: 34px; padding: 0 12px; border-radius: 8px; }
+
+/* Contact me：Claude Code CLI 版本检测与更新 */
+.cli-ver-box { max-width: 720px; margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: 14px; padding: 16px 20px; box-shadow: var(--shadow); }
+.cli-ver-head { display: flex; align-items: center; gap: 12px; }
+.cli-ver-mark { width: 34px; height: 34px; border-radius: 9px; background: var(--accent-soft); color: var(--accent); display: flex; align-items: center; justify-content: center; font-size: 16px; flex: none; }
+.cli-ver-main { flex: 1; min-width: 0; }
+.cli-ver-main h3 { margin: 0 0 3px; font-size: 14px; }
+.cli-ver-line { font-size: 12.5px; color: var(--muted); line-height: 1.6; word-break: break-word; }
+.cli-ver-line b { color: var(--text); }
+.cli-ver-line .err, .cli-ver-line.err { color: var(--err); }
+.cli-ver-time { font-size: 11px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+.cli-ver-actions { display: inline-flex; gap: 6px; flex: none; }
+.cli-ver-prompt { margin-top: 10px; padding: 9px 12px; border: 1px solid var(--accent); border-radius: 9px; background: var(--accent-soft); font-size: 12.5px; color: var(--text); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.cli-ver-prompt.skipped { border-color: var(--line); background: var(--panel2, var(--c-f7f4ee)); color: var(--muted); }
+.cli-ver-btns { margin-left: auto; display: inline-flex; gap: 6px; }
+.cli-ver-btns .btn-primary, .cli-ver-btns .btn-ghost, .cli-ver-actions .btn-ghost { margin-left: 0 !important; }
+.cli-ver-out { margin: 10px 0 0; max-height: 160px; overflow: auto; border: 1px solid var(--line); border-radius: 8px; background: var(--panel2, var(--c-f7f4ee)); padding: 8px 10px; font-size: 11px; color: var(--muted); white-space: pre-wrap; word-break: break-word; font-family: var(--mono); }
+.tab.has-update::after { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--err); margin-left: 5px; vertical-align: middle; }

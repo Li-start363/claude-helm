@@ -16,6 +16,7 @@ import subprocess
 import uuid
 import socket
 import shutil
+import signal
 import sqlite3
 import shlex
 import importlib.util
@@ -2243,12 +2244,42 @@ def send_to_session(sid, text, pid=None, images=None, client_msg_id=None):
     return res
 
 
+def _close_external(sid, pid=None):
+    """关闭外部 CLI 窗口：复核 pid + 启动时间 + 命令行后发 SIGTERM，确认退出才算成功（会话转录保留）。"""
+    recs = _live_records_for_sid(sid)
+    pid_s = '' if pid in (None, '') else str(pid)
+    if pid_s:
+        recs = [r for r in recs if str(r.get('pid')) == pid_s]
+    if len(recs) > 1:
+        return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，请从左侧选择具体窗口后重试'}
+    if not recs:
+        return {'ok': False, 'code': 'not_found', 'error': '窗口不存在或不在运行'}
+    if not pid_s:
+        return {'ok': False, 'code': 'pid_required', 'error': '关闭外部窗口必须明确指定窗口 PID（请从左侧窗口菜单重试）'}
+    rec = recs[0]
+    err = _verify_external_pid(rec, sid, pid_s)
+    if err:
+        return {'ok': False, 'code': 'identity_mismatch', 'error': '已拒绝关闭外部窗口：' + err}
+    tpid = int(rec.get('pid'))
+    try:
+        os.kill(tpid, signal.SIGTERM)
+    except Exception as e:
+        return {'ok': False, 'code': 'close_failed', 'error': f'结束外部窗口进程失败：{e}'}
+    alive = True
+    for _ in range(30):
+        if not _pid_alive(tpid):
+            alive = False
+            break
+        time.sleep(0.1)
+    if alive:
+        return {'ok': False, 'code': 'close_failed', 'error': '外部窗口进程未在限定时间内退出'}
+    return {'ok': True, 'external': True}
+
+
 def close_session(sid, pid=None):
     info = _managed_lookup(sid)
     if not info:
-        if _find_live_record_by_sid(sid, pid):
-            return {'ok': False, 'code': 'external', 'error': '外部 CLI 窗口不能从视图关闭'}
-        return {'ok': False, 'code': 'not_found', 'error': '窗口不存在'}
+        return _close_external(sid, pid)
     if pid not in (None, '') and str(info.get('pid')) != str(pid):
         return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
     r = _reap_proc(info.get('proc'))
@@ -2257,6 +2288,46 @@ def close_session(sid, pid=None):
     with MANAGED_LOCK:
         MANAGED.pop(sid, None)
     return {'ok': True}
+
+
+def interrupt_session(sid, pid=None):
+    """停止当前正在执行的工作：托管窗口发 stream-json interrupt 控制请求（不杀进程）；外部 CLI 窗口发 SIGINT。"""
+    sid = str(sid or '')
+    if not sid:
+        return {'ok': False, 'error': '缺少目标窗口'}
+    pid_s = '' if pid in (None, '') else str(pid)
+    info = _managed_lookup(sid)
+    if info is not None:
+        if pid_s and str(info.get('pid')) != pid_s:
+            return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
+        proc = info.get('proc')
+        try:
+            req_id = 'int-' + uuid.uuid4().hex[:12]
+            payload = {'type': 'control_request', 'request_id': req_id,
+                       'request': {'subtype': 'interrupt'}}
+            proc.stdin.write(json.dumps(payload) + '\n')
+            proc.stdin.flush()
+        except Exception as e:
+            return {'ok': False, 'code': 'interrupt_failed', 'error': f'发送停止请求失败：{e}'}
+        return {'ok': True, 'via': 'control_request', 'request_id': req_id}
+    recs = _live_records_for_sid(sid)
+    if pid_s:
+        recs = [r for r in recs if str(r.get('pid')) == pid_s]
+    if len(recs) > 1:
+        return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，请从左侧选择具体窗口后重试'}
+    if not recs:
+        return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行，没有正在执行的工作'}
+    if not pid_s:
+        return {'ok': False, 'code': 'pid_required', 'error': '停止外部窗口必须明确指定窗口 PID（请从左侧窗口菜单重试）'}
+    rec = recs[0]
+    err = _verify_external_pid(rec, sid, pid_s)
+    if err:
+        return {'ok': False, 'code': 'identity_mismatch', 'error': '已拒绝向外部窗口发送停止信号：' + err}
+    try:
+        os.kill(int(rec.get('pid')), signal.SIGINT)
+    except Exception as e:
+        return {'ok': False, 'code': 'interrupt_failed', 'error': f'向外部窗口发送停止信号失败：{e}'}
+    return {'ok': True, 'via': 'signal'}
 
 # ---- MCP ----
 _GH_TOKEN_CACHE = [None]
@@ -2835,6 +2906,117 @@ def _cmd_ver(cmd):
             pass
     names = {'git': 'Git', 'node': 'Node.js', 'npm': 'npm', 'brew': 'Homebrew'}
     return {'id': cmd, 'name': names.get(cmd, cmd), 'installed': bool(path), 'path': path, 'version': ver}
+
+
+# ---- Claude Code CLI 版本检测与更新（Contact me 页）----
+CLI_LATEST_URL = 'https://registry.npmjs.org/@anthropic-ai/claude-code/latest'
+CLI_VER_TTL = 6 * 3600          # 最新版本号缓存 6 小时
+CLI_INSTALLED_TTL = 60          # 本机版本号缓存 60 秒
+CLI_UPDATE_TIMEOUT = 180
+_CLI_VER_LOCK = threading.Lock()
+_CLI_VER_CACHE = {'installed': '', 'installed_ts': 0.0, 'latest': '', 'latest_ts': 0.0}
+_CLI_UPDATE_LOCK = threading.Lock()
+
+
+def _semver_tuple(v):
+    m = re.search(r'(\d+)\.(\d+)\.(\d+)', str(v or ''))
+    if not m:
+        return None
+    return tuple(int(x) for x in m.groups())
+
+
+def _cli_installed_version(force=False):
+    now = time.time()
+    with _CLI_VER_LOCK:
+        if not force and _CLI_VER_CACHE.get('installed') and now - _CLI_VER_CACHE.get('installed_ts', 0.0) < CLI_INSTALLED_TTL:
+            return _CLI_VER_CACHE['installed']
+    ver = _cli_detect().get('version') or ''
+    with _CLI_VER_LOCK:
+        _CLI_VER_CACHE['installed'] = ver
+        _CLI_VER_CACHE['installed_ts'] = now
+    return ver
+
+
+def _cli_latest_version(force=False):
+    """从 npm registry 取 Claude Code 最新版本号；失败时返回上次缓存（若有）。"""
+    now = time.time()
+    with _CLI_VER_LOCK:
+        cached = _CLI_VER_CACHE.get('latest') or ''
+        if not force and cached and now - _CLI_VER_CACHE.get('latest_ts', 0.0) < CLI_VER_TTL:
+            return cached, ''
+    ver, err = '', ''
+    try:
+        import urllib.request
+        import ssl
+        ctx = ssl.create_default_context()
+        try:
+            import certifi
+            ctx = ssl.create_default_context(cafile=certifi.where())
+        except Exception:
+            pass
+        req = urllib.request.Request(CLI_LATEST_URL, headers={'User-Agent': 'claude-helm', 'Accept': 'application/json'})
+        with urllib.request.urlopen(req, timeout=8, context=ctx) as r:
+            d = json.loads(r.read().decode('utf-8', 'replace'))
+        ver = str((d or {}).get('version') or '').strip()
+        if _semver_tuple(ver) is None:
+            ver, err = '', '版本号解析失败'
+    except Exception as e:
+        err = f'联网检查失败：{e}'
+    with _CLI_VER_LOCK:
+        if ver:
+            _CLI_VER_CACHE['latest'] = ver
+            _CLI_VER_CACHE['latest_ts'] = now
+            return ver, ''
+        old = _CLI_VER_CACHE.get('latest') or ''
+    if old:
+        return old, err
+    return '', err
+
+
+def _cli_version_state(force=False):
+    b = _find_claude_bin()
+    found = bool(b and (os.path.isfile(b) or shutil.which(b)))
+    inst = _cli_installed_version(force=force) if found else ''
+    latest, err = _cli_latest_version(force=force) if found else ('', '')
+    inst_v, latest_v = _semver_tuple(inst), _semver_tuple(latest)
+    return {
+        'ok': found, 'found': found, 'bin': b if found else '',
+        'installed': inst, 'installed_version': '.'.join(map(str, inst_v)) if inst_v else '',
+        'latest': latest, 'latest_version': '.'.join(map(str, latest_v)) if latest_v else '',
+        'has_update': bool(inst_v and latest_v and latest_v > inst_v),
+        'error': ('' if found else '未检测到 Claude Code CLI') or err,
+        'checked_at': time.time(),
+    }
+
+
+def _cli_update():
+    """执行 `claude update` 更新 CLI；全程只允许一个更新任务。"""
+    if not _CLI_UPDATE_LOCK.acquire(blocking=False):
+        return {'ok': False, 'error': '已有更新正在进行，请稍候'}
+    try:
+        b = _find_claude_bin()
+        if not (b and (os.path.isfile(b) or shutil.which(b))):
+            return {'ok': False, 'error': '未检测到 Claude Code CLI'}
+        before = _cli_installed_version(force=True)
+        try:
+            r = subprocess.run([b, 'update'], capture_output=True, text=True, timeout=CLI_UPDATE_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            return {'ok': False, 'error': f'更新超时（超过 {CLI_UPDATE_TIMEOUT} 秒）', 'before': before}
+        except Exception as e:
+            return {'ok': False, 'error': f'无法执行更新：{e}', 'before': before}
+        out = ((r.stdout or '') + (('\n' + r.stderr) if (r.stderr or '').strip() else '')).strip()
+        out = out[-2000:]
+        with _CLI_VER_LOCK:
+            _CLI_VER_CACHE['installed'] = ''
+            _CLI_VER_CACHE['installed_ts'] = 0.0
+            _CLI_VER_CACHE['latest_ts'] = 0.0
+        after = _cli_installed_version(force=True)
+        if r.returncode != 0:
+            return {'ok': False, 'error': out or f'更新失败（退出码 {r.returncode}）',
+                    'before': before, 'after': after, 'output': out}
+        return {'ok': True, 'before': before, 'after': after, 'output': out, 'state': _cli_version_state(force=True)}
+    finally:
+        _CLI_UPDATE_LOCK.release()
 
 
 def _onboard_prereqs():
@@ -5287,6 +5469,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/diagnostics':
                 self._send(200, _diagnostics())
                 return
+            if path == '/api/cli/version':
+                qs = parse_qs(parsed.query)
+                self._send(200, _cli_version_state(force=((qs.get('force') or [''])[0] in ('1', 'true'))))
+                return
             if path == '/api/fs/dirs':
                 qs = parse_qs(parsed.query)
                 self._send(200, _list_dirs((qs.get('path') or [''])[0]))
@@ -5402,6 +5588,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/session/close':
                 self._send(200, close_session(d.get('sessionId') or '', pid=d.get('pid')))
+                return
+            if path == '/api/session/interrupt':
+                self._send(200, interrupt_session(d.get('sessionId') or '', pid=d.get('pid')))
+                return
+            if path == '/api/cli/update':
+                self._send(200, _cli_update())
                 return
             if path == '/api/session/continuation':
                 self._send(200, _session_continuation(d.get('sessionId') or ''))

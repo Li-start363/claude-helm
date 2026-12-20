@@ -45,6 +45,8 @@
     routeModels: { dec: [], exe: [] }, routeModelsLoaded: false, injectBusy: false, openGrp: new Set(), diag: null, skipPerms: null, flash: '',
     ctxMenu: null, contTarget: null, contPrompt: '', contLoading: false, contSource: '', contPref: '', pfModels: [], openWinMenus: new Set(), mcpCatalog: null, mcpCatalogLoading: false, mcpCatalogMsg: '', mcpAdding: '', dirPath: '', dirParent: '', dirDirs: [], dirLoading: false, dirErr: '', dirHome: '', dirDesktop: '', dirTarget: '', newCwd: '', nwModels: [], nwModelsTs: 0, nwModelsLoading: false, nwModelsErr: '', nwModelsSeq: 0, nwProviderName: '', nwProviderBase: '',
     userEmoji: (() => { try { return localStorage.getItem('ccview_user_emoji') || '🧑'; } catch (e) { return '🧑'; } })(),
+    stopping: false, composerNoteSeq: 0,
+    cliVer: null, cliVerLoading: false, cliVerCheckedAt: 0, cliUpdating: false, cliVerMsg: '', cliVerMsgErr: false, cliUpdOut: '',
   };
 
   const els = {};
@@ -58,7 +60,7 @@
       viewTasks: $('#view-tasks'), viewMech: $('#view-mech'), viewMcp: $('#view-mcp'), viewMemory: $('#view-memory'), viewContact: $('#view-contact'),
       title: $('#title'), meta: $('#meta'), reload: $('#reload'), winbar: $('#chat-winbar'),
       artifacts: $('#artifacts'), events: $('#events'),
-      composer: $('#composer'), composerInput: $('#composer-input'), composerSend: $('#composer-send'), composerNote: $('#composer-note'),
+      composer: $('#composer'), composerInput: $('#composer-input'), composerSend: $('#composer-send'), composerStop: $('#composer-stop'), composerNote: $('#composer-note'),
       composerAttach: $('#composer-attachments'),
       docModal: $('#doc-modal'), docTitle: $('#doc-title'), docBody: $('#doc-body'), docClose: $('#doc-close'),
     });
@@ -574,7 +576,7 @@
           ${w.sessionId ? `<button class="wim-item" data-win-action="cont-new" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">新窗接续（保留原窗）</span><span class="wim-d">生成接续提示词 → 新建窗口发送；当前窗口继续运行</span></button>
           <button class="wim-item ${w.managed ? '' : 'danger'}" data-win-action="cont-replace" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">${repLabel}</span><span class="wim-d">${w.managed ? '生成提示词 → 清空本窗口 → 把提示词填入（上下文归零）' : '生成提示词 → 结束本窗口进程（转录保留）→ 新建窗口填入提示词'}</span></button>
           <button class="wim-item" data-win-action="compact" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">压缩当前会话（compact）</span><span class="wim-d">${w.managed ? '调用 Claude Code 原生 /compact：摘要历史对话、压缩上下文，窗口保留继续运行（不清空、不换窗）' : '外部 CLI 窗口请在对应终端输入 /compact（视图不能代发斜杠命令）'}</span></button>` : ''}
-          ${w.managed && w.sessionId ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}">关闭窗口</button>` : ''}
+          ${w.sessionId && w.kind !== 'background' ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">关闭窗口</span>${w.managed ? '' : '<span class="wim-d">结束该外部 CLI 窗口进程（会话转录保留）</span>'}</button>` : ''}
         </div>` : '';
       return `<div class="witem st-${esc(w.state)} ${w.kind === 'background' ? 'bg-item' : ''} ${isActive ? 'active' : ''} ${menuOpen ? 'menu-open' : ''}" data-win="${esc(key)}" title="${esc(title)}">
         <div class="witem-top">
@@ -2286,29 +2288,43 @@
   }
 
   function updateComposerUi() {
-    const ta = els.composerInput, btn = els.composerSend;
+    const ta = els.composerInput, btn = els.composerSend, stopBtn = els.composerStop;
     if (!ta || !btn) return;
     const sid = currentTargetSid();
     const w = currentWindow();
     if (state.viewingSub) {
-      ta.disabled = true; btn.disabled = true; ta.placeholder = '只读'; return;
+      ta.disabled = true; btn.disabled = true; if (stopBtn) stopBtn.disabled = true;
+      ta.placeholder = '只读'; return;
     }
     if (!sid) {
-      ta.disabled = true; btn.disabled = true;
+      ta.disabled = true; btn.disabled = true; if (stopBtn) stopBtn.disabled = true;
       ta.placeholder = state.selected ? '该会话未在运行' : '没有活动窗口';
       return;
     }
     ta.disabled = false;
     btn.disabled = !!state.sending;
+    if (stopBtn) {
+      const busy = !!(w && (w.state === 'running' || w.state === 'scheduled'));
+      stopBtn.disabled = !busy || !!state.stopping;
+      stopBtn.title = busy ? '停止当前正在执行的工作（中断这一轮）' : '当前窗口没有正在执行的工作';
+    }
     ta.placeholder = state.sending ? '发送中…' : `发消息给 ${w ? (w.label || '窗口') : '窗口'}`;
   }
 
-  function setComposerNote(html) {
+  let _composerNoteTimer = null;
+  function setComposerNote(html, autoClearMs) {
     const el = els.composerNote;
     if (!el) return;
+    if (_composerNoteTimer) { clearTimeout(_composerNoteTimer); _composerNoteTimer = null; }
     if (!html) { el.classList.add('hidden'); el.innerHTML = ''; return; }
     el.classList.remove('hidden');
     el.innerHTML = html;
+    if (autoClearMs) {
+      const mine = html;
+      _composerNoteTimer = setTimeout(() => {
+        if (els.composerNote && els.composerNote.innerHTML === mine) setComposerNote('');
+      }, autoClearMs);
+    }
   }
 
   /* ---------- composer: 图片附件 / 历史 / CLI 式输入 ---------- */
@@ -2791,6 +2807,24 @@
     }
   }
 
+  async function stopCurrentWork() {
+    if (state.stopping) return;
+    const tgt = currentTarget();
+    if (!tgt) { setComposerNote('<span class="err">没有可停止的窗口</span>', 3000); return; }
+    const w = tgt.window;
+    state.stopping = true; updateComposerUi();
+    setComposerNote('<span>正在请求停止当前执行…</span>');
+    let res;
+    try { res = await postJson('/api/session/interrupt', { sessionId: tgt.sessionId, pid: tgt.pid }); }
+    catch (e) { res = { ok: false, error: e && e.message }; }
+    state.stopping = false;
+    if (!res.ok) { setComposerNote(`<span class="err">${esc(res.error || '停止失败')}</span>`, 5000); updateComposerUi(); return; }
+    setComposerNote(`<span>已请求停止${w && w.label ? '「' + esc(w.label) + '」' : ''}当前执行，正在中止…</span>`, 4000);
+    updateComposerUi();
+    setTimeout(() => { refreshAll(); }, 300);
+    setTimeout(() => { refreshAll(); }, 1500);
+  }
+
   /* ---------- actions ---------- */
   async function waitAndOpen(sid) {
     for (let i = 0; i < 10; i++) {
@@ -2803,11 +2837,19 @@
   }
 
   async function closeWindow(sid, pid) {
-    const w = state.windows.find((x) => x.sessionId === sid);
+    const pidS = (pid != null && pid !== '') ? String(pid) : '';
+    const matches = state.windows.filter((x) => x.sessionId === sid && (!pidS || String(x.pid) === pidS));
+    const w = matches[0] || state.windows.find((x) => x.sessionId === sid);
+    const isExternal = !!(w && !w.managed);
     if (w && ['running', 'scheduled', 'needs_user', 'unknown'].includes(w.state)) {
-      if (!confirm(`窗口「${w.label}」仍在运行，确定关闭？`)) return;
+      const msg = isExternal
+        ? `外部窗口「${w.label}」仍在运行，关闭将结束其 CLI 进程（会话转录保留），确定关闭？`
+        : `窗口「${w.label}」仍在运行，确定关闭？`;
+      if (!confirm(msg)) return;
+    } else if (isExternal && w) {
+      if (!confirm(`关闭外部窗口「${w.label}」将结束其 CLI 进程（会话转录保留），确定关闭？`)) return;
     }
-    const res = await postJson('/api/session/close', { sessionId: sid, pid: pid || undefined });
+    const res = await postJson('/api/session/close', { sessionId: sid, pid: pidS || undefined });
     if (!res.ok) { alert(res.error || '关闭失败'); return; }
     if (state.selected && state.selected.id === sid) { state.selected = null; state.detail = null; state.detailMtime = null; state.chatHasContent = false; }
     if (state.selectedWinKey && state.selectedWinKey.includes(sid)) state.selectedWinKey = null;
@@ -2948,6 +2990,103 @@
   }
 
   /* ---------- tabs / routing ---------- */
+  /* ---------- Contact me: Claude Code CLI 版本检测 / 更新 ---------- */
+  function _cliSkippedVersion() {
+    try { return localStorage.getItem('helm_cli_skip_version') || ''; } catch (e) { return ''; }
+  }
+  function updateContactTabBadge() {
+    const tab = document.querySelector('.tab[data-tab="contact"]');
+    if (!tab) return;
+    const v = state.cliVer;
+    const lat = v && (v.latest_version || v.latest || '');
+    const has = !!(v && v.has_update && lat && lat !== _cliSkippedVersion());
+    tab.classList.toggle('has-update', has);
+    tab.title = has ? `Claude Code CLI 有新版本 v${lat}，点击查看` : '';
+  }
+  async function fetchCliVersion(force) {
+    if (state.cliVerLoading) return;
+    state.cliVerLoading = true;
+    if (state.tab === 'contact') renderCliVersion();
+    try {
+      const r = await fetch('/api/cli/version' + (force ? '?force=1' : ''));
+      state.cliVer = await r.json();
+      state.cliVerCheckedAt = Date.now();
+    } catch (e) {
+      state.cliVer = { ok: false, found: false, error: '无法连接本机服务：' + ((e && e.message) || '网络错误') };
+    }
+    state.cliVerLoading = false;
+    updateContactTabBadge();
+    if (state.tab === 'contact') renderCliVersion();
+  }
+  function renderCliVersion() {
+    const box = document.getElementById('cli-ver-box');
+    if (!box) return;
+    const v = state.cliVer;
+    if (state.cliUpdating) {
+      let html = `<div class="cli-ver-head"><div class="cli-ver-mark">↻</div><div class="cli-ver-main"><h3>Claude Code CLI 版本</h3><div class="cli-ver-line">正在更新 Claude Code CLI…可能需要 1–2 分钟，请勿关闭 Claude Helm。</div></div></div>`;
+      if (state.cliUpdOut) html += `<pre class="cli-ver-out">${esc(state.cliUpdOut)}</pre>`;
+      box.innerHTML = html;
+      return;
+    }
+    if (!v) {
+      box.innerHTML = `<div class="cli-ver-head"><div class="cli-ver-mark">◈</div><div class="cli-ver-main"><h3>Claude Code CLI 版本</h3><div class="cli-ver-line">${state.cliVerLoading ? '正在检测 Claude Code CLI 是否有更新…' : '尚未检测'}</div></div><div class="cli-ver-actions"><button class="btn-ghost sm" id="cli-ver-recheck" type="button">${state.cliVerLoading ? '检测中…' : '检测更新'}</button></div></div>`;
+      return;
+    }
+    const inst = v.installed_version || v.installed || '';
+    const lat = v.latest_version || '';
+    const has = !!v.has_update;
+    let line = '', actions = '', prompt = '';
+    if (!v.found && !inst) {
+      line = `<span class="err">未检测到 Claude Code CLI</span>${v.error && v.error !== '未检测到 Claude Code CLI' ? ' · ' + esc(v.error) : ''}`;
+      actions = '<button class="btn-ghost sm" id="cli-ver-recheck" type="button">重新检测</button>';
+    } else if (has) {
+      line = `当前版本 <b>v${esc(inst || '未知')}</b> → 最新版本 <b>v${esc(lat)}</b>`;
+    } else if (v.error && !lat) {
+      line = `当前版本 <b>v${esc(inst || '未知')}</b> · 检查更新失败：${esc(v.error)}`;
+      actions = '<button class="btn-ghost sm" id="cli-ver-recheck" type="button">重新检测</button>';
+    } else {
+      line = `当前版本 <b>v${esc(inst || '未知')}</b> · 已是最新版本${lat ? `（最新 v${esc(lat)}）` : ''}`;
+      actions = '<button class="btn-ghost sm" id="cli-ver-recheck" type="button">重新检测</button>';
+    }
+    if (has) {
+      if (_cliSkippedVersion() === lat) {
+        prompt = `<div class="cli-ver-prompt skipped"><span>已忽略 v${esc(lat)} 的更新提示。</span><span class="cli-ver-btns"><button class="btn-primary sm" id="cli-ver-update" type="button">仍要更新</button><button class="btn-ghost sm" id="cli-ver-recheck" type="button">重新检测</button></span></div>`;
+      } else {
+        prompt = `<div class="cli-ver-prompt"><span>发现新版本 <b>v${esc(lat)}</b>（当前 v${esc(inst)}），是否更新？</span><span class="cli-ver-btns"><button class="btn-primary sm" id="cli-ver-update" type="button">立即更新</button><button class="btn-ghost sm" id="cli-ver-skip" type="button">暂不</button></span></div>`;
+      }
+    }
+    const msgHtml = state.cliVerMsg ? `<div class="cli-ver-line ${state.cliVerMsgErr ? 'err' : ''}">${esc(state.cliVerMsg)}</div>` : '';
+    const time = v.checked_at ? `<div class="cli-ver-time">上次检测：${esc(fmtTime(v.checked_at))}${v.bin ? ' · ' + esc(v.bin) : ''}</div>` : '';
+    const out = state.cliUpdOut ? `<pre class="cli-ver-out">${esc(state.cliUpdOut)}</pre>` : '';
+    box.innerHTML = `<div class="cli-ver-head"><div class="cli-ver-mark">◈</div><div class="cli-ver-main"><h3>Claude Code CLI 版本</h3><div class="cli-ver-line">${line}</div>${msgHtml}${time}</div><div class="cli-ver-actions">${actions}</div></div>${prompt}${out}`;
+  }
+  async function updateCliVersion() {
+    if (state.cliUpdating) return;
+    const v = state.cliVer || {};
+    const cur = v.installed_version || v.installed || '当前版本';
+    const tgt = v.latest_version || v.latest || '最新版';
+    if (!confirm(`将执行 claude update，把 Claude Code CLI 从 v${cur} 更新到 v${tgt}。\n更新过程中请勿关闭 Claude Helm，确定更新？`)) return;
+    state.cliUpdating = true; state.cliVerMsg = ''; state.cliVerMsgErr = false; state.cliUpdOut = '';
+    renderCliVersion();
+    let res;
+    try { res = await postJson('/api/cli/update', {}); }
+    catch (e) { res = { ok: false, error: (e && e.message) || '网络错误' }; }
+    state.cliUpdating = false;
+    state.cliUpdOut = res.output || '';
+    if (res.ok) {
+      state.cliVerMsg = `已更新：v${res.before || cur} → v${res.after || '?'}`;
+      state.cliVerMsgErr = false;
+      try { localStorage.removeItem('helm_cli_skip_version'); } catch (e) {}
+      if (res.state) state.cliVer = res.state;
+    } else {
+      state.cliVerMsg = '更新失败：' + (res.error || '未知错误');
+      state.cliVerMsgErr = true;
+      await fetchCliVersion(true);
+    }
+    updateContactTabBadge();
+    renderCliVersion();
+  }
+
   function setTab(tab) {
     state.tab = tab;
     $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
@@ -2962,6 +3101,10 @@
     else if (tab === 'mech') { if (state.mech) renderMech(); fetchMech(); }
     else if (tab === 'mcp') { if (state.mcp) renderMcp(); fetchMcp(); }
     else if (tab === 'memory') { if (state.memory) renderMemory(); fetchMemory(); }
+    else if (tab === 'contact') {
+      renderCliVersion();
+      if (!state.cliVer || Date.now() - state.cliVerCheckedAt > 600000) fetchCliVersion(false);
+    }
   }
 
   function parseHash() {
@@ -3218,6 +3361,14 @@
         return;
       }
       if (e.target.closest('#pf-fetch')) { fetchProviderModels(); return; }
+      if (e.target.closest('#cli-ver-recheck')) { fetchCliVersion(true); return; }
+      if (e.target.closest('#cli-ver-update')) { updateCliVersion(); return; }
+      if (e.target.closest('#cli-ver-skip')) {
+        try { localStorage.setItem('helm_cli_skip_version', (state.cliVer && (state.cliVer.latest_version || state.cliVer.latest)) || ''); } catch (err) {}
+        updateContactTabBadge();
+        renderCliVersion();
+        return;
+      }
       if (e.target.closest('#pf-autofill')) { autofillProviderModel(); return; }
       if (e.target.closest('#cont-close') || e.target.closest('#cont-cancel') || e.target === document.getElementById('cont-modal')) { closeContModal(); return; }
       if (e.target.closest('#cont-copy')) {
@@ -3286,6 +3437,7 @@
 
     document.addEventListener('input', (e) => { if (e.target && e.target.closest && e.target.closest('#task-modal')) updateTaskPreview(); });
     els.composerSend.addEventListener('click', sendComposer);
+    if (els.composerStop) els.composerStop.addEventListener('click', stopCurrentWork);
     els.composerInput.addEventListener('keydown', (e) => {
       if (e.isComposing) return;
       const ta = e.target;
@@ -3458,6 +3610,7 @@
     setSide('windows');
     state.tab = 'overview';
     await Promise.all([refreshAll(), fetchRoute(), fetchCsMode()]);
+    fetchCliVersion(false);
     await checkOnboarding();
     if (location.hash) parseHash(); else setTab('overview');
     setInterval(() => { if (!document.hidden) refreshAll(); }, 2000);
