@@ -74,6 +74,7 @@ LIVE_SETTINGS = HOME / '.claude' / 'ccswitch-live' / 'settings.json'
 MCP_DESC_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_desc.json'
 WINDOW_TITLES_CFG = HOME / '.config' / 'claude-local-view' / 'window_titles.json'
 PENDING_CFG = HOME / '.config' / 'claude-local-view' / 'pending_queue.json'
+TASK_TITLES_CFG = HOME / '.config' / 'claude-local-view' / 'task_titles.json'
 TITLE_LOCK = threading.Lock()
 MCP_CATALOG_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_catalog_cache.json'
 MCP_BUILTIN_DESC = {
@@ -2801,6 +2802,504 @@ def _skill_item(name):
         return {'error': str(e)}
 
 
+# ---- 首次使用初始化（未安装 Claude Code CLI 时引导自动安装 + 配置）----
+ONBOARD_LOCK = threading.Lock()
+ONBOARD_STEPS = ['检查环境', '安装前置组件', '安装 Claude Code CLI', '自动配置', '填写 API 与供应商']
+ONBOARD_JOB = {'id': '', 'status': 'idle', 'progress': 0, 'step_index': 0, 'step': '', 'logs': [],
+               'error': '', 'started': 0, 'finished': 0}
+
+
+def _cli_detect():
+    b = _find_claude_bin()
+    ok = bool(b and (os.path.isfile(b) or shutil.which(b)))
+    ver = ''
+    if ok:
+        try:
+            r = subprocess.run([b, '--version'], capture_output=True, text=True, timeout=8)
+            lines = (r.stdout or r.stderr or '').strip().splitlines()
+            ver = lines[0][:80] if lines else ''
+        except Exception:
+            pass
+    return {'found': ok, 'bin': b if ok else '', 'version': ver}
+
+
+def _cmd_ver(cmd):
+    path = shutil.which(cmd) or ''
+    ver = ''
+    if path:
+        try:
+            r = subprocess.run([path, '--version'], capture_output=True, text=True, timeout=6)
+            lines = (r.stdout or r.stderr or '').strip().splitlines()
+            ver = lines[0][:80] if lines else ''
+        except Exception:
+            pass
+    names = {'git': 'Git', 'node': 'Node.js', 'npm': 'npm', 'brew': 'Homebrew'}
+    return {'id': cmd, 'name': names.get(cmd, cmd), 'installed': bool(path), 'path': path, 'version': ver}
+
+
+def _onboard_prereqs():
+    return [_cmd_ver('git'), _cmd_ver('node'), _cmd_ver('npm')]
+
+
+def _onboard_public():
+    with ONBOARD_LOCK:
+        j = dict(ONBOARD_JOB)
+        j['logs'] = list(j.get('logs') or [])[-20:]
+    return j
+
+
+def _onboarding_status():
+    cli = _cli_detect()
+    try:
+        ch = _current_channel_full()
+    except Exception:
+        ch = {}
+    arch = ''
+    try:
+        arch = os.uname().machine
+    except Exception:
+        pass
+    return {'needs_onboarding': not cli['found'], 'cli': cli,
+            'prereqs': _onboard_prereqs(), 'brew': bool(shutil.which('brew')),
+            'provider_configured': bool(ch.get('model') and ch.get('base_url')),
+            'job': _onboard_public(), 'steps': ONBOARD_STEPS,
+            'platform': {'os': 'macOS' if sys.platform == 'darwin' else sys.platform, 'arch': arch},
+            'ts': time.time()}
+
+
+def _onboard_log(msg, progress=None, step_index=None, step=None):
+    with ONBOARD_LOCK:
+        if msg:
+            logs = ONBOARD_JOB.get('logs') or []
+            logs.append(str(msg))
+            if len(logs) > 40:
+                del logs[:-40]
+            ONBOARD_JOB['logs'] = logs
+        if progress is not None:
+            ONBOARD_JOB['progress'] = max(0, min(100, int(progress)))
+        if step_index is not None:
+            ONBOARD_JOB['step_index'] = int(step_index)
+        if step is not None:
+            ONBOARD_JOB['step'] = step
+
+
+def _onboard_run(cmd, timeout=600):
+    p = subprocess.Popen(cmd, cwd=str(HOME), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         text=True, bufsize=1, encoding='utf-8', errors='replace')
+    out = []
+    try:
+        for line in p.stdout:
+            line = line.strip()
+            if line:
+                out.append(line)
+                if len(out) > 80:
+                    out = out[-80:]
+                _onboard_log('  ' + line[:160])
+        rc = p.wait(timeout=timeout)
+    except Exception:
+        try:
+            p.kill()
+        except Exception:
+            pass
+        raise
+    return rc, '\n'.join(out)
+
+
+def _onboarding_start(d=None):
+    d = d if isinstance(d, dict) else {}
+    with ONBOARD_LOCK:
+        if ONBOARD_JOB.get('status') == 'running':
+            return {'ok': True, 'id': ONBOARD_JOB.get('id'), 'running': True}
+        pre = d.get('prereqs') if isinstance(d.get('prereqs'), list) else []
+        pre = [str(x) for x in pre if str(x) in ('git', 'node', 'npm')]
+        jid = uuid.uuid4().hex[:10]
+        ONBOARD_JOB.update({'id': jid, 'status': 'running', 'progress': 2, 'step_index': 0,
+                            'step': ONBOARD_STEPS[0], 'logs': ['开始初始化…'], 'error': '',
+                            'started': time.time(), 'finished': 0})
+    threading.Thread(target=_onboarding_worker, args=(jid, pre), daemon=True).start()
+    return {'ok': True, 'id': jid, 'running': True}
+
+
+def _onboarding_worker(jid, prereqs):
+    global CLAUDE_BIN
+
+    def fail(msg):
+        with ONBOARD_LOCK:
+            if ONBOARD_JOB.get('id') != jid:
+                return
+            ONBOARD_JOB['status'] = 'error'
+            ONBOARD_JOB['error'] = msg
+            ONBOARD_JOB['finished'] = time.time()
+            ONBOARD_JOB['logs'].append('失败：' + msg)
+
+    try:
+        _onboard_log('检查本机环境…', 5, 0, ONBOARD_STEPS[0])
+        if prereqs:
+            _onboard_log('准备安装前置组件：' + '、'.join(prereqs), 12, 1, ONBOARD_STEPS[1])
+            brew = shutil.which('brew')
+            for i, pid in enumerate(prereqs):
+                pct = 12 + int(20 * (i + 1) / max(1, len(prereqs)))
+                if shutil.which(pid):
+                    _onboard_log(pid + ' 已存在，跳过', pct, 1, ONBOARD_STEPS[1])
+                    continue
+                if not brew:
+                    _onboard_log('未找到 Homebrew，无法自动安装 ' + pid + '（可手动安装后重试）', pct, 1, ONBOARD_STEPS[1])
+                    continue
+                formula = 'node' if pid in ('node', 'npm') else pid
+                _onboard_log('使用 Homebrew 安装 ' + formula + '…', pct, 1, ONBOARD_STEPS[1])
+                rc, _ = _onboard_run([brew, 'install', formula])
+                _onboard_log(('已安装 ' if rc == 0 else '安装未成功（退出码 %s）' % rc) + formula, pct, 1, ONBOARD_STEPS[1])
+        _onboard_log('检查 Claude Code CLI…', 35, 2, ONBOARD_STEPS[2])
+        cli = _cli_detect()
+        if not cli['found']:
+            npm = shutil.which('npm')
+            curl = shutil.which('curl')
+            bashp = shutil.which('bash') or '/bin/bash'
+            if npm:
+                _onboard_log('正在通过 npm 安装 @anthropic-ai/claude-code…', 40, 2, ONBOARD_STEPS[2])
+                rc, outp = _onboard_run([npm, 'install', '-g', '@anthropic-ai/claude-code'])
+            elif curl:
+                _onboard_log('正在运行官方安装脚本安装 Claude Code CLI…', 40, 2, ONBOARD_STEPS[2])
+                rc, outp = _onboard_run([bashp, '-lc', 'curl -fsSL https://claude.ai/install.sh | bash'])
+            else:
+                fail('未找到 npm 或 curl，无法自动安装 Claude Code CLI，请手动安装后重试')
+                return
+            _onboard_log('安装命令结束（退出码 %s），重新检测 CLI…' % rc, 70, 2, ONBOARD_STEPS[2])
+            cli = _cli_detect()
+            if not cli['found']:
+                tail = (outp or '').strip().splitlines()[-1][:200] if outp else ''
+                fail('自动安装后仍未检测到 claude 命令' + ('：' + tail if tail else ''))
+                return
+        else:
+            _onboard_log('已检测到 Claude Code CLI：' + (cli.get('bin') or ''), 70, 2, ONBOARD_STEPS[2])
+        _onboard_log('自动完成基础配置…', 78, 3, ONBOARD_STEPS[3])
+        try:
+            (HOME / '.claude').mkdir(parents=True, exist_ok=True)
+            (HOME / '.config' / 'claude-local-view').mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
+        if cli.get('bin'):
+            CLAUDE_BIN = cli['bin']
+        ver = cli.get('version') or ''
+        _onboard_log('Claude Code CLI 就绪' + ((' · ' + ver) if ver else ''), 88, 3, ONBOARD_STEPS[3])
+        with ONBOARD_LOCK:
+            if ONBOARD_JOB.get('id') != jid:
+                return
+            ONBOARD_JOB.update({'status': 'done', 'progress': 100, 'step_index': 4, 'step': ONBOARD_STEPS[4],
+                                'finished': time.time()})
+            ONBOARD_JOB['logs'].append('安装与基础配置完成，请填写 API 与供应商。')
+    except Exception as e:
+        fail('初始化异常：%s' % e)
+
+
+# ---- 记忆 / Skills 精简优化（本地 CLI 只读分析 → 出建议 → 用户确认后应用）----
+MEM_OPT_LOCK = threading.Lock()
+MEM_OPT_JOB = {
+    'id': '', 'status': 'idle', 'started': 0, 'finished': 0, 'done': 0,
+    'logs': [], 'result_text': '', 'result': None, 'error': '', 'proc': None, 'applied': None,
+}
+
+
+def _mem_opt_inventory():
+    md = _memory_dir()
+    mem_files = sorted(str(p) for p in md.glob('*.md')) if md.is_dir() else []
+    skill_files = []
+    if SKILLS_DIR.is_dir():
+        for d in sorted(SKILLS_DIR.iterdir()):
+            f = d / 'SKILL.md'
+            if d.is_dir() and f.is_file():
+                skill_files.append(str(f))
+    return mem_files, skill_files
+
+
+def _mem_opt_prompt():
+    mem_files, skill_files = _mem_opt_inventory()
+    mem_dir = str(_memory_dir())
+    sk_dir = str(SKILLS_DIR)
+    lines = [
+        '你是「记忆与 Skills 精简优化」助手。请只读分析本机的记忆文件与 Skills，找出冗余、重复、冲突以及可融合、可精简的地方，并给出可执行的优化方案。',
+        '【重要约束】只读分析：只能使用 Read / Glob / Grep / LS 等只读工具，禁止写入、修改或删除任何文件，禁止运行 Bash 命令，禁止联网。',
+        '记忆目录：' + mem_dir,
+        '记忆文件（含索引 MEMORY.md）：',
+    ]
+    lines += ['- ' + x for x in mem_files] or ['（无）']
+    lines += ['Skills 目录：' + sk_dir + '（每个子目录一个 Skill，核心文件是 SKILL.md）', 'Skills 文件：']
+    lines += ['- ' + x for x in skill_files] or ['（无）']
+    lines += [
+        '任务：',
+        '1) 逐项检查记忆条目之间、Skills 之间、以及记忆与 Skills 之间是否有重复、高度相似、可合并、可压缩、可删除或相互冲突的内容；',
+        '2) 只对有明确依据的冗余给出建议，不要为凑数硬拆；没有就留空；',
+        '3) 给出最终可执行的修改方案：只在确有必要时给出 operations（write 必须提供修改后的完整文件内容；delete 只在确认合并/移除后给出）；',
+        '4) operations 的 path 必须使用上面列出的绝对路径；不要修改未列出的文件；',
+        '5) 保留原文件的有效信息与 frontmatter，合并时不要丢关键细节；',
+        '【输出格式】只输出一个 JSON 对象（可放在 ```json 代码块中），不要输出其它解释文字：',
+        '{"summary":"一句话总结","suggestions":[{"type":"merge|shorten|dedupe|move","targets":["文件路径"],"reason":"依据","proposal":"具体建议"}],"operations":[{"op":"write","path":"绝对路径","content":"完整新内容"},{"op":"delete","path":"绝对路径"}]}',
+    ]
+    return '\n'.join(lines)
+
+
+def _mem_opt_parse_plan(text):
+    if not isinstance(text, str) or not text.strip():
+        return None
+    t = text.strip()
+    m = re.search(r'```(?:json)?\s*(\{.*\})\s*```', t, re.S)
+    if m:
+        t = m.group(1)
+    obj = None
+    try:
+        obj = json.loads(t)
+    except Exception:
+        i, j = t.find('{'), t.rfind('}')
+        if i >= 0 and j > i:
+            try:
+                obj = json.loads(t[i:j + 1])
+            except Exception:
+                obj = None
+    if not isinstance(obj, dict):
+        return None
+    sugg = obj.get('suggestions')
+    ops = obj.get('operations')
+    if sugg is None:
+        sugg = []
+    if ops is None:
+        ops = []
+    if not isinstance(sugg, list) or not isinstance(ops, list):
+        return None
+    out_s = []
+    for it in sugg[:40]:
+        if not isinstance(it, dict):
+            continue
+        tg = it.get('targets') or []
+        if isinstance(tg, str):
+            tg = [tg]
+        out_s.append({'type': str(it.get('type') or 'suggest')[:20],
+                      'targets': [str(x) for x in (tg if isinstance(tg, list) else [])][:12],
+                      'reason': str(it.get('reason') or '')[:600],
+                      'proposal': str(it.get('proposal') or '')[:1200]})
+    out_o = []
+    for op in ops[:50]:
+        if not isinstance(op, dict):
+            continue
+        k = str(op.get('op') or '').strip().lower()
+        pth = str(op.get('path') or '').strip()
+        if k in ('write', 'delete') and pth:
+            out_o.append({'op': k, 'path': pth, 'content': str(op.get('content') or '')})
+    return {'summary': str(obj.get('summary') or '')[:1000], 'suggestions': out_s, 'operations': out_o}
+
+
+def _mem_opt_allowed_path(raw):
+    try:
+        if not raw or '..' in Path(str(raw)).parts:
+            return None
+        p = Path(str(raw)).expanduser()
+        if not p.is_absolute():
+            return None
+        rp = p.resolve()
+        ok = False
+        for root in (_memory_dir().resolve(), SKILLS_DIR.resolve()):
+            try:
+                rp.relative_to(root)
+                ok = True
+                break
+            except Exception:
+                continue
+        if not ok or rp.suffix.lower() != '.md':
+            return None
+        return rp
+    except Exception:
+        return None
+
+
+def _mem_opt_log(msg):
+    msg = re.sub(r'\s+', ' ', str(msg or '')).strip()
+    if not msg:
+        return
+    if len(msg) > 140:
+        msg = msg[:140] + '…'
+    with MEM_OPT_LOCK:
+        logs = MEM_OPT_JOB.get('logs') or []
+        if not logs or logs[-1] != msg:
+            logs.append(msg)
+            if len(logs) > 40:
+                del logs[:-40]
+            MEM_OPT_JOB['logs'] = logs
+        MEM_OPT_JOB['done'] = (MEM_OPT_JOB.get('done') or 0) + 1
+
+
+def _mem_opt_reader(job_id, proc):
+    stderr_txt = ''
+    try:
+        for line in proc.stdout:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                o = json.loads(line)
+            except Exception:
+                _mem_opt_log(line[:140])
+                continue
+            typ = o.get('type')
+            if typ == 'assistant':
+                msg = o.get('message') or {}
+                for b in (msg.get('content') or []):
+                    if not isinstance(b, dict):
+                        continue
+                    if b.get('type') == 'tool_use':
+                        inp = b.get('input') or {}
+                        arg = inp.get('file_path') or inp.get('path') or inp.get('pattern') or inp.get('query') or ''
+                        _mem_opt_log('查看：' + str(b.get('name') or '工具') + (' ' + str(arg) if arg else ''))
+                    elif b.get('type') == 'text':
+                        txt = str(b.get('text') or '').strip()
+                        if txt:
+                            _mem_opt_log(txt)
+            elif typ == 'result':
+                txt = o.get('result')
+                if isinstance(txt, list):
+                    txt = ''.join(x.get('text', '') for x in txt if isinstance(x, dict))
+                with MEM_OPT_LOCK:
+                    MEM_OPT_JOB['result_text'] = txt if isinstance(txt, str) else ''
+                    if o.get('is_error'):
+                        MEM_OPT_JOB['error'] = str(o.get('subtype') or '优化进程返回错误')
+    except Exception:
+        pass
+    try:
+        if proc.stderr is not None:
+            stderr_txt = proc.stderr.read() or ''
+    except Exception:
+        pass
+    rc = proc.wait()
+    with MEM_OPT_LOCK:
+        if MEM_OPT_JOB.get('id') != job_id or MEM_OPT_JOB.get('status') == 'cancelled':
+            return
+        res_text = MEM_OPT_JOB.get('result_text') or ''
+        plan = _mem_opt_parse_plan(res_text)
+        MEM_OPT_JOB['finished'] = time.time()
+        if plan is not None and not MEM_OPT_JOB.get('error'):
+            MEM_OPT_JOB['result'] = plan
+            MEM_OPT_JOB['status'] = 'done'
+        else:
+            MEM_OPT_JOB['status'] = 'error'
+            if not MEM_OPT_JOB.get('error'):
+                MEM_OPT_JOB['error'] = ('优化进程退出码 %s' % rc) + (('：' + stderr_txt.strip()[-300:]) if stderr_txt.strip() else '') if rc != 0 else '未解析到优化建议结果'
+            if not res_text.strip() and stderr_txt.strip():
+                MEM_OPT_JOB['result_text'] = stderr_txt.strip()[-1500:]
+
+
+def _memory_optimize_start(d=None):
+    with MEM_OPT_LOCK:
+        proc = MEM_OPT_JOB.get('proc')
+        if MEM_OPT_JOB.get('status') == 'running' and proc is not None and proc.poll() is None:
+            return {'ok': True, 'id': MEM_OPT_JOB.get('id'), 'running': True}
+        job_id = uuid.uuid4().hex[:10]
+        MEM_OPT_JOB.update({'id': job_id, 'status': 'running', 'started': time.time(), 'finished': 0,
+                            'done': 0, 'logs': ['开始检查记忆与 Skills…'], 'result_text': '',
+                            'result': None, 'error': '', 'proc': None, 'applied': None})
+    cmd = [CLAUDE_BIN, '-p', '--output-format', 'stream-json', '--verbose']
+    try:
+        proc = subprocess.Popen(cmd, cwd=str(HOME), env=os.environ.copy(), stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+                                encoding='utf-8', errors='replace')
+    except Exception as e:
+        with MEM_OPT_LOCK:
+            MEM_OPT_JOB.update({'status': 'error', 'error': '无法启动优化进程：%s' % e, 'finished': time.time()})
+        return {'ok': False, 'error': '无法启动优化进程：%s' % e}
+    with MEM_OPT_LOCK:
+        MEM_OPT_JOB['proc'] = proc
+    try:
+        proc.stdin.write(_mem_opt_prompt())
+        proc.stdin.close()
+    except Exception:
+        pass
+    threading.Thread(target=_mem_opt_reader, args=(job_id, proc), daemon=True).start()
+    return {'ok': True, 'id': job_id, 'status': 'running', 'running': True}
+
+
+def _memory_optimize_status():
+    with MEM_OPT_LOCK:
+        j = MEM_OPT_JOB
+        proc = j.get('proc')
+        alive = bool(proc is not None and proc.poll() is None)
+        started = j.get('started') or 0
+        finished = j.get('finished') or 0
+        elapsed = round((finished or time.time()) - started, 1) if started else 0
+        out = {'id': j.get('id'), 'status': j.get('status'), 'started': started, 'finished': finished,
+               'elapsed': elapsed, 'done': j.get('done') or 0, 'logs': list((j.get('logs') or [])[-12:]),
+               'result': j.get('result'), 'error': j.get('error') or '', 'applied': j.get('applied'),
+               'alive': alive}
+        if j.get('status') in ('error',):
+            out['raw'] = (j.get('result_text') or '')[:4000]
+        return out
+
+
+def _memory_optimize_cancel():
+    with MEM_OPT_LOCK:
+        if MEM_OPT_JOB.get('status') != 'running':
+            return {'ok': True, 'status': MEM_OPT_JOB.get('status')}
+        proc = MEM_OPT_JOB.get('proc')
+        MEM_OPT_JOB['status'] = 'cancelled'
+        MEM_OPT_JOB['finished'] = time.time()
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+    return {'ok': True, 'status': 'cancelled'}
+
+
+def _memory_optimize_apply(d):
+    with MEM_OPT_LOCK:
+        jid = str(d.get('job_id') or '')
+        if jid and MEM_OPT_JOB.get('id') != jid:
+            return {'ok': False, 'error': '优化任务已变化，请查看最新结果'}
+        if MEM_OPT_JOB.get('status') != 'done' or not MEM_OPT_JOB.get('result'):
+            return {'ok': False, 'error': '没有可应用的优化结果'}
+        ops = list((MEM_OPT_JOB.get('result') or {}).get('operations') or [])
+    if not ops:
+        return {'ok': False, 'error': '没有需要应用的修改'}
+    valid = []
+    for op in ops:
+        rp = _mem_opt_allowed_path(op.get('path') or '')
+        if rp is None:
+            continue
+        if op.get('op') == 'write':
+            c = op.get('content')
+            if isinstance(c, str) and len(c) <= 2_000_000:
+                valid.append({'op': 'write', 'path': rp, 'content': c})
+        elif op.get('op') == 'delete':
+            valid.append({'op': 'delete', 'path': rp})
+    if not valid:
+        return {'ok': False, 'error': '优化方案中的修改路径均不在允许范围（记忆 / Skills 目录）内'}
+    snap = ''
+    try:
+        bdir = HOME / '.claude' / ('snapshot-%s-memory-optimize' % time.strftime('%Y%m%d-%H%M%S'))
+        bdir.mkdir(parents=True, exist_ok=True)
+        if _memory_dir().is_dir():
+            shutil.copytree(_memory_dir(), bdir / 'memory', dirs_exist_ok=True)
+        if SKILLS_DIR.is_dir():
+            shutil.copytree(SKILLS_DIR, bdir / 'skills', dirs_exist_ok=True)
+        snap = str(bdir)
+    except Exception as e:
+        return {'ok': False, 'error': '快照失败，未应用修改：%s' % e}
+    applied = 0
+    failed = []
+    for op in valid:
+        try:
+            if op['op'] == 'write':
+                op['path'].parent.mkdir(parents=True, exist_ok=True)
+                op['path'].write_text(op['content'], encoding='utf-8')
+            elif op['path'].is_file():
+                op['path'].unlink()
+            applied += 1
+        except Exception as e:
+            failed.append('%s：%s' % (op['path'].name, e))
+    res = {'ok': applied > 0, 'applied': applied, 'total': len(valid), 'backup': snap, 'failed': failed}
+    with MEM_OPT_LOCK:
+        MEM_OPT_JOB['applied'] = res
+        if applied > 0:
+            MEM_OPT_JOB['status'] = 'applied'
+    return res
+
+
 # ---- 本视图定时任务（发给指定窗口）----
 CTASK_LOCK = threading.Lock()
 
@@ -2920,6 +3419,32 @@ def _cron_match(expr, dt):
             and dow_ok)
 
 
+_TASK_MECHANISM_TEXT = """【定时/自动任务自行推进守则】
+1 任务状态文件：每个定时任务建/读任务专属状态文件（目标·结束时间·判据·next_action·已完成·阻塞·last_tick·红线），它是唯一事实源。
+2 时钟：现在 ≥ 结束时间 → 写收尾、删 cron、停；未到 → 按 next_action 推进。
+3 每 tick 决策环：读状态 → 收产物复检（三要素；禁信 *_DONE）→ 只认预登记验收增量/有效工作量/超误差指标改善/有效排除/阻塞解除为实质进展 → 定下一步 → 只执行一步 → 写回状态。
+4 自行判断与调整：判据先于结果；概率不是唯一杀线（杀线=预注册证据信号）；连续两轮无实质进展 → 换法或停；重大岔路按保守默认处理并标注【代理裁决·待用户复核】；失败信号与降级预案先行。
+5 红线：不投稿 / 不外发 / 不花钱 / 不删数据 / 不自动关机；外部动作只提案；资源门（找老师/要数据前先穷尽公共资源）。
+6 省上下文：状态文件保持小；大文件派子 agent；日志只 tail / grep。
+7 无人值守：定时任务期不等待拍板；口径/选择按保守默认并标注【代理裁决·待用户复核】；红线只提案不执行；结论与待办写留档文件。
+8 动态调整·决策点：每 tick 对照目标/状态/成本调整计划；实质进展只认预登记验收增量/有效工作量/超误差指标改善/有效排除/阻塞解除 5 类；连续无进展/失败/返工/预算阈值 → 强制决策（原法须新证据/换法须改条件/降级/停；必留痕；降级不算原目标通过）；到点强制收尾。"""
+
+
+def _task_mechanism_text():
+    """定时任务注入用的通用执行守则（面向所有用户；不读取本机 hook，不含任何 GPT/外部工具角色）。"""
+    return _TASK_MECHANISM_TEXT
+
+
+def _parse_hhmm(s):
+    m = re.fullmatch(r'(\d{1,2}):(\d{2})', str(s or '').strip())
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        return None
+    return h, mi
+
+
 def _compose_task_text(task):
     title = str(task.get('title') or '').strip()
     desc = str(task.get('description') or '').strip()
@@ -2929,6 +3454,8 @@ def _compose_task_text(task):
     parts.append('【任务描述】\n' + desc)
     if res:
         parts.append('【可用资源 / 环境】\n' + res)
+    if task.get('inject_mechanism'):
+        parts.append(_task_mechanism_text())
     return '\n\n'.join(parts)
 
 
@@ -2972,26 +3499,67 @@ def _task_in_window(task, now=None):
 
 def _custom_task_create(d):
     desc = str(d.get('description') or '').strip()
+    kind = str(d.get('kind') or '').strip().lower()
     cron = str(d.get('cron') or '').strip()
     sid = str(d.get('windowSessionId') or '').strip()
     title = str(d.get('title') or '').strip()
     res = str(d.get('resources') or '').strip()
+    inject = bool(d.get('inject_mechanism'))
     if not desc:
         return {'ok': False, 'error': '定时任务描述不能为空'}
-    if not cron:
-        return {'ok': False, 'error': '定时规则不能为空'}
-    if not _cron_valid(cron):
-        return {'ok': False, 'error': 'cron 格式应为 5 段：分 时 日 月 周'}
-    has_s = d.get('startAt') not in (None, '')
-    has_e = d.get('endAt') not in (None, '')
-    if has_s != has_e:
-        return {'ok': False, 'error': '开始时间与结束时间需同时提供'}
-    start_ms = _ms_num(d.get('startAt'))
-    end_ms = _ms_num(d.get('endAt'))
-    if has_s and (start_ms is None or end_ms is None):
-        return {'ok': False, 'error': '开始/结束时间格式不合法'}
-    if has_s and end_ms <= start_ms:
-        return {'ok': False, 'error': '结束时间必须晚于开始时间'}
+    if not kind:
+        kind = 'cron' if cron else 'once'
+    time_s = ''
+    weekday = None
+    start_ms = None
+    end_ms = None
+    if kind == 'once':
+        has_s = d.get('startAt') not in (None, '')
+        has_e = d.get('endAt') not in (None, '')
+        if not (has_s and has_e):
+            return {'ok': False, 'error': '一次性任务需要同时选择开始和结束日期时间'}
+        start_ms = _ms_num(d.get('startAt'))
+        end_ms = _ms_num(d.get('endAt'))
+        if start_ms is None or end_ms is None:
+            return {'ok': False, 'error': '开始/结束时间格式不合法'}
+        if end_ms <= start_ms:
+            return {'ok': False, 'error': '结束时间必须晚于开始时间'}
+        cron = ''
+    elif kind in ('daily', 'weekly'):
+        hm = _parse_hhmm(d.get('time'))
+        if not hm:
+            return {'ok': False, 'error': '请选择触发时间（HH:MM）'}
+        hh, mi = hm
+        time_s = '%02d:%02d' % (hh, mi)
+        if kind == 'daily':
+            cron = '%d %d * * *' % (mi, hh)
+        else:
+            try:
+                weekday = int(d.get('weekday'))
+            except Exception:
+                weekday = None
+            if weekday is None or not (0 <= weekday <= 6):
+                return {'ok': False, 'error': '请选择星期（0=周日 … 6=周六）'}
+            cron = '%d %d * * %d' % (mi, hh, weekday)
+        start_ms = None
+        end_ms = None
+    elif kind == 'cron':
+        if not cron:
+            return {'ok': False, 'error': '定时规则不能为空'}
+        if not _cron_valid(cron):
+            return {'ok': False, 'error': 'cron 格式应为 5 段：分 时 日 月 周'}
+        has_s = d.get('startAt') not in (None, '')
+        has_e = d.get('endAt') not in (None, '')
+        if has_s != has_e:
+            return {'ok': False, 'error': '开始时间与结束时间需同时提供'}
+        start_ms = _ms_num(d.get('startAt'))
+        end_ms = _ms_num(d.get('endAt'))
+        if has_s and (start_ms is None or end_ms is None):
+            return {'ok': False, 'error': '开始/结束时间格式不合法'}
+        if has_s and end_ms <= start_ms:
+            return {'ok': False, 'error': '结束时间必须晚于开始时间'}
+    else:
+        return {'ok': False, 'error': '未知任务类型'}
     if not sid:
         return {'ok': False, 'error': '必须选择一个执行窗口'}
     pid = d.get('windowPid')
@@ -3005,8 +3573,10 @@ def _custom_task_create(d):
         return {'ok': False, 'error': '所选窗口当前不在运行'}
     task = {
         'id': 'c' + uuid.uuid4().hex[:8], 'title': title or desc.split('\n')[0][:40],
-        'cron': cron, 'description': desc, 'resources': res,
+        'kind': kind, 'cron': cron, 'time': time_s, 'weekday': weekday,
+        'description': desc, 'resources': res,
         'startAt': start_ms, 'endAt': end_ms,
+        'inject_mechanism': inject,
         'windowSessionId': sid, 'windowPid': w.get('pid'), 'windowLabel': w.get('label') or '',
         'createdAt': time.time(), 'enabled': True,
         'lastFiredAt': None, 'lastFiredKey': '', 'lastResult': None, 'lastError': None,
@@ -3016,6 +3586,187 @@ def _custom_task_create(d):
         tasks.append(task)
         _custom_tasks_save(tasks)
     return {'ok': True, 'id': task['id'], 'composed': _compose_task_text(task)}
+
+
+def _snapshot_task_file(path, tag):
+    try:
+        if path.is_file():
+            bdir = HOME / '.claude' / ('snapshot-%s-%s' % (time.strftime('%Y%m%d-%H%M%S'), tag))
+            bdir.mkdir(parents=True, exist_ok=True)
+            dst = bdir / path.name
+            dst.write_bytes(path.read_bytes())
+            return str(dst)
+    except Exception:
+        pass
+    return ''
+
+
+def _native_tasks_path():
+    return HOME / '.claude' / 'scheduled_tasks.json'
+
+
+def _load_task_titles():
+    try:
+        if TASK_TITLES_CFG.is_file():
+            d = json.loads(TASK_TITLES_CFG.read_text(encoding='utf-8'))
+            if isinstance(d, dict):
+                return {str(k): str(v) for k, v in d.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_task_titles(titles):
+    try:
+        TASK_TITLES_CFG.parent.mkdir(parents=True, exist_ok=True)
+        tmp = TASK_TITLES_CFG.with_name(TASK_TITLES_CFG.name + '.tmp')
+        tmp.write_text(json.dumps(titles, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(tmp, TASK_TITLES_CFG)
+    except Exception:
+        pass
+
+
+def _native_task_kind(cron):
+    """按 cron 表达式给原生任务一个类型标记：每日任务 / 每周任务 / 定时任务。"""
+    parts = str(cron or '').strip().split()
+    if len(parts) == 5 and re.fullmatch(r'\d+', parts[0]) and re.fullmatch(r'\d+', parts[1]) \
+            and parts[2] == '*' and parts[3] == '*':
+        if parts[4] == '*':
+            return 'daily', '每日任务'
+        return 'weekly', '每周任务'
+    return 'cron', '定时任务'
+
+
+def _native_task_title(prompt):
+    line = (str(prompt or '').strip().splitlines() or [''])[0].strip()
+    return line[:40] if line else '未命名任务'
+
+
+def _native_task_update(d):
+    """编辑原生 Claude Code 定时任务的内容（prompt）与显示标题；写前快照。"""
+    tid = str(d.get('id') or '').strip()
+    prompt = d.get('prompt')
+    if not tid:
+        return {'ok': False, 'error': '缺少任务 id'}
+    if not isinstance(prompt, str) or not prompt.strip():
+        return {'ok': False, 'error': '任务内容不能为空'}
+    p = _native_tasks_path()
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+    except Exception as e:
+        return {'ok': False, 'error': '读取定时任务文件失败：%s' % e}
+    tasks = data.get('tasks') if isinstance(data, dict) else None
+    if not isinstance(tasks, list):
+        return {'ok': False, 'error': '任务文件格式异常'}
+    t = next((x for x in tasks if isinstance(x, dict) and str(x.get('id')) == tid), None)
+    if t is None:
+        return {'ok': False, 'error': '任务不存在'}
+    changed_prompt = t.get('prompt') != prompt
+    backup = ''
+    if changed_prompt:
+        backup = _snapshot_task_file(p, 'task-edit')
+        t['prompt'] = prompt
+        try:
+            tmp = p.with_name(p.name + '.tmp')
+            tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+            os.replace(tmp, p)
+        except Exception as e:
+            return {'ok': False, 'error': '写入失败：%s' % e}
+    title_changed = False
+    if 'title' in d and d.get('title') is not None:
+        title = re.sub(r'\s+', ' ', str(d.get('title') or '')).strip()[:80]
+        titles = _load_task_titles()
+        old = titles.get(tid, '')
+        if title:
+            titles[tid] = title
+        else:
+            titles.pop(tid, None)
+        if titles.get(tid, '') != old:
+            title_changed = True
+            _save_task_titles(titles)
+    if not changed_prompt and not title_changed:
+        return {'ok': True, 'id': tid, 'unchanged': True}
+    return {'ok': True, 'id': tid, 'backup': backup}
+
+
+def _native_task_delete(d):
+    """删除原生 Claude Code 定时任务（写入 ~/.claude/scheduled_tasks.json；写前快照）。"""
+    tid = str(d.get('id') or '').strip()
+    if not tid:
+        return {'ok': False, 'error': '缺少任务 id'}
+    p = _native_tasks_path()
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+    except Exception as e:
+        return {'ok': False, 'error': '读取定时任务文件失败：%s' % e}
+    tasks = data.get('tasks') if isinstance(data, dict) else None
+    if not isinstance(tasks, list):
+        return {'ok': False, 'error': '任务文件格式异常'}
+    idx = next((i for i, x in enumerate(tasks) if isinstance(x, dict) and str(x.get('id')) == tid), -1)
+    if idx < 0:
+        return {'ok': False, 'error': '任务不存在'}
+    backup = _snapshot_task_file(p, 'task-delete')
+    removed = tasks.pop(idx)
+    try:
+        tmp = p.with_name(p.name + '.tmp')
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(tmp, p)
+    except Exception as e:
+        return {'ok': False, 'error': '写入失败：%s' % e}
+    titles = _load_task_titles()
+    if tid in titles:
+        titles.pop(tid, None)
+        _save_task_titles(titles)
+    return {'ok': True, 'id': tid, 'title': removed.get('id'), 'backup': backup}
+
+
+def _custom_task_update(d):
+    """编辑本视图自定义定时任务的文本（title/description/resources/inject_mechanism 任意子集）。"""
+    tid = str(d.get('id') or '').strip()
+    if not tid:
+        return {'ok': False, 'error': '缺少任务 id'}
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        t = next((x for x in tasks if isinstance(x, dict) and str(x.get('id')) == tid), None)
+        if t is None:
+            return {'ok': False, 'error': '任务不存在'}
+        if 'title' in d and d.get('title') is not None:
+            title = str(d.get('title') or '').strip()
+            t['title'] = title or str(t.get('description') or '').split('\n')[0][:40] or '未命名任务'
+        if 'description' in d:
+            desc = str(d.get('description') or '').strip()
+            if not desc:
+                return {'ok': False, 'error': '任务描述不能为空'}
+            t['description'] = desc
+        if 'resources' in d and d.get('resources') is not None:
+            t['resources'] = str(d.get('resources') or '').strip()
+        if 'inject_mechanism' in d:
+            t['inject_mechanism'] = bool(d.get('inject_mechanism'))
+        _custom_tasks_save(tasks)
+        composed = _compose_task_text(t)
+    return {'ok': True, 'id': tid, 'composed': composed}
+
+
+def _custom_task_delete(d):
+    """删除本视图自定义定时任务（写前快照）。"""
+    tid = str(d.get('id') or '').strip()
+    if not tid:
+        return {'ok': False, 'error': '缺少任务 id'}
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        idx = next((i for i, x in enumerate(tasks) if isinstance(x, dict) and str(x.get('id')) == tid), -1)
+        if idx < 0:
+            return {'ok': False, 'error': '任务不存在'}
+        try:
+            if CUSTOM_TASKS.is_file():
+                bdir = CUSTOM_TASKS.parent / ('snapshot-%s-custom-tasks' % time.strftime('%Y%m%d-%H%M%S'))
+                bdir.mkdir(parents=True, exist_ok=True)
+                (bdir / CUSTOM_TASKS.name).write_bytes(CUSTOM_TASKS.read_bytes())
+        except Exception:
+            pass
+        removed = tasks.pop(idx)
+        _custom_tasks_save(tasks)
+    return {'ok': True, 'id': tid, 'title': removed.get('title') or ''}
 
 
 def _note_task_sent(task, res):
@@ -3079,6 +3830,8 @@ def _custom_task_claim(tid, key):
             return None
         if t.get('lastFiredKey') == key:
             return None
+        if t.get('kind') == 'once' and t.get('onceFired'):
+            return None
         t['lastFiredKey'] = key
         t['lastFiredAt'] = time.time()
         t['lastResult'] = 'sending'
@@ -3099,6 +3852,8 @@ def _custom_task_finish(tid, key, res):
         t['lastFiredAt'] = time.time()
         t['lastResult'] = 'ok' if res.get('ok') else 'error'
         t['lastError'] = None if res.get('ok') else (res.get('error') or res.get('code'))
+        if t.get('kind') == 'once' and res.get('ok'):
+            t['onceFired'] = True   # 仅调度器成功投递才算一次性完成（手动「立即执行」不消耗本次额度）
         _custom_tasks_save(tasks)
 
 
@@ -3115,10 +3870,18 @@ def _custom_scheduler_tick(now=None):
                 continue
             if snapshot.get('lastFiredKey') == key or _SCHED_FIRED_MEMO.get(tid) == key:
                 continue
-            if not _task_in_window(snapshot, now):
-                continue
-            if not _cron_match(snapshot.get('cron') or '', now):
-                continue
+            kind = snapshot.get('kind') or 'cron'
+            if kind == 'once':
+                # 一次性任务：开始～结束之间只触发一次；已成功/投递中不再触发，失败可在窗口内重试
+                if snapshot.get('onceFired'):
+                    continue
+                if not _task_in_window(snapshot, now):
+                    continue
+            else:
+                if not _task_in_window(snapshot, now):
+                    continue
+                if not _cron_match(snapshot.get('cron') or '', now):
+                    continue
             task = _custom_task_claim(tid, key)
             if not task:
                 continue
@@ -3164,10 +3927,14 @@ def _tasks_list():
         p = HOOKS_DIR / h
         hooks.append({'name': h, 'exists': p.is_file()})
     out = []
+    titles = _load_task_titles()
     for t in tasks:
         prompt = t.get('prompt') or ''
+        k_kind, k_label = _native_task_kind(t.get('cron'))
         out.append({
             'id': t.get('id'), 'cron': t.get('cron'), 'recurring': bool(t.get('recurring')),
+            'kind': k_kind, 'kind_label': k_label,
+            'title': titles.get(str(t.get('id'))) or _native_task_title(prompt),
             'prompt': prompt, 'lastFiredAt': t.get('lastFiredAt'),
             'createdAt': t.get('createdAt'), 'createdInProject': t.get('createdInProject'),
             'maxAgeMs': t.get('maxAgeMs'), 'refs': _extract_refs(prompt),
@@ -3180,7 +3947,8 @@ def _tasks_list():
         it['composed'] = _compose_task_text(t)
         it['window_alive'] = bool(t.get('windowSessionId') in live_sids or t.get('windowSessionId') in MANAGED)
         custom.append(it)
-    return {'tasks': out, 'custom': custom, 'task_state': state, 'hooks': hooks, 'ts': time.time()}
+    return {'tasks': out, 'custom': custom, 'task_state': state, 'hooks': hooks,
+            'mechanism_text': _task_mechanism_text(), 'ts': time.time()}
 
 
 TASK_RUNS = {}
@@ -4503,6 +5271,9 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith('/api/memory/'):
                 self._send(200, _memory_item(unquote(path[len('/api/memory/'):])))
                 return
+            if path == '/api/onboarding/status':
+                self._send(200, _onboarding_status())
+                return
             if path == '/api/tasks':
                 self._send(200, _tasks_list())
                 return
@@ -4652,6 +5423,33 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/tasks/custom/run':
                 self._send(200, _custom_task_run(d.get('id') or ''))
+                return
+            if path == '/api/tasks/update':
+                self._send(200, _native_task_update(d))
+                return
+            if path == '/api/tasks/delete':
+                self._send(200, _native_task_delete(d))
+                return
+            if path == '/api/tasks/custom/update':
+                self._send(200, _custom_task_update(d))
+                return
+            if path == '/api/tasks/custom/delete':
+                self._send(200, _custom_task_delete(d))
+                return
+            if path == '/api/onboarding/start':
+                self._send(200, _onboarding_start(d))
+                return
+            if path == '/api/memory/optimize/start':
+                self._send(200, _memory_optimize_start(d))
+                return
+            if path == '/api/memory/optimize/status':
+                self._send(200, _memory_optimize_status())
+                return
+            if path == '/api/memory/optimize/apply':
+                self._send(200, _memory_optimize_apply(d))
+                return
+            if path == '/api/memory/optimize/cancel':
+                self._send(200, _memory_optimize_cancel())
                 return
             if path == '/api/mcp/refresh':
                 self._send(200, _mcp_refresh())

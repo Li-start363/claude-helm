@@ -317,5 +317,224 @@ class ScheduledLabelTests(unittest.TestCase):
             server._native_scheduled_tasks = orig
 
 
+class CustomTaskKindTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = (server.list_windows, server._custom_tasks_load, server._custom_tasks_save,
+                      server.send_to_session, server._task_mechanism_text)
+        self.store = []
+        wins = [{'sessionId': 'S1', 'pid': 555, 'label': 'w'}]
+        server.list_windows = lambda: {'windows': wins}
+        server._custom_tasks_load = lambda: [dict(x) for x in self.store]
+        server._custom_tasks_save = lambda tasks: self.store.__setitem__(slice(None), [dict(x) for x in tasks])
+        self.sent = []
+        server.send_to_session = lambda sid, text, pid=None: (self.sent.append((sid, text, pid)) or {'ok': True})
+        self._real_mech_text = server._task_mechanism_text
+        server._task_mechanism_text = lambda: '[[MECH-TEST]]'
+        server._SCHED_FIRED_MEMO.clear()
+
+    def tearDown(self):
+        (server.list_windows, server._custom_tasks_load, server._custom_tasks_save,
+         server.send_to_session, server._task_mechanism_text) = self._orig
+        server._SCHED_FIRED_MEMO.clear()
+
+    def _base(self, **kw):
+        d = {'description': '做点事', 'windowSessionId': 'S1', 'windowPid': 555}
+        d.update(kw)
+        return d
+
+    def test_kinds_daily_weekly_cron_and_inject_mechanism(self):
+        t0 = 1797705000000
+        r = server._custom_task_create(self._base(kind='once', startAt=t0, endAt=t0 + 3600000, inject_mechanism=True))
+        self.assertTrue(r.get('ok'), r)
+        self.assertEqual(r['composed'].count('[[MECH-TEST]]'), 1)
+        t = self.store[-1]
+        self.assertEqual((t['kind'], t['cron'], t['startAt'], t['endAt'], t['inject_mechanism']),
+                         ('once', '', t0, t0 + 3600000, True))
+
+        r = server._custom_task_create(self._base(kind='daily', time='08:37', inject_mechanism=False))
+        self.assertTrue(r.get('ok'), r)
+        self.assertNotIn('[[MECH-TEST]]', r['composed'])
+        t = self.store[-1]
+        self.assertEqual((t['kind'], t['cron'], t['time'], t['startAt'], t['endAt']), ('daily', '37 8 * * *', '08:37', None, None))
+
+        r = server._custom_task_create(self._base(kind='weekly', weekday=5, time='18:07'))
+        self.assertTrue(r.get('ok'), r)
+        t = self.store[-1]
+        self.assertEqual((t['kind'], t['cron'], t['weekday'], t['time']), ('weekly', '7 18 * * 5', 5, '18:07'))
+
+        self.assertFalse(server._custom_task_create(self._base(kind='daily', time='25:00')).get('ok'))
+        self.assertFalse(server._custom_task_create(self._base(kind='weekly', weekday=9, time='09:00')).get('ok'))
+        self.assertFalse(server._custom_task_create(self._base(kind='once', startAt=t0, endAt=t0 - 1)).get('ok'))
+
+    def test_once_fires_once_in_window_and_expires(self):
+        now = datetime.datetime(2026, 12, 20, 10, 30, 0)
+        ms = int(now.timestamp() * 1000)
+        server._custom_task_create(self._base(kind='once', startAt=ms - 60000, endAt=ms + 3600000))
+        server._custom_scheduler_tick(now)
+        self.assertEqual(len(self.sent), 1)
+        server._custom_scheduler_tick(now + datetime.timedelta(minutes=1))
+        self.assertEqual(len(self.sent), 1, '一次性任务不得重复触发')
+        self.assertEqual(self.store[-1]['lastResult'], 'ok')
+        # 窗口之外不触发
+        self.store.clear()
+        server._custom_task_create(self._base(kind='once', startAt=ms + 600000, endAt=ms + 1200000))
+        server._custom_scheduler_tick(now)
+        self.assertEqual(len(self.sent), 1)
+        # 单次失败可在窗口内重试
+        self.store.clear(); self.sent.clear()
+        msgs = iter([{'ok': False, 'error': '窗口已不在运行'}, {'ok': True}])
+        orig_send = server.send_to_session
+        server.send_to_session = lambda sid, text, pid=None: (self.sent.append(text) or next(msgs))
+        try:
+            server._custom_task_create(self._base(kind='once', startAt=ms - 60000, endAt=ms + 3600000))
+            server._custom_scheduler_tick(now)
+            self.assertEqual(len(self.sent), 1)
+            self.assertEqual(self.store[-1]['lastResult'], 'error')
+            server._custom_scheduler_tick(now + datetime.timedelta(minutes=1))
+            self.assertEqual(len(self.sent), 2)
+            self.assertEqual(self.store[-1]['lastResult'], 'ok')
+            server._custom_scheduler_tick(now + datetime.timedelta(minutes=2))
+            self.assertEqual(len(self.sent), 2)
+        finally:
+            server.send_to_session = orig_send
+
+    def test_manual_run_does_not_consume_once_window(self):
+        now = datetime.datetime(2026, 12, 20, 10, 30, 0)
+        ms = int(now.timestamp() * 1000)
+        server._custom_task_create(self._base(kind='once', startAt=ms - 60000, endAt=ms + 3600000))
+        tid = self.store[-1]['id']
+        r = server._custom_task_run(tid)
+        self.assertTrue(r.get('ok'), r)
+        self.assertEqual(len(self.sent), 1)
+        server._custom_scheduler_tick(now)
+        self.assertEqual(len(self.sent), 2, '手动立即执行不消耗一次性调度')
+        server._custom_scheduler_tick(now + datetime.timedelta(minutes=1))
+        self.assertEqual(len(self.sent), 2)
+
+    def test_daily_and_weekly_scheduler(self):
+        t = datetime.datetime(2026, 12, 20, 10, 30, 0)   # 周日
+        server._custom_task_create(self._base(kind='daily', time='10:30'))
+        server._custom_scheduler_tick(t)
+        self.assertEqual(len(self.sent), 1)
+        server._custom_scheduler_tick(t)
+        self.assertEqual(len(self.sent), 1)
+        server._custom_scheduler_tick(t + datetime.timedelta(minutes=1))
+        self.assertEqual(len(self.sent), 1, '每天任务只在到点那一分钟触发')
+        self.store.clear(); self.sent.clear()
+        server._custom_task_create(self._base(kind='weekly', weekday=0, time='10:30'))  # 0=周日
+        server._custom_scheduler_tick(t + datetime.timedelta(days=1))   # 周一：不触发
+        self.assertEqual(len(self.sent), 0)
+        server._custom_scheduler_tick(t + datetime.timedelta(days=7))   # 下周日：触发
+        self.assertEqual(len(self.sent), 1)
+
+    def test_mechanism_text_is_generic_without_gpt_roles(self):
+        txt = self._real_mech_text()
+        self.assertTrue(txt and ('自行推进' in txt or '任务状态文件' in txt))
+        self.assertNotIn('GPT', txt)
+        self.assertNotIn('gpt', txt.lower())
+        self.assertNotIn('Codex', txt)
+
+
+class TaskEditDeleteTests(unittest.TestCase):
+    def setUp(self):
+        self._orig_home = server.HOME
+        self._orig_custom = server.CUSTOM_TASKS
+        self._orig_titles = server.TASK_TITLES_CFG
+        self._tmp = tempfile.TemporaryDirectory()
+        td = Path(self._tmp.name)
+        server.HOME = td
+        server.CUSTOM_TASKS = td / 'custom_tasks.json'
+        server.TASK_TITLES_CFG = td / 'task_titles.json'
+        (td / '.claude').mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        server.HOME = self._orig_home
+        server.CUSTOM_TASKS = self._orig_custom
+        server.TASK_TITLES_CFG = self._orig_titles
+        self._tmp.cleanup()
+
+    def test_native_task_update_and_delete_with_snapshots(self):
+        p = server.HOME / '.claude' / 'scheduled_tasks.json'
+        p.write_text(json.dumps({'tasks': [
+            {'id': 'n1', 'cron': '37 8 * * *', 'prompt': '旧内容', 'recurring': True, 'lastFiredAt': 123},
+            {'id': 'n2', 'cron': '0 9 * * 1', 'prompt': '另一个', 'recurring': True},
+        ]}, ensure_ascii=False), encoding='utf-8')
+        r = server._native_task_update({'id': 'n1', 'prompt': '新内容：按步骤执行', 'title': '我的每日情报'})
+        self.assertTrue(r.get('ok'), r)
+        self.assertTrue(r.get('backup') and Path(r['backup']).is_file())
+        d = json.loads(p.read_text(encoding='utf-8'))
+        self.assertEqual(d['tasks'][0]['prompt'], '新内容：按步骤执行')
+        self.assertEqual(d['tasks'][0]['cron'], '37 8 * * *')
+        self.assertEqual(d['tasks'][0]['lastFiredAt'], 123)
+        self.assertEqual(len(d['tasks']), 2)
+        self.assertEqual(server._load_task_titles().get('n1'), '我的每日情报')
+        # 列表输出带类型标记（每日/每周）与编辑后的标题
+        orig_lw, orig_dc, orig_ct = server.list_windows, server._desktop_cached, server._custom_tasks_load
+        server.list_windows = lambda: {'windows': []}
+        server._desktop_cached = lambda *a, **k: None
+        server._custom_tasks_load = lambda: []
+        try:
+            lst = server._tasks_list()
+        finally:
+            server.list_windows, server._desktop_cached, server._custom_tasks_load = orig_lw, orig_dc, orig_ct
+        t1 = next(x for x in lst['tasks'] if x['id'] == 'n1')
+        t2 = next(x for x in lst['tasks'] if x['id'] == 'n2')
+        self.assertEqual((t1['kind'], t1['kind_label'], t1['title']), ('daily', '每日任务', '我的每日情报'))
+        self.assertEqual((t2['kind'], t2['kind_label']), ('weekly', '每周任务'))
+        # 仅改标题也应成功；空标题清掉覆盖
+        r_t = server._native_task_update({'id': 'n1', 'prompt': '新内容：按步骤执行', 'title': '改过的标题'})
+        self.assertTrue(r_t.get('ok'))
+        self.assertEqual(server._load_task_titles().get('n1'), '改过的标题')
+        r_t2 = server._native_task_update({'id': 'n1', 'prompt': '新内容：按步骤执行', 'title': ''})
+        self.assertTrue(r_t2.get('ok'))
+        self.assertNotIn('n1', server._load_task_titles())
+        # 空内容拒绝
+        self.assertFalse(server._native_task_update({'id': 'n1', 'prompt': '   '}).get('ok'))
+        self.assertFalse(server._native_task_update({'id': 'missing', 'prompt': 'x'}).get('ok'))
+        # 删除 n1（二次确认由前端 confirm；后端按 id 删除并快照）
+        r_set = server._native_task_update({'id': 'n1', 'prompt': '新内容：按步骤执行', 'title': '将被删的标题'})
+        self.assertTrue(r_set.get('ok'), r_set)
+        self.assertIn('n1', server._load_task_titles())
+        r2 = server._native_task_delete({'id': 'n1'})
+        self.assertTrue(r2.get('ok'), r2)
+        self.assertTrue(r2.get('backup') and Path(r2['backup']).is_file())
+        d2 = json.loads(p.read_text(encoding='utf-8'))
+        self.assertEqual([x['id'] for x in d2['tasks']], ['n2'])
+        self.assertNotIn('n1', server._load_task_titles())
+        self.assertFalse(server._native_task_delete({'id': 'n1'}).get('ok'))
+
+    def test_native_task_kind_and_title_helpers(self):
+        self.assertEqual(server._native_task_kind('37 8 * * *'), ('daily', '每日任务'))
+        self.assertEqual(server._native_task_kind('7 18 * * 5'), ('weekly', '每周任务'))
+        self.assertEqual(server._native_task_kind('0 */2 * * *'), ('cron', '定时任务'))
+        self.assertEqual(server._native_task_kind(''), ('cron', '定时任务'))
+        self.assertEqual(server._native_task_title('第一行标题\n第二行'), '第一行标题')
+        self.assertEqual(server._native_task_title(''), '未命名任务')
+
+    def test_custom_task_update_and_delete(self):
+        tasks = [
+            {'id': 'c1', 'title': '旧标题', 'description': '旧描述', 'resources': '', 'kind': 'once',
+             'cron': '', 'startAt': 1, 'endAt': 2, 'inject_mechanism': False},
+            {'id': 'c2', 'title': '另一个', 'description': 'x', 'kind': 'daily', 'cron': '0 9 * * *',
+             'inject_mechanism': True},
+        ]
+        server._custom_tasks_save(tasks)
+        r = server._custom_task_update({'id': 'c1', 'title': '新标题', 'description': '新描述',
+                                        'resources': '允许联网', 'inject_mechanism': True})
+        self.assertTrue(r.get('ok'), r)
+        self.assertIn('新描述', r.get('composed') or '')
+        self.assertIn('自行推进守则', r.get('composed') or '')
+        cur = server._custom_tasks_load()
+        t = next(x for x in cur if x['id'] == 'c1')
+        self.assertEqual((t['title'], t['description'], t['resources'], t['inject_mechanism']),
+                         ('新标题', '新描述', '允许联网', True))
+        self.assertEqual((t['kind'], t['startAt'], t['endAt']), ('once', 1, 2))
+        self.assertFalse(server._custom_task_update({'id': 'c1', 'description': '  '}).get('ok'))
+        r2 = server._custom_task_delete({'id': 'c2'})
+        self.assertTrue(r2.get('ok'), r2)
+        self.assertEqual([x['id'] for x in server._custom_tasks_load()], ['c1'])
+        self.assertFalse(server._custom_task_delete({'id': 'c2'}).get('ok'))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

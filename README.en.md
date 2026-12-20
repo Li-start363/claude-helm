@@ -33,7 +33,10 @@ Current version: **v1.0.0** — see [CHANGELOG.md](CHANGELOG.md).
 Requirements: macOS 11+ (Apple Silicon / arm64 for the DMG), Claude Code CLI installed and signed in. The app bundles its own Python runtime. Intel Macs and Linux are not packaged yet. **A Windows version is also in development.**
 
 ## Fresh machine first launch
-With only Claude Code CLI installed (no custom hooks, providers, or memory), Claude Helm opens to a clean state: 0 windows, onboarding hints for any missing setup, empty History/Memory/Tasks lists, per-window hooks badge showing `钩子未配置` when no hooks are configured, and a 9-item MCP recommended catalog. Nothing is created or modified until you add a provider, open a new window, or explicitly use a feature.
+- **No Claude Code CLI installed**: Claude Helm automatically opens a first-run setup guide — optional prerequisites (Git / Node.js / npm, detected first; missing ones can be installed via Homebrew when selected) → automatic Claude Code CLI install (npm first, otherwise the official install script) → automatic basic config → a provider form (name / base URL / API key / model), with a progress bar, current step and concise live logs; failures offer retry or “later, manually”.
+- **CLI already installed**: no setup guide — the app goes straight to the workbench.
+
+With only Claude Code CLI installed (no custom hooks, providers, or memory), the app opens to a clean state: 0 windows, onboarding hints for any missing setup, empty History/Memory/Tasks lists, per-window hooks badge showing `钩子未配置` when no hooks are configured, and a 9-item MCP recommended catalog. Nothing is created or modified until you add a provider, open a new window, or explicitly use a feature.
 
 ## Features
 
@@ -62,9 +65,9 @@ With only Claude Code CLI installed (no custom hooks, providers, or memory), Cla
 - **Dual-layer routing**: inject role-separation/execution mechanism into `~/.config/claude-local-view/mechanism/`, sync the current channel to decision/execution layers, route through the in-process proxy `127.0.0.1:8787`. Decision/execution models can be fetched/selected independently. The app must stay running for routing to work; undo-injection is available.
 
 ### Tasks, MCP, Memory & Skills, Mechanism
-- **Tasks**: list Claude Code scheduled tasks and add custom cron tasks sent to a selected window. The app must stay open for custom tasks to fire.
+- **Tasks**: list Claude Code scheduled tasks plus three custom kinds: **one-off** (pick a start → end date-time window; fires once inside it), **daily** (pick a time of day), **weekly** (pick weekday + time). Each can be sent to a selected window, and by default the prompt also includes the "autonomous scheduled-task" execution rules (state file, per-tick loop, failure fallback, red lines, unattended mode) — a small block in the dialog asks whether to inject those rules, with a one-time explainer and a "don't remind me again" checkbox. Each task card has ✎ Edit and Delete: native Claude Code tasks edit/delete their prompt in `~/.claude/scheduled_tasks.json` (with a snapshot backup), custom tasks edit title/description/resources/mechanism toggle; deleting always asks for confirmation first. The app must stay open for custom tasks to fire.
 - **MCP**: shows configured MCP servers with running state and Chinese descriptions; refresh descriptions from GitHub (uses an available token from `GITHUB_TOKEN`/`GH_TOKEN`, `~/.config/claude-local-view/github_token`, or signed-in `gh`); recommended catalog with one-click add (snapshot before writing `~/.claude.json`).
-- **Memory & Skills**: browse `MEMORY.md`, memory entries, and `SKILL.md` files.
+- **Memory & Skills**: browse `MEMORY.md`, memory entries, and `SKILL.md` files. A **✨ 精简优化 (compact & optimize)** button runs a read-only check that reports redundancy and merge candidates with live progress; nothing changes until you confirm (second confirmation), then it applies the approved writes/merges/deletes after taking a full snapshot of memory and Skills (only `.md` files inside those directories are allowed).
 - **Mechanism**: hooks table, heartbeat/active flags with plain-language explanation (an activation flag is only the latest trigger marker, not proof of running/success), docs, validation log.
 
 ### Page closed? The backend keeps running

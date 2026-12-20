@@ -34,14 +34,14 @@
     okCount: 0, failStreak: 0, lastOkTs: null, lastErr: '', dataMode: 'loading',
     bannerSig: '', baseTitle: 'Claude Helm', csMode: 'default',
     chatKey: '', sending: false, pendingText: null, creating: false, newRouter: false, awaitReply: null, runningTask: null,
-    pending: [], recalling: false, outgoing: [],
+    pending: [], recalling: false, outgoing: [], taskKind: 'once', mechHintOpenedThisModal: false,
     sidebarCollapsed: (() => { try { return localStorage.getItem('helm_sidebar_collapsed') === '1'; } catch (e) { return false; } })(),
     chatFont: (() => { try { const v = parseInt(localStorage.getItem('helm_chat_font_size') || '13', 10); return (v >= 11 && v <= 20) ? v : 13; } catch (e) { return 13; } })(),
     composerImages: [], histIdx: -1, histDraft: '',
     inputHistory: (() => { try { const a = JSON.parse(localStorage.getItem('ccview_input_history') || '[]'); return Array.isArray(a) ? a.filter((x) => typeof x === 'string').slice(-200) : []; } catch (e) { return []; } })(),
     memFile: '', memBody: '', ping: {}, routeMsg: '',
     routeMode: 'direct', providers: null, provEditing: null, provMsg: '', injectMsg: '', routerPrefInit: false,
-    memMode: 'memory', skillName: '', skillBody: '', mcpRefreshing: false, mcpMsg: '',
+    memMode: 'memory', skillName: '', skillBody: '', memOpt: null, memOptTimer: null, onboard: null, onboardTimer: null, onboardLastPrereqs: [], mcpRefreshing: false, mcpMsg: '',
     routeModels: { dec: [], exe: [] }, routeModelsLoaded: false, injectBusy: false, openGrp: new Set(), diag: null, skipPerms: null, flash: '',
     ctxMenu: null, contTarget: null, contPrompt: '', contLoading: false, contSource: '', contPref: '', pfModels: [], openWinMenus: new Set(), mcpCatalog: null, mcpCatalogLoading: false, mcpCatalogMsg: '', mcpAdding: '', dirPath: '', dirParent: '', dirDirs: [], dirLoading: false, dirErr: '', dirHome: '', dirDesktop: '', dirTarget: '', newCwd: '', nwModels: [], nwModelsTs: 0, nwModelsLoading: false, nwModelsErr: '', nwModelsSeq: 0, nwProviderName: '', nwProviderBase: '',
     userEmoji: (() => { try { return localStorage.getItem('ccview_user_emoji') || '🧑'; } catch (e) { return '🧑'; } })(),
@@ -1309,18 +1309,36 @@
     const data = state.tasks;
     if (!data) { el.innerHTML = '<div class="empty-line">加载中…</div>'; return; }
     const ts = data.task_state || {};
+    const wdNames = ['日', '一', '二', '三', '四', '五', '六'];
     const custom = (data.custom || []).map((t) => {
+      const kind = t.kind || 'cron';
       const hasS = t.startAt != null && t.startAt !== '' && !isNaN(Number(t.startAt));
       const hasE = t.endAt != null && t.endAt !== '' && !isNaN(Number(t.endAt));
-      const range = (hasS && hasE) ? `${fmtDtShort(t.startAt)} → ${fmtDtShort(t.endAt)}` : '不限日期（持续有效）';
-      const expired = hasE && Date.now() > Number(t.endAt);
+      let kindChip = '', schedLine = '', ruleText = t.cron || '', expired = false;
+      if (kind === 'once') {
+        kindChip = t.lastFiredAt ? '<span class="state-chip running">一次性·已执行</span>' : '<span class="state-chip running">一次性任务</span>';
+        schedLine = (hasS && hasE) ? `一次性窗口：${fmtDtShort(t.startAt)} → ${fmtDtShort(t.endAt)}（窗口内触发一次）` : '一次性（未设时间）';
+        ruleText = '一次性';
+        expired = !t.lastFiredAt && hasE && Date.now() > Number(t.endAt);
+      } else if (kind === 'daily') {
+        kindChip = '<span class="state-chip running">每日任务</span>';
+        schedLine = `每天 ${esc(t.time || '')} 触发`;
+      } else if (kind === 'weekly') {
+        kindChip = '<span class="state-chip running">每周任务</span>';
+        schedLine = `每周${wdNames[Number(t.weekday) || 0] || '?'} ${esc(t.time || '')} 触发`;
+      } else {
+        const range = (hasS && hasE) ? `${fmtDtShort(t.startAt)} → ${fmtDtShort(t.endAt)}` : '不限日期（持续有效）';
+        schedLine = `定时范围：${range}`;
+        expired = hasE && Date.now() > Number(t.endAt);
+      }
+      const mechChip = t.inject_mechanism ? '<span class="state-chip">机制已注入</span>' : '';
       return `<article class="task-card custom" data-ctask="${esc(t.id)}">
         <div class="task-head">
-          <div><b class="mono">${esc(t.cron || '')}</b><span class="task-id">#${esc(t.id || '')}</span><span class="state-chip running">本视图</span>${expired ? '<span class="state-chip">已过期</span>' : ''}</div>
-          <button class="btn-primary" data-run-custom="${esc(t.id)}">立即执行</button>
+          <div><b class="mono">${esc(ruleText)}</b><span class="task-id">#${esc(t.id || '')}</span>${kindChip}${mechChip}${expired ? '<span class="state-chip">已过期</span>' : ''}</div>
+          <span class="task-ops"><button class="btn-ghost sm" type="button" data-edit-custom="${esc(t.id)}" title="编辑任务内容">✎ 编辑</button><button class="btn-ghost sm danger-line" type="button" data-del-custom="${esc(t.id)}" title="删除任务（需二次确认）">删除</button><button class="btn-primary" data-run-custom="${esc(t.id)}">立即执行</button></span>
         </div>
         <div class="task-title">${esc(t.title || '')} <span class="task-id">→ ${esc(t.windowLabel || t.windowSessionId)}${t.window_alive ? '' : '（窗口未运行）'}</span></div>
-        <div class="task-last">定时范围：${esc(range)}</div>
+        <div class="task-last">${schedLine}</div>
         <div class="task-last">上次触发：${t.lastFiredAt ? esc(fmtTime(t.lastFiredAt)) : '未执行'}${t.lastResult ? ` · 结果：${esc(t.lastResult)}${t.lastError ? '（' + esc(t.lastError) + '）' : ''}` : ''}</div>
         <details class="task-prompt"><summary>组合内容</summary><pre>${esc(t.composed || '')}</pre></details>
       </article>`;
@@ -1333,9 +1351,10 @@
       const running = state.runningTask === t.id;
       return `<article class="task-card" data-task="${esc(t.id)}">
         <div class="task-head">
-          <div><b class="mono">${esc(t.cron || '')}</b><span class="task-id">#${esc(t.id || '')}</span>${t.recurring ? '<span class="state-chip running">循环</span>' : ''}</div>
-          <button class="btn-primary" data-run-task="${esc(t.id)}" ${running ? 'disabled' : ''}>${running ? '启动中…' : '立即执行'}</button>
+          <div><b class="mono">${esc(t.cron || '')}</b><span class="task-id">#${esc(t.id || '')}</span><span class="state-chip running task-kind-chip">${esc(t.kind_label || '定时任务')}</span></div>
+          <span class="task-ops"><button class="btn-ghost sm" type="button" data-edit-task="${esc(t.id)}" title="编辑任务标题与内容">✎ 编辑</button><button class="btn-ghost sm danger-line" type="button" data-del-task="${esc(t.id)}" title="删除任务（需二次确认）">删除</button><button class="btn-primary" data-run-task="${esc(t.id)}" ${running ? 'disabled' : ''}>${running ? '启动中…' : '立即执行'}</button></span>
         </div>
+        <div class="task-title">${esc(t.title || '（未命名任务）')}</div>
         <div class="task-last">上次触发：${t.lastFiredAt ? esc(fmtTime(t.lastFiredAt)) : '未记录'}</div>
         <details class="task-prompt"><summary>任务内容</summary><pre>${esc(t.prompt || '')}</pre></details>
         <details class="task-refs-wrap"><summary>机制引用 ${refsN} · 缺失 ${refsMissing}</summary><div class="task-refs">${refs || '<span class="muted">无引用文件</span>'}</div></details>
@@ -1344,21 +1363,26 @@
     const hookChips = (data.hooks || []).map((h) => `<span class="hook-chip ${h.exists ? '' : 'missing'}">${esc(h.name)}</span>`).join('');
     const nAll = (data.tasks || []).length + (data.custom || []).length;
     el.innerHTML = `<div class="ov-head"><div class="ov-title-row"><h2>定时任务 <span class="ov-count">${nAll}</span></h2>
-        <div class="ov-chips">${hookChips}<button class="btn-ghost" id="task-new-daily" title="新建每天固定时刻执行的任务（可选起止日期）">＋ 每日任务</button><button class="btn-ghost" id="task-new-weekly" title="新建每周固定星期与时刻执行的任务（可选起止日期）">＋ 每周任务</button><button class="btn-primary" id="task-new">＋ 新增定时任务</button></div></div></div>
+        <div class="ov-chips">${hookChips}<button class="btn-ghost" id="task-new-daily" title="新建每天固定时间触发的任务">＋ 每日任务</button><button class="btn-ghost" id="task-new-weekly" title="新建每周固定星期与时间触发的任务">＋ 每周任务</button><button class="btn-primary" id="task-new" title="新建一次性定时任务：选开始～结束时间，窗口内触发一次">＋ 新增定时任务</button></div></div></div>
       ${custom ? `<div class="ov-grid task-grid">${custom}</div>` : ''}
       <div class="ov-grid task-grid">${tasks}</div>
       <div class="task-state-row">每日上次运行 <b>${esc(ts.daily_last_run || '—')}</b> · 周评上次运行 <b>${esc(ts.weekly_last_run || '—')}</b></div>`;
   }
 
-  function composeTaskText(title, desc, res) {
+  function composeTaskText(title, desc, res, withMech) {
     const parts = ['【定时任务】' + (String(title || '').trim() || '未命名任务'), '【任务描述】\n' + String(desc || '').trim()];
     if (String(res || '').trim()) parts.push('【可用资源 / 环境】\n' + String(res).trim());
+    if (withMech) {
+      const mt = (state.tasks && state.tasks.mechanism_text) || '';
+      if (mt) parts.push(mt);
+    }
     return parts.join('\n\n');
   }
   function updateTaskPreview() {
     const v = (id) => (document.getElementById(id) || {}).value || '';
     const pre = document.getElementById('ct-preview');
-    if (pre) pre.textContent = composeTaskText(v('ct-title'), v('ct-desc'), v('ct-res'));
+    const chk = document.getElementById('ct-inject-mech');
+    if (pre) pre.textContent = composeTaskText(v('ct-title'), v('ct-desc'), v('ct-res'), !!(chk && chk.checked));
   }
   function _pad2(n) { return String(n).padStart(2, '0'); }
   function dtLocalValue(d) {
@@ -1369,105 +1393,126 @@
     if (isNaN(d.getTime())) return '';
     return d.getFullYear() + '-' + _pad2(d.getMonth() + 1) + '-' + _pad2(d.getDate()) + ' ' + _pad2(d.getHours()) + ':' + _pad2(d.getMinutes());
   }
-  function setCronPickerDefaults(preset) {
+  function setScheduleDefaults(kind) {
     const now = new Date();
-    let start, end, freq = 'hour';
-    if (preset === 'daily') {
-      start = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0, 0);
-      end = new Date(start.getTime() + 30 * 86400 * 1000);
-      freq = 'daily';
-    } else if (preset === 'weekly') {
-      const addDays = ((8 - now.getDay()) % 7) || 7;   // 下一个周一
-      start = new Date(now.getFullYear(), now.getMonth(), now.getDate() + addDays, 9, 0, 0, 0);
-      end = new Date(start.getTime() + 84 * 86400 * 1000);
-      freq = 'weekly';
+    if (kind === 'daily') {
+      const t = document.getElementById('daily-time');
+      if (t) t.value = '09:00';
+    } else if (kind === 'weekly') {
+      const dw = document.getElementById('weekly-dow'); if (dw) dw.value = '1';
+      const wt = document.getElementById('weekly-time'); if (wt) wt.value = '09:00';
     } else {
-      start = new Date(now.getTime() + 5 * 60000);
-      start.setSeconds(0, 0);
-      if (start.getMinutes() % 5) start.setMinutes(start.getMinutes() + (5 - (start.getMinutes() % 5)));
-      end = new Date(start.getTime() + 24 * 3600 * 1000);
+      const s = new Date(now.getTime() + 5 * 60000);
+      s.setSeconds(0, 0);
+      if (s.getMinutes() % 5) s.setMinutes(s.getMinutes() + (5 - (s.getMinutes() % 5)));
+      const e = new Date(s.getTime() + 24 * 3600 * 1000);
+      const ss = document.getElementById('once-start'); if (ss) ss.value = dtLocalValue(s);
+      const ee = document.getElementById('once-end'); if (ee) ee.value = dtLocalValue(e);
     }
-    const sv = document.getElementById('cron-start');
-    const ev = document.getElementById('cron-end');
-    const fv = document.getElementById('cron-freq');
-    if (sv) sv.value = dtLocalValue(start);
-    if (ev) ev.value = dtLocalValue(end);
-    if (fv) fv.value = freq;
+  }
+  function scheduleFromModal() {
+    const kind = state.taskKind || 'once';
+    if (kind === 'once') {
+      const sv = (document.getElementById('once-start') || {}).value || '';
+      const ev = (document.getElementById('once-end') || {}).value || '';
+      const sd = sv ? new Date(sv) : null;
+      const ed = ev ? new Date(ev) : null;
+      if (!sd || !ed || isNaN(sd.getTime()) || isNaN(ed.getTime())) {
+        return { kind, error: '请选择开始和结束的日期时间', summary: '' };
+      }
+      const startAt = sd.getTime(), endAt = ed.getTime();
+      if (endAt <= startAt) return { kind, error: '结束时间必须晚于开始时间', startAt, endAt, summary: '' };
+      return { kind, startAt, endAt, error: '', summary: `一次性触发：${fmtDtShort(startAt)} → ${fmtDtShort(endAt)}（窗口内触发一次）` };
+    }
+    if (kind === 'daily') {
+      const tv = (document.getElementById('daily-time') || {}).value || '';
+      const hm = /^(\d{1,2}):(\d{2})$/.exec(tv);
+      if (!hm) return { kind, error: '请选择每天触发时间', summary: '' };
+      const hh = Number(hm[1]), mi = Number(hm[2]);
+      return { kind, time: `${_pad2(hh)}:${_pad2(mi)}`, cron: `${mi} ${hh} * * *`, error: '',
+               summary: `每天 ${_pad2(hh)}:${_pad2(mi)} 触发（cron: ${mi} ${hh} * * *）` };
+    }
+    const dowSel = document.getElementById('weekly-dow');
+    const dow = dowSel && dowSel.value !== '' ? Number(dowSel.value) : 1;
+    const tv = (document.getElementById('weekly-time') || {}).value || '';
+    const hm = /^(\d{1,2}):(\d{2})$/.exec(tv);
+    if (!hm) return { kind: 'weekly', error: '请选择每周触发时间', summary: '' };
+    const hh = Number(hm[1]), mi = Number(hm[2]);
+    const wd = ['日', '一', '二', '三', '四', '五', '六'][dow] || '?';
+    return { kind: 'weekly', weekday: dow, time: `${_pad2(hh)}:${_pad2(mi)}`, cron: `${mi} ${hh} * * ${dow}`, error: '',
+             summary: `每周${wd} ${_pad2(hh)}:${_pad2(mi)} 触发（cron: ${mi} ${hh} * * ${dow}）` };
+  }
+  function updateScheduleSummary() {
+    const r = scheduleFromModal();
+    const code = document.getElementById('cron-result');
+    const hint = document.getElementById('cron-hint');
+    if (code) code.textContent = r.error ? '—' : (r.cron || '一次性');
+    if (hint) {
+      hint.textContent = r.error ? r.error : (r.summary || '');
+      hint.style.color = r.error ? 'var(--err)' : '';
+    }
   }
   function openTaskModal(preset) {
     const m = document.getElementById('task-modal');
     if (!m) return;
+    const kind = preset === 'daily' ? 'daily' : preset === 'weekly' ? 'weekly' : 'once';
+    state.taskKind = kind;
+    state.mechHintOpenedThisModal = false;
     const ttl = document.getElementById('task-modal-title');
-    if (ttl) ttl.textContent = preset === 'daily' ? '新增每日任务' : preset === 'weekly' ? '新增每周任务' : '新增定时任务';
+    if (ttl) ttl.textContent = kind === 'daily' ? '新增每日任务' : kind === 'weekly' ? '新增每周任务' : '新增定时任务（一次性）';
+    ['sched-once', 'sched-daily', 'sched-weekly'].forEach((id) => { const e = document.getElementById(id); if (e) e.classList.add('hidden'); });
+    const cur = document.getElementById('sched-' + kind);
+    if (cur) cur.classList.remove('hidden');
     const sel = document.getElementById('ct-window');
     const wins = state.windows.filter((w) => w.kind !== 'background' && w.sessionId);
     if (sel) {
       sel.innerHTML = '<option value="">选择执行窗口（必选）</option>' + wins.map((w) => `<option value="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}">${esc(w.label)} · ${esc((w.responsibility || '').slice(0, 36))}</option>`).join('');
     }
     ['ct-title', 'ct-desc', 'ct-res'].forEach((id) => { const e = document.getElementById(id); if (e) e.value = ''; });
-    const cpk = document.getElementById('cron-picker'); if (cpk) cpk.classList.remove('hidden');
-    setCronPickerDefaults(preset || '');
-    updateCronPicker();
+    const chk = document.getElementById('ct-inject-mech');
+    if (chk) chk.checked = true;
+    setScheduleDefaults(kind);
+    updateScheduleSummary();
     updateTaskPreview();
     m.classList.remove('hidden');
   }
   function closeTaskModal() { const m = document.getElementById('task-modal'); if (m) m.classList.add('hidden'); }
-  function cronFromPicker() {
-    const sv = (document.getElementById('cron-start') || {}).value || '';
-    const ev = (document.getElementById('cron-end') || {}).value || '';
-    const freq = (document.getElementById('cron-freq') || {}).value || 'hour';
-    const sd = sv ? new Date(sv) : null;
-    const ed = ev ? new Date(ev) : null;
-    if (!sd || !ed || isNaN(sd.getTime()) || isNaN(ed.getTime())) {
-      return { cron: '', hint: '', error: '请选择开始和结束的日期与时间', startAt: null, endAt: null, freqLabel: '', summary: '', freqKind: freq };
-    }
-    const startAt = sd.getTime(), endAt = ed.getTime();
-    if (endAt <= startAt) {
-      return { cron: '', hint: '', error: '结束时间必须晚于开始时间', startAt, endAt, freqLabel: '', summary: '', freqKind: freq };
-    }
-    const sh = sd.getHours(), sm = sd.getMinutes();
-    let cron = '', freqLabel = '';
-    if (freq === 'weekly') {
-      const dow = sd.getDay();   // 0=周日 … 6=周六
-      cron = sm + ' ' + sh + ' * * ' + dow;
-      freqLabel = '每周' + ['日', '一', '二', '三', '四', '五', '六'][dow] + ' ' + _pad2(sh) + ':' + _pad2(sm) + ' 执行';
-    } else if (freq === 'daily') {
-      cron = sm + ' ' + sh + ' * * *';
-      freqLabel = '每天 ' + _pad2(sh) + ':' + _pad2(sm) + ' 执行';
-    } else if (freq === 'hour') {
-      cron = sm + ' * * * *';
-      freqLabel = '每小时第 ' + _pad2(sm) + ' 分执行';
-    } else {
-      // 步长频率从「开始时间的分钟」起算（如 09:37 起每 15 分钟 → :07/:22/:37/:52）
-      const step = parseInt(freq, 10) || 15;
-      const mins = [];
-      for (let m = sm; m < 60; m += step) mins.push(m);
-      mins.sort((a, b) => a - b);
-      cron = mins.join(',') + ' * * * *';
-      freqLabel = '每 ' + step + ' 分钟执行（分钟：' + mins.map(_pad2).join(',') + '，自开始分钟起算）';
-    }
-    const range = fmtDtShort(startAt) + ' → ' + fmtDtShort(endAt);
-    return { cron, hint: range + ' · ' + freqLabel, error: '', startAt, endAt, freqLabel, summary: range + ' · ' + freqLabel, freqKind: freq };
+  function openMechHint() {
+    const m = document.getElementById('mech-hint-modal');
+    if (!m) return;
+    const full = document.getElementById('mech-hint-full');
+    if (full) full.textContent = (state.tasks && state.tasks.mechanism_text) || '';
+    const never = document.getElementById('mech-hint-never');
+    if (never) never.checked = false;
+    m.classList.remove('hidden');
   }
-  function updateCronPicker() {
-    const r = cronFromPicker();
-    const code = document.getElementById('cron-result');
-    const hint = document.getElementById('cron-hint');
-    const inp = document.getElementById('ct-cron');
-    if (code) code.textContent = r.cron || '—';
-    if (hint) hint.textContent = r.error ? '（' + r.error + '）' : (r.hint ? '（' + r.hint + '）' : '');
-    if (inp) inp.value = r.error ? '' : (r.summary || '');
+  function closeMechHint() {
+    const m = document.getElementById('mech-hint-modal');
+    const never = document.getElementById('mech-hint-never');
+    if (never && never.checked) { try { localStorage.setItem('helm_mech_inject_hint_dismissed', '1'); } catch (e) {} }
+    if (m) m.classList.add('hidden');
+  }
+  function maybeShowMechHint() {
+    try { if (localStorage.getItem('helm_mech_inject_hint_dismissed') === '1') return; } catch (e) {}
+    if (state.mechHintOpenedThisModal) return;
+    state.mechHintOpenedThisModal = true;
+    openMechHint();
   }
   async function saveCustomTask() {
     const val = (id) => (document.getElementById(id) || {}).value || '';
     const winSel = document.getElementById('ct-window');
     const winOpt = winSel && winSel.options ? winSel.options[winSel.selectedIndex] : null;
-    const cr = cronFromPicker();
-    const payload = { title: val('ct-title').trim(), cron: cr.cron, startAt: cr.startAt, endAt: cr.endAt,
+    const sr = scheduleFromModal();
+    const chk = document.getElementById('ct-inject-mech');
+    const payload = { kind: sr.kind, title: val('ct-title').trim(),
       description: val('ct-desc').trim(), resources: val('ct-res').trim(),
+      inject_mechanism: !!(chk && chk.checked),
       windowSessionId: val('ct-window'), windowPid: winOpt && winOpt.dataset ? (winOpt.dataset.pid || '') : '' };
+    if (sr.kind === 'once') { payload.startAt = sr.startAt; payload.endAt = sr.endAt; }
+    else if (sr.kind === 'daily') { payload.time = sr.time; }
+    else if (sr.kind === 'weekly') { payload.time = sr.time; payload.weekday = sr.weekday; }
     if (!payload.windowSessionId) { alert('必须选择一个执行窗口'); return; }
-    if (cr.error || !payload.cron) { alert(cr.error || '请选择定时时间范围'); return; }
+    if (sr.error) { alert(sr.error); return; }
     if (!payload.description) { alert('请填写定时任务描述'); return; }
     const res = await postJson('/api/tasks/custom/create', payload);
     if (!res.ok) { alert(res.error || '保存失败'); return; }
@@ -1481,6 +1526,67 @@
     const res = await postJson('/api/tasks/custom/run', { id });
     if (!res.ok) alert('发送失败：' + (res.error || ''));
     else alert('已发送到窗口');
+    await fetchTasks();
+    if (state.tab === 'tasks') renderTasks();
+  }
+  function openTaskEdit(kind, id) {
+    const data = state.tasks || {};
+    const obj = kind === 'custom' ? (data.custom || []).find((x) => x.id === id) : (data.tasks || []).find((x) => x.id === id);
+    if (!obj) { alert('任务不存在，请先刷新任务列表'); return; }
+    const m = document.getElementById('task-edit-modal');
+    if (!m) return;
+    document.getElementById('te-id').value = id;
+    document.getElementById('te-kind').value = kind;
+    const show = (id2, on) => { const el = document.getElementById(id2); if (el) el.classList.toggle('hidden', !on); };
+    if (kind === 'custom') {
+      document.getElementById('te-title').textContent = '编辑本视图定时任务';
+      document.getElementById('te-text-label').textContent = '任务描述（可编辑）';
+      document.getElementById('te-text').value = obj.description || '';
+      document.getElementById('te-ctitle').value = obj.title || '';
+      document.getElementById('te-res').value = obj.resources || '';
+      const ck = document.getElementById('te-inject'); if (ck) ck.checked = !!obj.inject_mechanism;
+      document.getElementById('te-note').textContent = '保存后立即生效：下次到点触发 / 点「立即执行」都会使用新内容；调度时间不变。';
+      show('te-ctitle-wrap', true); show('te-res-wrap', true); show('te-inject-wrap', true);
+    } else {
+      document.getElementById('te-title').textContent = '编辑原生定时任务';
+      document.getElementById('te-text-label').textContent = '任务内容（prompt，可编辑）';
+      document.getElementById('te-text').value = obj.prompt || '';
+      document.getElementById('te-ctitle').value = obj.title || '';
+      document.getElementById('te-note').textContent = '保存会写入任务名（Claude Helm 显示）与 ~/.claude/scheduled_tasks.json 的 prompt（写前自动快照备份）；调度时间（cron）不变。';
+      show('te-ctitle-wrap', true); show('te-res-wrap', false); show('te-inject-wrap', false);
+    }
+    m.classList.remove('hidden');
+    setTimeout(() => { try { document.getElementById('te-text').focus(); } catch (e) {} }, 30);
+  }
+  function closeTaskEdit() { const m = document.getElementById('task-edit-modal'); if (m) m.classList.add('hidden'); }
+  async function saveTaskEdit() {
+    const kind = document.getElementById('te-kind').value;
+    const id = document.getElementById('te-id').value;
+    const text = (document.getElementById('te-text').value || '').trim();
+    if (!text) { alert('任务内容不能为空'); return; }
+    let payload;
+    if (kind === 'custom') {
+      payload = { id, title: (document.getElementById('te-ctitle').value || '').trim(), description: text,
+                  resources: (document.getElementById('te-res').value || '').trim(),
+                  inject_mechanism: !!document.getElementById('te-inject').checked };
+    } else {
+      payload = { id, title: (document.getElementById('te-ctitle').value || '').trim(), prompt: document.getElementById('te-text').value };
+    }
+    const res = await postJson(kind === 'custom' ? '/api/tasks/custom/update' : '/api/tasks/update', payload);
+    if (!res.ok) { alert(res.error || '保存失败'); return; }
+    closeTaskEdit();
+    await fetchTasks();
+    if (state.tab === 'tasks') renderTasks();
+  }
+  async function deleteTask(kind, id) {
+    const data = state.tasks || {};
+    const obj = kind === 'custom' ? (data.custom || []).find((x) => x.id === id) : (data.tasks || []).find((x) => x.id === id);
+    if (!obj) { alert('任务不存在，请先刷新任务列表'); return; }
+    const name = kind === 'custom' ? (obj.title || id) : ((obj.cron || '') + ' #' + id);
+    const extra = kind === 'custom' ? '删除后本视图将不再调度该任务。' : '删除后将写入 ~/.claude/scheduled_tasks.json（写前自动快照），Claude Code 不再触发该任务。';
+    if (!confirm('是否确定删除定时任务「' + name + '」？\n' + extra)) return;
+    const res = await postJson(kind === 'custom' ? '/api/tasks/custom/delete' : '/api/tasks/delete', { id });
+    if (!res.ok) { alert(res.error || '删除失败'); return; }
     await fetchTasks();
     if (state.tab === 'tasks') renderTasks();
   }
@@ -1595,7 +1701,7 @@
       const list = skills.map((it) => `<div class="mem-item ${cur === it.dir ? 'active' : ''}" data-skill="${esc(it.dir)}">
           <div class="mem-name">${esc(it.name)}<span class="mem-meta">${fmtAgo(it.mtime)}</span></div>
           <div class="mem-desc">${esc(it.description || it.preview || '')}</div></div>`).join('') || '<div class="side-empty">没有 Skills</div>';
-      el.innerHTML = `<div class="ov-head"><div class="ov-title-row"><h2>记忆与 Skills</h2></div></div>${tabs}
+      el.innerHTML = `<div class="ov-head"><div class="ov-title-row"><h2>记忆与 Skills</h2><div class="ov-chips"><span class="opt-flag">优化</span><button type="button" class="btn-primary sm" id="mem-opt-btn" title="自动检查记忆与 Skills 的冗余 / 可融合项，先出建议、确认后才修改">✨ 精简优化</button></div></div></div>${tabs}
         <div class="mem-grid">
           <div class="mem-list">${list}</div>
           <div class="mem-viewer"><pre id="mem-body">${esc(state.skillBody || '选择左侧 Skill 查看')}</pre></div>
@@ -1611,7 +1717,7 @@
         <div class="mem-name">${esc(it.name)}${it.type ? `<span class="mem-type">${esc(it.type)}</span>` : ''}<span class="mem-meta">${fmtAgo(it.mtime)}</span></div>
         <div class="mem-desc">${esc(it.description || it.preview || '').slice(0, 90)}</div>
       </div>`).join('');
-    el.innerHTML = `<div class="ov-head"><div class="ov-title-row"><h2>记忆与 Skills</h2></div></div>${tabs}
+    el.innerHTML = `<div class="ov-head"><div class="ov-title-row"><h2>记忆与 Skills</h2><div class="ov-chips"><span class="opt-flag">优化</span><button type="button" class="btn-primary sm" id="mem-opt-btn" title="自动检查记忆与 Skills 的冗余 / 可融合项，先出建议、确认后才修改">✨ 精简优化</button></div></div></div>${tabs}
       <div class="mem-grid">
         <div class="mem-list">${list}</div>
         <div class="mem-viewer"><pre id="mem-body">${esc(body || '选择左侧条目')}</pre></div>
@@ -1637,6 +1743,230 @@
       state.memBody = d.content || (d.error ? '读取失败：' + d.error : '');
     }
     renderMemory();
+  }
+
+  /* 首次使用初始化 */
+  async function checkOnboarding() {
+    try {
+      const r = await fetch('/api/onboarding/status');
+      if (!r.ok) return;
+      const d = await r.json();
+      state.onboard = d;
+      if (d.needs_onboarding) openOnboarding('setup');
+    } catch (e) {}
+  }
+  function _obShowPhase(id) {
+    ['ob-setup', 'ob-progress', 'ob-provider', 'ob-done'].forEach((x) => {
+      const el = document.getElementById(x);
+      if (el) el.classList.toggle('hidden', x !== id);
+    });
+  }
+  function openOnboarding(phase) {
+    const root = document.getElementById('onboarding');
+    if (!root) return;
+    root.classList.remove('hidden');
+    if (phase === 'provider') { _obShowPhase('ob-provider'); return; }
+    if (phase === 'progress') { _obShowPhase('ob-progress'); return; }
+    _obShowPhase('ob-setup');
+    const d = state.onboard || {};
+    const box = document.getElementById('ob-prereq-box');
+    if (box) {
+      const list = (d.prereqs || []).map((p) => {
+        if (p.installed) return `<label class="ob-pre installed"><span>✓ ${esc(p.name)}</span><span class="ob-pre-ver">${esc(p.version || '已安装')}</span></label>`;
+        return `<label class="ob-pre"><input type="checkbox" data-ob-pre="${esc(p.id)}" checked><span>${esc(p.name)}</span><span class="ob-pre-ver">未安装${d.brew ? ' · 可用 Homebrew 安装' : ' · 需手动安装'}</span></label>`;
+      }).join('');
+      box.innerHTML = '<div class="ob-pre-title">前置组件（可选，勾选后一并安装）</div>' + (list || '<div class="muted">无需前置组件</div>');
+    }
+  }
+  function closeOnboarding() {
+    const root = document.getElementById('onboarding');
+    if (root) root.classList.add('hidden');
+    if (state.onboardTimer) { clearTimeout(state.onboardTimer); state.onboardTimer = null; }
+  }
+  function obRenderProgress(j) {
+    const bar = document.getElementById('ob-bar-fill');
+    const pct = document.getElementById('ob-pct');
+    const st = document.getElementById('ob-step-text');
+    const logs = document.getElementById('ob-logs');
+    if (bar) bar.style.width = Math.max(0, Math.min(100, Number(j.progress || 0))) + '%';
+    if (pct) pct.textContent = Number(j.progress || 0) + '%';
+    if (st) st.textContent = j.step || j.error || '处理中…';
+    if (logs) logs.innerHTML = (j.logs || []).slice(-10).map((x) => `<div class="ob-log">${esc(x)}</div>`).join('') || '<div class="ob-log">准备中…</div>';
+  }
+  async function startOnboarding() {
+    const pre = Array.from(document.querySelectorAll('[data-ob-pre]:checked')).map((x) => x.dataset.obPre);
+    state.onboardLastPrereqs = pre;
+    _obShowPhase('ob-progress');
+    const errEl = document.getElementById('ob-prog-err');
+    if (errEl) errEl.classList.add('hidden');
+    ['ob-retry', 'ob-skip2'].forEach((id) => { const e = document.getElementById(id); if (e) e.classList.add('hidden'); });
+    obRenderProgress({ progress: 2, step: '正在启动初始化…', logs: ['正在启动初始化…'] });
+    let res;
+    try { res = await postJson('/api/onboarding/start', { prereqs: pre }); }
+    catch (e) { res = { ok: false, error: (e && e.message) || '启动失败' }; }
+    if (!res || !res.ok) {
+      if (errEl) { errEl.textContent = (res && res.error) || '启动失败'; errEl.classList.remove('hidden'); }
+      return;
+    }
+    pollOnboarding();
+  }
+  function pollOnboarding() {
+    if (state.onboardTimer) { clearTimeout(state.onboardTimer); state.onboardTimer = null; }
+    const tick = async () => {
+      let d;
+      try {
+        const r = await fetch('/api/onboarding/status');
+        d = await r.json();
+      } catch (e) {
+        state.onboardTimer = setTimeout(tick, 1000);
+        return;
+      }
+      state.onboard = d;
+      const j = d.job || {};
+      obRenderProgress(j);
+      if (j.status === 'running') { state.onboardTimer = setTimeout(tick, 800); return; }
+      state.onboardTimer = null;
+      if (j.status === 'done') { openOnboarding('provider'); return; }
+      if (j.status === 'error') {
+        const errEl = document.getElementById('ob-prog-err');
+        if (errEl) { errEl.textContent = '初始化未完成：' + (j.error || '未知错误'); errEl.classList.remove('hidden'); }
+        const rt = document.getElementById('ob-retry'); if (rt) rt.classList.remove('hidden');
+        const sk = document.getElementById('ob-skip2'); if (sk) sk.classList.remove('hidden');
+      }
+    };
+    state.onboardTimer = setTimeout(tick, 400);
+  }
+  async function saveOnboardingProvider() {
+    const v = (id) => (document.getElementById(id) || {}).value || '';
+    const errEl = document.getElementById('ob-prov-err');
+    const showErr = (m) => { if (errEl) { errEl.textContent = m; errEl.classList.remove('hidden'); } };
+    if (errEl) errEl.classList.add('hidden');
+    const name = v('ob-pname').trim() || '自定义供应商';
+    const base_url = v('ob-pbase').trim();
+    const api_key = v('ob-pkey').trim();
+    const model = v('ob-pmodel').trim();
+    if (!base_url) { showErr('请填写请求地址（Base URL）'); return; }
+    if (!api_key) { showErr('请填写 API Key'); return; }
+    let r1;
+    try { r1 = await postJson('/api/providers/save', { name, base_url, api_key, model }); }
+    catch (e) { r1 = { ok: false, error: e.message }; }
+    if (!r1 || !r1.ok) { showErr((r1 && r1.error) || '保存供应商失败'); return; }
+    let r2;
+    try { r2 = await postJson('/api/providers/use', { id: r1.id }); }
+    catch (e) { r2 = { ok: false, error: e.message }; }
+    if (!r2 || !r2.ok) { showErr((r2 && r2.error) || '应用供应商失败'); return; }
+    _obShowPhase('ob-done');
+    setTimeout(async () => {
+      closeOnboarding();
+      state.diag = null;
+      await refreshAll();
+      fetchRoute();
+    }, 600);
+  }
+
+  /* 记忆与 Skills 精简优化 */
+  function openMemOptModal() {
+    const m = document.getElementById('mem-opt-modal');
+    if (m) m.classList.remove('hidden');
+    renderMemOptModal();
+  }
+  function closeMemOptModal() {
+    const m = document.getElementById('mem-opt-modal');
+    if (m) m.classList.add('hidden');
+  }
+  async function startMemoryOptimize() {
+    if (state.memOpt && state.memOpt.status === 'running') { openMemOptModal(); pollMemoryOptimize(); return; }
+    openMemOptModal();
+    state.memOpt = { status: 'running', logs: ['正在启动优化…'], elapsed: 0, started: Date.now() / 1000 };
+    renderMemOptModal();
+    let res;
+    try { res = await postJson('/api/memory/optimize/start', {}); }
+    catch (e) { res = { ok: false, error: e && e.message }; }
+    if (!res || !res.ok) {
+      state.memOpt = { status: 'error', error: (res && res.error) || '启动失败', logs: [] };
+      renderMemOptModal();
+      return;
+    }
+    pollMemoryOptimize();
+  }
+  function pollMemoryOptimize() {
+    if (state.memOptTimer) { clearTimeout(state.memOptTimer); state.memOptTimer = null; }
+    const tick = async () => {
+      let d;
+      try {
+        const r = await fetch('/api/memory/optimize/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+        d = await r.json();
+      } catch (e) {
+        state.memOpt = { status: 'error', error: '读取进度失败：' + (e && e.message), logs: [] };
+        renderMemOptModal();
+        return;
+      }
+      state.memOpt = d;
+      renderMemOptModal();
+      if (d && d.status === 'running') {
+        state.memOptTimer = setTimeout(tick, 1200);
+      } else {
+        state.memOptTimer = null;
+      }
+    };
+    state.memOptTimer = setTimeout(tick, 300);
+  }
+  async function cancelMemoryOptimize() {
+    if (state.memOptTimer) { clearTimeout(state.memOptTimer); state.memOptTimer = null; }
+    try { await postJson('/api/memory/optimize/cancel', {}); } catch (e) {}
+    try {
+      const r = await fetch('/api/memory/optimize/status', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      state.memOpt = await r.json();
+    } catch (e) { state.memOpt = { status: 'cancelled', logs: [] }; }
+    renderMemOptModal();
+  }
+  async function applyMemoryOptimize() {
+    const id = state.memOpt && state.memOpt.id;
+    if (!confirm('是否确定应用优化？\n将按以上建议修改 / 合并 / 删除记忆与 Skills 文件；修改前会自动快照备份，可回滚。')) return;
+    let res;
+    try { res = await postJson('/api/memory/optimize/apply', { job_id: id }); }
+    catch (e) { res = { ok: false, error: e && e.message }; }
+    if (!res || !res.ok) { alert((res && res.error) || '应用失败'); return; }
+    if (state.memOpt) state.memOpt.applied = res;
+    renderMemOptModal();
+    state.memory = null;
+    await fetchMemory();
+    if (state.tab === 'memory') renderMemory();
+  }
+  function renderMemOptModal() {
+    const body = document.getElementById('mem-opt-body');
+    if (!body) return;
+    const j = state.memOpt || {};
+    if (!j.status) { body.innerHTML = '<div class="empty-line">准备中…</div>'; return; }
+    if (j.status === 'running') {
+      const logs = (j.logs || []).slice(-8).map((x) => `<div class="mem-opt-log">${esc(x)}</div>`).join('') || '<div class="mem-opt-log">等待分析…</div>';
+      const secs = j.elapsed != null ? Number(j.elapsed).toFixed(0) : Math.max(0, Math.round(Date.now() / 1000 - (j.started || Date.now() / 1000)));
+      body.innerHTML = `<div class="mem-opt-running"><span class="ev-spin"></span><b>正在分析记忆与 Skills 的冗余与可融合项…</b><span class="mem-opt-elapsed">已用 ${secs}s · 步骤 ${Number(j.done || 0)}</span></div>
+        <div class="mem-opt-logs">${logs}</div>
+        <div class="pf-actions"><button type="button" class="btn-ghost" id="mem-opt-cancel">取消</button></div>`;
+      return;
+    }
+    if (j.status === 'error' || j.status === 'cancelled') {
+      body.innerHTML = `<div class="mem-opt-err">${j.status === 'cancelled' ? '已取消优化。' : '优化未完成：' + esc(j.error || '未知错误')}</div>
+        ${j.raw ? `<pre class="mem-opt-raw">${esc(j.raw)}</pre>` : ''}
+        <div class="pf-actions"><button type="button" class="btn-ghost" id="mem-opt-close2">关闭</button></div>`;
+      return;
+    }
+    const plan = j.result || {};
+    const sugg = plan.suggestions || [];
+    const ops = plan.operations || [];
+    const applied = j.applied;
+    const sHtml = sugg.map((sg) => `<li class="mem-opt-sugg"><span class="mem-opt-type">${esc(sg.type || 'suggest')}</span>${esc((sg.targets || []).join('、'))}<div class="mem-opt-reason">${esc(sg.reason || '')}</div>${sg.proposal ? `<div class="mem-opt-prop">${esc(sg.proposal)}</div>` : ''}</li>`).join('')
+      || '<li class="mem-opt-sugg muted">未发现明显冗余或可融合项</li>';
+    const opsHtml = ops.map((o) => `<div class="mem-opt-op"><b>${esc(o.op)}</b> <span>${esc(o.path)}</span></div>`).join('') || '<div class="muted">无（仅建议，不修改任何文件）</div>';
+    const doneBlock = applied ? `<div class="mem-opt-applied">已应用 ${Number(applied.applied || 0)} 处修改${applied.backup ? ' · 快照：' + esc(applied.backup) : ''}${applied.failed && applied.failed.length ? ' · 失败：' + esc(applied.failed.join('；')) : ''}</div>` : '';
+    const actions = (j.status === 'applied' || applied)
+      ? '<div class="pf-actions"><button type="button" class="btn-ghost" id="mem-opt-done">完成</button></div>'
+      : `<div class="pf-actions">${ops.length ? '<button type="button" class="btn-primary" id="mem-opt-apply">确认应用优化</button>' : ''}<button type="button" class="btn-ghost" id="mem-opt-close2">关闭</button></div>`;
+    body.innerHTML = `<div class="mem-opt-sum">${esc(plan.summary || '分析完成')}</div>
+      <div class="pf-sub">优化建议（${sugg.length}）</div><ul class="mem-opt-list">${sHtml}</ul>
+      <div class="pf-sub">将修改的内容（${ops.length}）</div><div class="mem-opt-ops">${opsHtml}</div>
+      ${doneBlock}${actions}`;
   }
 
   /* ---------- mech tab ---------- */
@@ -2797,6 +3127,11 @@
       if (lm) { fetchRouteModels(lm.dataset.layerModels, true); return; }
       const mm = e.target.closest('[data-memmode]');
       if (mm) { state.memMode = mm.dataset.memmode; renderMemory(); return; }
+      if (e.target.closest('#mem-opt-btn')) { startMemoryOptimize(); return; }
+      if (e.target.closest('#mem-opt-close') || e.target === document.getElementById('mem-opt-modal')) { closeMemOptModal(); return; }
+      if (e.target.closest('#mem-opt-close2') || e.target.closest('#mem-opt-done')) { closeMemOptModal(); return; }
+      if (e.target.closest('#mem-opt-cancel')) { cancelMemoryOptimize(); return; }
+      if (e.target.closest('#mem-opt-apply')) { applyMemoryOptimize(); return; }
       const sk = e.target.closest('[data-skill]');
       if (sk) { openSkill(sk.dataset.skill); return; }
       if (e.target.closest('#task-new-daily')) { openTaskModal('daily'); return; }
@@ -2804,6 +3139,16 @@
       if (e.target.closest('#task-new')) { openTaskModal(); return; }
       if (e.target.closest('#task-modal-close') || e.target.closest('#ct-cancel') || e.target === document.getElementById('task-modal')) { closeTaskModal(); return; }
       if (e.target.closest('#ct-save')) { saveCustomTask(); return; }
+      if (e.target.closest('#te-close') || e.target.closest('#te-cancel') || e.target === document.getElementById('task-edit-modal')) { closeTaskEdit(); return; }
+      if (e.target.closest('#te-save')) { saveTaskEdit(); return; }
+      const etk = e.target.closest('[data-edit-task]');
+      if (etk) { openTaskEdit('native', etk.dataset.editTask); return; }
+      const eck = e.target.closest('[data-edit-custom]');
+      if (eck) { openTaskEdit('custom', eck.dataset.editCustom); return; }
+      const dtk = e.target.closest('[data-del-task]');
+      if (dtk) { deleteTask('native', dtk.dataset.delTask); return; }
+      const dck = e.target.closest('[data-del-custom]');
+      if (dck) { deleteTask('custom', dck.dataset.delCustom); return; }
       const rct = e.target.closest('[data-run-custom]');
       if (rct) { runCustomTask(rct.dataset.runCustom); return; }
       if (e.target.closest('#mcp-new')) { openMcpModal(); return; }
@@ -3063,22 +3408,21 @@
     if (scb) scb.addEventListener('click', () => { setTab('contact'); try { history.replaceState(null, '', '#/contact'); } catch (e) {} });
     const tsw = document.getElementById('theme-switch');
     if (tsw) tsw.addEventListener('click', (e) => { const b = e.target.closest('button[data-theme]'); if (b) applyTheme(b.dataset.theme); });
-    const openCronStart = () => {
-      const pk = document.getElementById('cron-picker');
-      if (pk) pk.classList.remove('hidden');
-      const st = document.getElementById('cron-start');
-      if (st) { try { st.focus(); if (typeof st.showPicker === 'function') st.showPicker(); } catch (e) {} }
-      updateCronPicker();
-    };
-    const cpb = document.getElementById('ct-cron-pick');
-    if (cpb) cpb.addEventListener('click', openCronStart);
-    const ctc = document.getElementById('ct-cron');
-    if (ctc) ctc.addEventListener('click', openCronStart);
-    ['cron-start', 'cron-end', 'cron-freq'].forEach((id) => {
+    ['once-start', 'once-end', 'daily-time', 'weekly-time', 'weekly-dow'].forEach((id) => {
       const el = document.getElementById(id);
-      if (el) el.addEventListener('input', updateCronPicker);
-      if (el) el.addEventListener('change', updateCronPicker);
+      if (el) el.addEventListener('input', updateScheduleSummary);
+      if (el) el.addEventListener('change', updateScheduleSummary);
     });
+    const mechChk = document.getElementById('ct-inject-mech');
+    if (mechChk) mechChk.addEventListener('change', () => { maybeShowMechHint(); updateTaskPreview(); });
+    const mechInfo = document.getElementById('ct-mech-info');
+    if (mechInfo) mechInfo.addEventListener('click', (e) => { e.preventDefault(); state.mechHintOpenedThisModal = true; openMechHint(); });
+    const mhOk = document.getElementById('mech-hint-ok');
+    if (mhOk) mhOk.addEventListener('click', closeMechHint);
+    const mhClose = document.getElementById('mech-hint-close');
+    if (mhClose) mhClose.addEventListener('click', closeMechHint);
+    const mhModal = document.getElementById('mech-hint-modal');
+    if (mhModal) mhModal.addEventListener('click', (e) => { if (e.target === mhModal) closeMechHint(); });
     applyChatFont(state.chatFont, false);
     applySidebarCollapsed(state.sidebarCollapsed, false);
     const sbt = document.getElementById('sidebar-toggle');
@@ -3099,9 +3443,22 @@
     });
     window.addEventListener('resize', () => { try { renderChatRuler(); } catch (e) {} });
     if (els.events) els.events.addEventListener('toggle', () => { try { renderChatRuler(); } catch (e) {} }, true);
+    const obStart = document.getElementById('ob-start');
+    if (obStart) obStart.addEventListener('click', startOnboarding);
+    const obSkip = document.getElementById('ob-skip');
+    if (obSkip) obSkip.addEventListener('click', closeOnboarding);
+    const obRetry = document.getElementById('ob-retry');
+    if (obRetry) obRetry.addEventListener('click', startOnboarding);
+    const obSkip2 = document.getElementById('ob-skip2');
+    if (obSkip2) obSkip2.addEventListener('click', closeOnboarding);
+    const obPsave = document.getElementById('ob-psave');
+    if (obPsave) obPsave.addEventListener('click', saveOnboardingProvider);
+    const obPskip = document.getElementById('ob-pskip');
+    if (obPskip) obPskip.addEventListener('click', closeOnboarding);
     setSide('windows');
     state.tab = 'overview';
     await Promise.all([refreshAll(), fetchRoute(), fetchCsMode()]);
+    await checkOnboarding();
     if (location.hash) parseHash(); else setTab('overview');
     setInterval(() => { if (!document.hidden) refreshAll(); }, 2000);
   }

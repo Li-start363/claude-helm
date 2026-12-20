@@ -8,6 +8,42 @@
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body data-theme="white">
+<div id="onboarding" class="ob-overlay hidden">
+  <div class="ob-card">
+    <div class="ob-brand"><div class="logo">◈</div><div><b>欢迎使用 Claude Helm</b><span>首次使用 · 初始化</span></div></div>
+    <div id="ob-setup" class="ob-phase">
+      <p class="ob-lead">未检测到 Claude Code CLI，需要先完成初始化。点击开始后会自动执行下面的步骤：</p>
+      <ol class="ob-steps">
+        <li>安装前置组件（可选，按需勾选）</li>
+        <li>安装 Claude Code CLI</li>
+        <li>自动完成基础配置</li>
+        <li>填写 API 与供应商</li>
+      </ol>
+      <div id="ob-prereq-box" class="ob-prereq-box"></div>
+      <div class="ob-actions"><button id="ob-start" class="btn-primary">开始自动安装</button><button id="ob-skip" class="btn-ghost">稍后手动处理</button></div>
+    </div>
+    <div id="ob-progress" class="ob-phase hidden">
+      <div class="ob-prog-head"><span id="ob-step-text">准备中…</span><span id="ob-pct">0%</span></div>
+      <div class="ob-bar"><i id="ob-bar-fill"></i></div>
+      <div id="ob-logs" class="ob-logs"></div>
+      <div id="ob-prog-err" class="ob-err hidden"></div>
+      <div class="ob-actions"><button id="ob-retry" class="btn-primary hidden">重试</button><button id="ob-skip2" class="btn-ghost hidden">稍后手动处理</button></div>
+    </div>
+    <div id="ob-provider" class="ob-phase hidden">
+      <p class="ob-lead">✅ Claude Code CLI 已安装并完成基础配置。最后填写 API 与供应商即可开始使用：</p>
+      <div class="prov-form ob-form">
+        <label>供应商名称<input id="ob-pname" placeholder="如 Anthropic / DeepSeek / 自定义"></label>
+        <label>请求地址（Base URL）<input id="ob-pbase" placeholder="https://api.anthropic.com"></label>
+        <label>API Key<input id="ob-pkey" type="password" placeholder="sk-..."></label>
+        <label>模型（可选）<input id="ob-pmodel" placeholder="可留空，稍后在路由页填写"></label>
+        <div id="ob-prov-err" class="ob-err hidden"></div>
+      </div>
+      <div class="ob-actions"><button id="ob-psave" class="btn-primary">保存并完成</button><button id="ob-pskip" class="btn-ghost">跳过，稍后在「路由」页配置</button></div>
+    </div>
+    <div id="ob-done" class="ob-phase hidden"><p class="ob-lead">初始化完成，正在进入工作台…</p></div>
+  </div>
+</div>
+
 <div id="app">
   <aside class="sidebar" id="sidebar">
     <button id="sidebar-toggle" class="sidebar-toggle" type="button" title="折叠侧栏" aria-label="折叠侧栏" aria-expanded="true">‹</button>
@@ -234,35 +270,91 @@
     <div class="prov-form">
       <label>任务名称<input id="ct-title" placeholder="如：每日情报汇总（可留空）"></label>
       <label>执行窗口（必选）<select id="ct-window"></select></label>
-      <label>定时时间范围（点右侧时钟选择日期与时间）<span class="cron-pick-wrap"><input id="ct-cron" readonly placeholder="点右侧 🕒，直接选择开始与结束的日期和时间"><button type="button" class="cron-clock-btn" id="ct-cron-pick" title="选择日期与时间" aria-label="选择日期与时间">🕒</button></span></label>
-      <div id="cron-picker" class="cron-picker">
+      <div id="sched-once" class="cron-picker">
         <div class="cron-picker-row">
-          <span class="cpl">开始</span><input type="datetime-local" id="cron-start" step="60">
-          <span class="cpl">结束</span><input type="datetime-local" id="cron-end" step="60">
+          <span class="cpl">开始</span><input type="datetime-local" id="once-start" step="60">
+          <span class="cpl">结束</span><input type="datetime-local" id="once-end" step="60">
         </div>
+        <div class="cron-picker-row cron-picker-foot"><span class="cron-hint">一次性任务：在「开始 → 结束」之间触发一次；不重复</span></div>
+      </div>
+      <div id="sched-daily" class="cron-picker hidden">
         <div class="cron-picker-row">
-          <span class="cpl">频率</span>
-          <select id="cron-freq">
-            <option value="hour">每小时（开始时间的分钟）</option>
-            <option value="daily">每天一次（开始时间）</option>
-            <option value="weekly">每周一次（开始日期所在星期）</option>
-            <option value="30">起始分钟每 30 分钟</option>
-            <option value="15">起始分钟每 15 分钟</option>
-            <option value="5">起始分钟每 5 分钟</option>
-          </select>
-          <span class="cron-hint">只在「开始 → 结束」之间执行</span>
-        </div>
-        <div class="cron-picker-row cron-picker-foot">
-          <span>将生成：<code id="cron-result">—</code></span><span id="cron-hint" class="cron-hint"></span>
+          <span class="cpl">每天</span><input type="time" id="daily-time" step="60">
+          <span class="cron-hint">每天到这个时间触发一次</span>
         </div>
       </div>
+      <div id="sched-weekly" class="cron-picker hidden">
+        <div class="cron-picker-row">
+          <span class="cpl">每周</span>
+          <select id="weekly-dow">
+            <option value="1">周一</option>
+            <option value="2">周二</option>
+            <option value="3">周三</option>
+            <option value="4">周四</option>
+            <option value="5">周五</option>
+            <option value="6">周六</option>
+            <option value="0">周日</option>
+          </select>
+          <input type="time" id="weekly-time" step="60">
+          <span class="cron-hint">每周该天的这个时间触发一次</span>
+        </div>
+      </div>
+      <div class="cron-picker-row cron-picker-foot" id="sched-summary-row">
+        <span>规则：<code id="cron-result">—</code></span><span id="cron-hint" class="cron-hint"></span>
+      </div>
       <label>定时任务描述（必选）<textarea id="ct-desc" rows="3" placeholder="要窗口做什么、怎么做…"></textarea></label>
-      <label>可用资源 / 环境（可选）<textarea id="ct-res" rows="2" placeholder="如：GPT 可用；当前正在科学上网；某目录可读…"></textarea></label>
+      <label>可用资源 / 环境（可选）<textarea id="ct-res" rows="2" placeholder="如：允许联网；某目录可读；某工具可用…"></textarea></label>
+      <div class="mech-inject-box" id="ct-mech-box">
+        <label class="mech-inject-lbl" for="ct-inject-mech"><input type="checkbox" id="ct-inject-mech" checked><span><b>注入「定时/自动任务自行推进守则」</b>（推荐）</span></label>
+        <button type="button" class="btn-ghost sm" id="ct-mech-info">这是什么？</button>
+        <div class="mech-inject-desc">开启后，发给窗口的任务内容会在描述后附带我们的定时执行机制（任务状态文件 / 每 tick 决策环 / 失败降级 / 红线 / 无人值守）。到点让 Claude 按机制自行推进。</div>
+      </div>
       <div class="inj-hint" style="font-size:11px">定时任务由本软件进程内调度：请保持本软件运行，关闭后到点不会触发。</div>
       <div class="pf-sub">组合预览（到点发给所选窗口的消息）</div>
       <pre id="ct-preview" class="compose-preview"></pre>
       <div class="pf-actions"><button class="btn-primary" id="ct-save">保存定时任务</button><button class="btn-ghost" id="ct-cancel">取消</button></div>
     </div>
+  </div>
+</div>
+
+<div id="mech-hint-modal" class="modal hidden">
+  <div class="modal-box mech-hint-box">
+    <div class="modal-head"><b>什么是「定时/自动任务自行推进守则」？</b><button id="mech-hint-close" class="btn-ghost">×</button></div>
+    <div class="mech-hint-body">
+      <p>开启后，发给窗口的任务内容会在描述后面自动附上一段执行守则；到点 Claude 收到任务时，就按这套机制一步步推进，而不是只回一句话就结束：</p>
+      <ul class="mech-hint-list">
+        <li><b>任务状态文件</b>：每个定时任务一份状态（目标 / 结束时间 / 判据 / 下一步 / 已完成 / 阻塞 / 红线），是唯一事实源。</li>
+        <li><b>每 tick 决策环</b>：读状态 → 复检产物 → 只认实质进展 → 定下一步 → 只执行一步 → 写回状态。</li>
+        <li><b>失败与调整</b>：连续无进展 / 失败 / 返工 / 超预算 → 强制换法、降级或停。</li>
+        <li><b>无人值守</b>：不等待拍板；重大岔路走代理裁决并标【待用户复核】；红线只提案不执行；总报写留档文件。</li>
+      </ul>
+      <details class="mech-hint-detail"><summary>查看完整守则文本（将一并注入）</summary><pre id="mech-hint-full" class="mech-hint-pre"></pre></details>
+      <label class="mech-hint-never"><input type="checkbox" id="mech-hint-never"> 以后都不再提醒</label>
+    </div>
+    <div class="pf-actions"><button class="btn-primary" id="mech-hint-ok">知道了</button></div>
+  </div>
+</div>
+
+<div id="task-edit-modal" class="modal hidden">
+  <div class="modal-box prov-modal-box" style="max-width:720px">
+    <div class="modal-head"><b id="te-title">编辑定时任务内容</b><button id="te-close" class="btn-ghost">×</button></div>
+    <div class="prov-form">
+      <input type="hidden" id="te-id">
+      <input type="hidden" id="te-kind">
+      <label id="te-ctitle-wrap" class="hidden">任务名称<input id="te-ctitle"></label>
+      <label><span id="te-text-label">任务内容（可编辑）</span><textarea id="te-text" rows="12" placeholder="任务内容…"></textarea></label>
+      <label id="te-res-wrap" class="hidden">可用资源 / 环境（可选）<textarea id="te-res" rows="2"></textarea></label>
+      <label id="te-inject-wrap" class="chk hidden"><input type="checkbox" id="te-inject"> 注入「定时/自动任务自行推进守则」</label>
+      <div class="inj-hint" id="te-note" style="font-size:11px"></div>
+      <div class="pf-actions"><button class="btn-primary" id="te-save">保存修改</button><button class="btn-ghost" id="te-cancel">取消</button></div>
+    </div>
+  </div>
+</div>
+
+<div id="mem-opt-modal" class="modal hidden">
+  <div class="modal-box prov-modal-box mem-opt-box">
+    <div class="modal-head"><b>✨ 记忆与 Skills · 精简优化</b><button id="mem-opt-close" class="btn-ghost">×</button></div>
+    <div class="prov-form" id="mem-opt-body"></div>
   </div>
 </div>
 
