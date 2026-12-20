@@ -60,6 +60,9 @@ With only Claude Code CLI installed (no custom hooks, providers, or memory), Cla
 - **Memory & Skills**: browse `MEMORY.md`, memory entries, and `SKILL.md` files.
 - **Mechanism**: hooks table, heartbeat/active flags with plain-language explanation (an activation flag is only the latest trigger marker, not proof of running/success), docs, validation log.
 
+### Page closed? The backend keeps running
+The web UI is only a presentation layer (2-second polling for display). All mechanisms run in the backend process, so closing the browser tab or the macOS app window does not stop them: route decisions (in-process 8787 proxy reads `routes.json` / `dual.json` per request), direct scoring (background thread writes `routes.json`), injection/rollback, custom cron tasks (in-process scheduler thread delivers via stdin or Unix socket), the 1-minute subagent "just finished" expiry (computed at request time from file mtimes), `/api/windows`, `/api/diagnostics`, and port identity protection (startup check for `X-Switchkit-Impl: claude-helm`). Only user-triggered actions (spawn window, inject, start scoring, create task) need the page or a direct local API call; and if the backend process itself stops (quit the app / stop the terminal server), the 8787 proxy and scheduled tasks stop as well (missed runs are not replayed).
+
 ## Privacy and safety
 - Loopback only; write APIs verify Host/Origin.
 - Config writes create `~/.claude/snapshot-*-*` backups first; secrets are masked in API responses and stored in 600-mode files.
@@ -79,7 +82,7 @@ Requires Python 3.9+ (tested with 3.13 on macOS); standard library only (`certif
 ## Known limitations
 - macOS only (tested); DMG is Apple Silicon/arm64, ad-hoc signed and not notarized.
 - External terminal windows cannot answer permission prompts from the web UI; sending requires `crossSessionInbound: accept`; `/compact` must be typed in the terminal for external windows.
-- Dual-layer routing and custom scheduled tasks require this app to stay running.
+- Dual-layer routing and custom scheduled tasks require the backend process to stay running; closing the browser tab does not affect them, and closing the macOS app window keeps the app (and backend) alive in the Dock until ⌘Q. Missed custom tasks are not replayed after the process stops.
 - GitHub API is rate-limited when unauthenticated; the app reports this clearly and keeps cached descriptions.
 - A fresh machine without hooks/MCP/memory shows friendly empty states; hooks injection badge reads `钩子未配置` until hooks are configured.
 

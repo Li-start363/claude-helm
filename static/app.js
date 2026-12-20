@@ -5,6 +5,7 @@
 
   const STATE_META = {
     running: { label: '运行中', icon: '●' },
+    scheduled: { label: '执行定时任务', icon: '⏱' },
     needs_user: { label: '需要你操作', icon: '◆' },
     waiting: { label: '等待', icon: '◌' },
     done: { label: '已完成', icon: '✓' },
@@ -33,6 +34,9 @@
     okCount: 0, failStreak: 0, lastOkTs: null, lastErr: '', dataMode: 'loading',
     bannerSig: '', baseTitle: 'Claude Helm', csMode: 'default',
     chatKey: '', sending: false, pendingText: null, creating: false, newRouter: false, awaitReply: null, runningTask: null,
+    pending: [], recalling: false, outgoing: [],
+    sidebarCollapsed: (() => { try { return localStorage.getItem('helm_sidebar_collapsed') === '1'; } catch (e) { return false; } })(),
+    chatFont: (() => { try { const v = parseInt(localStorage.getItem('helm_chat_font_size') || '13', 10); return (v >= 11 && v <= 20) ? v : 13; } catch (e) { return 13; } })(),
     composerImages: [], histIdx: -1, histDraft: '',
     inputHistory: (() => { try { const a = JSON.parse(localStorage.getItem('ccview_input_history') || '[]'); return Array.isArray(a) ? a.filter((x) => typeof x === 'string').slice(-200) : []; } catch (e) { return []; } })(),
     memFile: '', memBody: '', ping: {}, routeMsg: '',
@@ -303,6 +307,8 @@
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
     state.windows = d.windows || [];
+    state.pending = d.pending || [];
+    if (syncOutgoingFromPending()) rerenderCurrentEvents('keep');
     const subSig = (w) => ((w.subagents && w.subagents.active) || []).map((s) => [s.id, s.status, s.description, s.last].join(':')).join(',') +
       '|' + ((w.subagents && w.subagents.recent) || []).map((s) => [s.id, s.status].join(':')).join(',');
     const part = state.windows.map((w) => [
@@ -683,6 +689,7 @@
     const finish = async (save) => {
       if (done) return; done = true;
       res.removeAttribute('contenteditable');
+      res.classList.remove('is-editing-title');
       btn.classList.remove('on'); btn.textContent = '✎ 编辑';
       res.removeEventListener('blur', onBlur); res.removeEventListener('keydown', onKey);
       if (!save) { res.textContent = orig; return; }
@@ -696,9 +703,11 @@
     };
     const onBlur = () => finish(true);
     const onKey = (e) => {
+      if (e.isComposing) return;
       if (e.key === 'Enter') { e.preventDefault(); res.blur(); }
       if (e.key === 'Escape') { e.preventDefault(); finish(false); }
     };
+    res.classList.add('is-editing-title');
     res.addEventListener('blur', onBlur);
     res.addEventListener('keydown', onKey);
   }
@@ -725,9 +734,9 @@
     const wins = state.windows;
     const inter = wins.filter((w) => w.kind !== 'background');
     const bg = wins.filter((w) => w.kind === 'background');
-    const counts = { running: 0, needs_user: 0, waiting: 0, done: 0, unknown: 0 };
+    const counts = { running: 0, scheduled: 0, needs_user: 0, waiting: 0, done: 0, unknown: 0 };
     inter.forEach((w) => { counts[w.state] = (counts[w.state] || 0) + 1; });
-    const chips = ['needs_user', 'running', 'waiting', 'done', 'unknown'].map((k) => {
+    const chips = ['needs_user', 'scheduled', 'running', 'waiting', 'done', 'unknown'].map((k) => {
       if (!counts[k]) return '';
       const m = STATE_META[k];
       return `<span class="sum-chip ${k}"><span class="state-dot ${k}"></span>${esc(m.label)} <b>${counts[k]}</b></span>`;
@@ -1300,15 +1309,22 @@
     const data = state.tasks;
     if (!data) { el.innerHTML = '<div class="empty-line">加载中…</div>'; return; }
     const ts = data.task_state || {};
-    const custom = (data.custom || []).map((t) => `<article class="task-card custom" data-ctask="${esc(t.id)}">
+    const custom = (data.custom || []).map((t) => {
+      const hasS = t.startAt != null && t.startAt !== '' && !isNaN(Number(t.startAt));
+      const hasE = t.endAt != null && t.endAt !== '' && !isNaN(Number(t.endAt));
+      const range = (hasS && hasE) ? `${fmtDtShort(t.startAt)} → ${fmtDtShort(t.endAt)}` : '不限日期（持续有效）';
+      const expired = hasE && Date.now() > Number(t.endAt);
+      return `<article class="task-card custom" data-ctask="${esc(t.id)}">
         <div class="task-head">
-          <div><b class="mono">${esc(t.cron || '')}</b><span class="task-id">#${esc(t.id || '')}</span><span class="state-chip running">本视图</span></div>
+          <div><b class="mono">${esc(t.cron || '')}</b><span class="task-id">#${esc(t.id || '')}</span><span class="state-chip running">本视图</span>${expired ? '<span class="state-chip">已过期</span>' : ''}</div>
           <button class="btn-primary" data-run-custom="${esc(t.id)}">立即执行</button>
         </div>
         <div class="task-title">${esc(t.title || '')} <span class="task-id">→ ${esc(t.windowLabel || t.windowSessionId)}${t.window_alive ? '' : '（窗口未运行）'}</span></div>
+        <div class="task-last">定时范围：${esc(range)}</div>
         <div class="task-last">上次触发：${t.lastFiredAt ? esc(fmtTime(t.lastFiredAt)) : '未执行'}${t.lastResult ? ` · 结果：${esc(t.lastResult)}${t.lastError ? '（' + esc(t.lastError) + '）' : ''}` : ''}</div>
         <details class="task-prompt"><summary>组合内容</summary><pre>${esc(t.composed || '')}</pre></details>
-      </article>`).join('');
+      </article>`;
+    }).join('');
     const tasks = (data.tasks || []).map((t) => {
       const refsList = t.refs || [];
       const refsN = refsList.length;
@@ -1328,7 +1344,7 @@
     const hookChips = (data.hooks || []).map((h) => `<span class="hook-chip ${h.exists ? '' : 'missing'}">${esc(h.name)}</span>`).join('');
     const nAll = (data.tasks || []).length + (data.custom || []).length;
     el.innerHTML = `<div class="ov-head"><div class="ov-title-row"><h2>定时任务 <span class="ov-count">${nAll}</span></h2>
-        <div class="ov-chips">${hookChips}<button class="btn-primary" id="task-new">＋ 新增定时任务</button></div></div></div>
+        <div class="ov-chips">${hookChips}<button class="btn-ghost" id="task-new-daily" title="新建每天固定时刻执行的任务（可选起止日期）">＋ 每日任务</button><button class="btn-ghost" id="task-new-weekly" title="新建每周固定星期与时刻执行的任务（可选起止日期）">＋ 每周任务</button><button class="btn-primary" id="task-new">＋ 新增定时任务</button></div></div></div>
       ${custom ? `<div class="ov-grid task-grid">${custom}</div>` : ''}
       <div class="ov-grid task-grid">${tasks}</div>
       <div class="task-state-row">每日上次运行 <b>${esc(ts.daily_last_run || '—')}</b> · 周评上次运行 <b>${esc(ts.weekly_last_run || '—')}</b></div>`;
@@ -1344,52 +1360,114 @@
     const pre = document.getElementById('ct-preview');
     if (pre) pre.textContent = composeTaskText(v('ct-title'), v('ct-desc'), v('ct-res'));
   }
-  function openTaskModal() {
+  function _pad2(n) { return String(n).padStart(2, '0'); }
+  function dtLocalValue(d) {
+    return d.getFullYear() + '-' + _pad2(d.getMonth() + 1) + '-' + _pad2(d.getDate()) + 'T' + _pad2(d.getHours()) + ':' + _pad2(d.getMinutes());
+  }
+  function fmtDtShort(ms) {
+    const d = new Date(Number(ms));
+    if (isNaN(d.getTime())) return '';
+    return d.getFullYear() + '-' + _pad2(d.getMonth() + 1) + '-' + _pad2(d.getDate()) + ' ' + _pad2(d.getHours()) + ':' + _pad2(d.getMinutes());
+  }
+  function setCronPickerDefaults(preset) {
+    const now = new Date();
+    let start, end, freq = 'hour';
+    if (preset === 'daily') {
+      start = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 0, 0, 0);
+      end = new Date(start.getTime() + 30 * 86400 * 1000);
+      freq = 'daily';
+    } else if (preset === 'weekly') {
+      const addDays = ((8 - now.getDay()) % 7) || 7;   // 下一个周一
+      start = new Date(now.getFullYear(), now.getMonth(), now.getDate() + addDays, 9, 0, 0, 0);
+      end = new Date(start.getTime() + 84 * 86400 * 1000);
+      freq = 'weekly';
+    } else {
+      start = new Date(now.getTime() + 5 * 60000);
+      start.setSeconds(0, 0);
+      if (start.getMinutes() % 5) start.setMinutes(start.getMinutes() + (5 - (start.getMinutes() % 5)));
+      end = new Date(start.getTime() + 24 * 3600 * 1000);
+    }
+    const sv = document.getElementById('cron-start');
+    const ev = document.getElementById('cron-end');
+    const fv = document.getElementById('cron-freq');
+    if (sv) sv.value = dtLocalValue(start);
+    if (ev) ev.value = dtLocalValue(end);
+    if (fv) fv.value = freq;
+  }
+  function openTaskModal(preset) {
     const m = document.getElementById('task-modal');
     if (!m) return;
+    const ttl = document.getElementById('task-modal-title');
+    if (ttl) ttl.textContent = preset === 'daily' ? '新增每日任务' : preset === 'weekly' ? '新增每周任务' : '新增定时任务';
     const sel = document.getElementById('ct-window');
     const wins = state.windows.filter((w) => w.kind !== 'background' && w.sessionId);
     if (sel) {
       sel.innerHTML = '<option value="">选择执行窗口（必选）</option>' + wins.map((w) => `<option value="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}">${esc(w.label)} · ${esc((w.responsibility || '').slice(0, 36))}</option>`).join('');
     }
-    ['ct-title', 'ct-cron', 'ct-desc', 'ct-res'].forEach((id) => { const e = document.getElementById(id); if (e) e.value = ''; });
-    const cpk = document.getElementById('cron-picker'); if (cpk) cpk.classList.add('hidden');
+    ['ct-title', 'ct-desc', 'ct-res'].forEach((id) => { const e = document.getElementById(id); if (e) e.value = ''; });
+    const cpk = document.getElementById('cron-picker'); if (cpk) cpk.classList.remove('hidden');
+    setCronPickerDefaults(preset || '');
     updateCronPicker();
     updateTaskPreview();
     m.classList.remove('hidden');
   }
   function closeTaskModal() { const m = document.getElementById('task-modal'); if (m) m.classList.add('hidden'); }
   function cronFromPicker() {
-    const s = (document.getElementById('cron-start') || {}).value || '09:00';
-    const e = (document.getElementById('cron-end') || {}).value || '18:00';
+    const sv = (document.getElementById('cron-start') || {}).value || '';
+    const ev = (document.getElementById('cron-end') || {}).value || '';
     const freq = (document.getElementById('cron-freq') || {}).value || 'hour';
-    const sp = s.split(':'), ep = e.split(':');
-    if (sp.length < 2 || ep.length < 2) return { cron: '', hint: '' };
-    const sh = Number(sp[0]), smn = Number(sp[1]);
-    const eh = Number(ep[0]), emn = Number(ep[1]);
-    if (sh === eh && smn === emn) {
-      return { cron: smn + ' ' + sh + ' * * *', hint: '每天 ' + s + ' 执行一次' };
+    const sd = sv ? new Date(sv) : null;
+    const ed = ev ? new Date(ev) : null;
+    if (!sd || !ed || isNaN(sd.getTime()) || isNaN(ed.getTime())) {
+      return { cron: '', hint: '', error: '请选择开始和结束的日期与时间', startAt: null, endAt: null, freqLabel: '', summary: '', freqKind: freq };
     }
-    const hours = sh <= eh ? (sh + '-' + eh) : (sh + '-23,0-' + eh);
-    if (freq === 'hour') {
-      return { cron: smn + ' ' + hours + ' * * *', hint: '每天 ' + s + '–' + e + ' 之间，每小时第 ' + smn + ' 分执行' };
+    const startAt = sd.getTime(), endAt = ed.getTime();
+    if (endAt <= startAt) {
+      return { cron: '', hint: '', error: '结束时间必须晚于开始时间', startAt, endAt, freqLabel: '', summary: '', freqKind: freq };
     }
-    return { cron: '*/' + freq + ' ' + hours + ' * * *', hint: '每天 ' + s + '–' + e + ' 之间，每 ' + freq + ' 分钟执行' };
+    const sh = sd.getHours(), sm = sd.getMinutes();
+    let cron = '', freqLabel = '';
+    if (freq === 'weekly') {
+      const dow = sd.getDay();   // 0=周日 … 6=周六
+      cron = sm + ' ' + sh + ' * * ' + dow;
+      freqLabel = '每周' + ['日', '一', '二', '三', '四', '五', '六'][dow] + ' ' + _pad2(sh) + ':' + _pad2(sm) + ' 执行';
+    } else if (freq === 'daily') {
+      cron = sm + ' ' + sh + ' * * *';
+      freqLabel = '每天 ' + _pad2(sh) + ':' + _pad2(sm) + ' 执行';
+    } else if (freq === 'hour') {
+      cron = sm + ' * * * *';
+      freqLabel = '每小时第 ' + _pad2(sm) + ' 分执行';
+    } else {
+      // 步长频率从「开始时间的分钟」起算（如 09:37 起每 15 分钟 → :07/:22/:37/:52）
+      const step = parseInt(freq, 10) || 15;
+      const mins = [];
+      for (let m = sm; m < 60; m += step) mins.push(m);
+      mins.sort((a, b) => a - b);
+      cron = mins.join(',') + ' * * * *';
+      freqLabel = '每 ' + step + ' 分钟执行（分钟：' + mins.map(_pad2).join(',') + '，自开始分钟起算）';
+    }
+    const range = fmtDtShort(startAt) + ' → ' + fmtDtShort(endAt);
+    return { cron, hint: range + ' · ' + freqLabel, error: '', startAt, endAt, freqLabel, summary: range + ' · ' + freqLabel, freqKind: freq };
   }
   function updateCronPicker() {
     const r = cronFromPicker();
     const code = document.getElementById('cron-result');
     const hint = document.getElementById('cron-hint');
+    const inp = document.getElementById('ct-cron');
     if (code) code.textContent = r.cron || '—';
-    if (hint) hint.textContent = r.hint ? '（' + r.hint + '）' : '';
+    if (hint) hint.textContent = r.error ? '（' + r.error + '）' : (r.hint ? '（' + r.hint + '）' : '');
+    if (inp) inp.value = r.error ? '' : (r.summary || '');
   }
   async function saveCustomTask() {
     const val = (id) => (document.getElementById(id) || {}).value || '';
     const winSel = document.getElementById('ct-window');
     const winOpt = winSel && winSel.options ? winSel.options[winSel.selectedIndex] : null;
-    const payload = { title: val('ct-title').trim(), cron: val('ct-cron').trim(), description: val('ct-desc').trim(), resources: val('ct-res').trim(), windowSessionId: val('ct-window'), windowPid: winOpt && winOpt.dataset ? (winOpt.dataset.pid || '') : '' };
+    const cr = cronFromPicker();
+    const payload = { title: val('ct-title').trim(), cron: cr.cron, startAt: cr.startAt, endAt: cr.endAt,
+      description: val('ct-desc').trim(), resources: val('ct-res').trim(),
+      windowSessionId: val('ct-window'), windowPid: winOpt && winOpt.dataset ? (winOpt.dataset.pid || '') : '' };
     if (!payload.windowSessionId) { alert('必须选择一个执行窗口'); return; }
-    if (!payload.cron) { alert('请填写定时规则（cron）'); return; }
+    if (cr.error || !payload.cron) { alert(cr.error || '请选择定时时间范围'); return; }
     if (!payload.description) { alert('请填写定时任务描述'); return; }
     const res = await postJson('/api/tasks/custom/create', payload);
     if (!res.ok) { alert(res.error || '保存失败'); return; }
@@ -1688,6 +1766,195 @@
       ${subBlockHtml(w, key, true)}`;
   }
 
+  /* ---------- 消息接收态：未接收 = 会话里灰色待发消息；被 Claude Code 接收后由正式消息行（变亮）替代 ---------- */
+  function _normMsgText(s) { return String(s == null ? '' : s).replace(/\r\n/g, '\n').trim(); }
+  function _countUserText(events, norm) {
+    let n = 0;
+    for (const e of (events || [])) {
+      if (!e || e.role !== 'user' || e.kind !== 'text') continue;
+      const t = _normMsgText(e.text);
+      // 转录里的正文可能被服务端截断（MAX_TEXT=30000）：长消息按前缀认，避免长文本永远对不上
+      if (t === norm || (norm.length > t.length && t.length >= 29000 && norm.startsWith(t))) n++;
+    }
+    return n;
+  }
+  function _eventUuidSet(events) {
+    const s = new Set();
+    for (const e of (events || [])) {
+      if (e && e.role === 'user' && e.kind === 'text' && e.uuid) s.add(String(e.uuid));
+    }
+    return s;
+  }
+  function currentPending() {
+    const tgt = currentTarget();
+    const sid = (state.selected && state.selected.id) || (tgt && tgt.sessionId) || '';
+    const all = (state.pending || []).filter((e) => e && (e.items || []).length && e.sessionId === sid);
+    if (!all.length) return { entries: [], items: [] };
+    const tgtPid = tgt && tgt.pid != null ? String(tgt.pid) : '';
+    let ordered = all;
+    if (tgtPid) {
+      const exact = all.filter((e) => String(e.pid) === tgtPid);
+      if (exact.length) ordered = exact;
+    }
+    return { entries: ordered, items: ordered.flatMap((e) => e.items || []) };
+  }
+  function syncOutgoingFromPending() {
+    let changed = false;
+    const pendMap = new Map();
+    for (const en of (state.pending || [])) for (const it of (en && en.items) || []) {
+      if (it && it.id) pendMap.set(it.id, { en, it });
+    }
+    // 更新投递错误标记
+    for (const o of (state.outgoing || [])) {
+      const p = pendMap.get(o.id);
+      if (p && p.it.error && o.error !== p.it.error) { o.error = p.it.error; changed = true; }
+    }
+    // 刷新/切换/重连后：把服务端仍在排队的消息接回灰色消息集合
+    for (const [id, { en, it }] of pendMap) {
+      if ((state.outgoing || []).some((o) => o.id === id)) continue;
+      const sid = en.sessionId || '';
+      const norm = _normMsgText(it.text);
+      const evs = (state.detail && state.detail.session && state.detail.session.id === sid) ? (state.detail.events || []) : null;
+      const base = evs ? (norm ? _countUserText(evs, norm) : 0) : null;
+      const rank = (state.outgoing || []).filter((o) => o.sid === sid && o.norm === norm).length + 1;
+      state.outgoing.push({
+        id, sid, pid: en.pid == null ? '' : String(en.pid), text: it.text || '', norm,
+        uuid: it.message_uuid || '', baseCount: base, rank, ts: (Number(it.ts) || Date.now() / 1000) * 1000,
+        queued: true, error: it.error || '',
+      });
+      changed = true;
+    }
+    return changed;
+  }
+  function setPendingForTarget(sid, pid, items) {
+    const pidS = pid == null ? '' : String(pid);
+    state.pending = (state.pending || []).filter((e) => !(e && e.sessionId === sid && String(e.pid) === pidS));
+    if (items && items.length) state.pending.push({ sessionId: sid, pid: pidS, items });
+    syncOutgoingFromPending();
+  }
+  function addOutgoing(sid, pid, text, itemId, queued) {
+    const id = itemId || ('o' + Date.now() + Math.random().toString(36).slice(2, 6));
+    const existing = (state.outgoing || []).find((o) => o.id === id);
+    if (existing) return existing;
+    const norm = _normMsgText(text);
+    const evs = (state.detail && state.detail.session && state.detail.session.id === sid) ? (state.detail.events || []) : null;
+    const base = evs ? (norm ? _countUserText(evs, norm) : 0) : null;
+    const rank = (state.outgoing || []).filter((o) => o.sid === sid && o.norm === norm).length + 1;
+    const o = {
+      id, sid, pid: pid == null ? '' : String(pid), text: String(text == null ? '' : text), norm,
+      uuid: '', baseCount: base, rank, ts: Date.now(), queued: !!queued, error: '', awaitingResponse: false,
+    };
+    state.outgoing.push(o);
+    return o;
+  }
+  function removeOutgoing(id) {
+    if (!id) return;
+    state.outgoing = (state.outgoing || []).filter((o) => o.id !== id);
+  }
+  function outgoingFor(sid) {
+    return sid ? (state.outgoing || []).filter((o) => o.sid === sid) : [];
+  }
+  function reconcileOutgoing(sid, events) {
+    if (!state.outgoing || !state.outgoing.length) return false;
+    let changed = false;
+    // 懒初始化（刷新后恢复项/首次拿到详情时）文本计数基准
+    for (const o of state.outgoing) {
+      if (o.sid === sid && o.baseCount == null) {
+        o.baseCount = o.norm ? _countUserText(events, o.norm) : 0;
+        changed = true;
+      }
+    }
+    const uuids = _eventUuidSet(events);
+    const pendIds = new Set();
+    for (const e of (state.pending || [])) for (const it of (e.items || [])) pendIds.add(it.id);
+    const kept = [];
+    for (const o of state.outgoing) {
+      if (o.sid !== sid) { kept.push(o); continue; }
+      if (o.awaitingResponse) { kept.push(o); continue; }   // 请求发出前/返回前不凭猜测转正
+      let matched = false;
+      if (o.uuid) {
+        // 托管窗口：CLI 会保留我们传入的 uuid，按确实对账（同时兼容旧版 CLI 的文本回退）
+        if (uuids.has(String(o.uuid))) matched = true;
+        else if (o.norm && _countUserText(events, o.norm) >= (o.baseCount || 0) + (o.rank || 1)) matched = true;
+      } else if (o.norm) {
+        if (_countUserText(events, o.norm) >= (o.baseCount || 0) + (o.rank || 1)) matched = true;
+      }
+      // 兜底：HTTP 已成功返回、不在服务端待发送队列、且已过 3 秒缓冲 —— 不长期挂灰色（正文/附件仍在会话流里）
+      if (!matched && !pendIds.has(o.id) && Date.now() - (o.ts || 0) > 3000) matched = true;
+      if (matched) { changed = true; continue; }
+      kept.push(o);
+    }
+    if (changed) state.outgoing = kept;
+    return changed;
+  }
+  async function recallPending() {
+    if (state.recalling) return;
+    const p = currentPending();
+    if (!p.entries.length) return;
+    state.recalling = true;
+    const got = [];
+    let errMsg = '';
+    try {
+      for (const en of p.entries) {
+        let r;
+        try { r = await postJson('/api/session/queue/recall', { sessionId: en.sessionId, pid: en.pid }); }
+        catch (e) { r = { ok: false, error: e && e.message }; }
+        if (!r || !r.ok) { errMsg = (r && r.error) || '收回失败'; continue; }
+        const its = r.items || [];
+        got.push(...its);
+        if (Array.isArray(r.pending)) {
+          // 以服务端剩余的待发送项为准（可能有正在投递、这次没收回的部分）
+          state.pending = (state.pending || []).filter((e) => !(e.sessionId === en.sessionId && String(e.pid) === String(en.pid)));
+          if (r.pending.length) state.pending.push({ sessionId: en.sessionId, pid: en.pid == null ? '' : String(en.pid), items: r.pending });
+        }
+        if (its.length) {
+          const ids = new Set(its.map((it) => it.id));
+          state.outgoing = (state.outgoing || []).filter((o) => !(o.sid === en.sessionId && ids.has(o.id)));
+        }
+        if (r.error) errMsg = r.error;
+      }
+    } finally {
+      state.recalling = false;
+    }
+    if (!got.length) {
+      if (errMsg) setComposerNote(`<span class="err">${esc(errMsg)}</span>`);
+      return;
+    }
+    const ta = els.composerInput;
+    if (ta) {
+      const joinTxt = got.map((it) => String(it.text || '')).filter((x) => x !== '').join('\n\n');
+      const cur = ta.value || '';
+      if (joinTxt) setComposerValue(cur.trim() ? (joinTxt + '\n\n' + cur) : joinTxt);
+      for (const it of got) {
+        for (const im of (it.images || [])) {
+          if (!im || !im.media_type || !im.data) continue;
+          if ((state.composerImages || []).length >= 8) break;
+          state.composerImages.push({ id: 'im' + Date.now() + Math.random().toString(36).slice(2, 6), mediaType: im.media_type, data: im.data, dataUrl: `data:${im.media_type};base64,${im.data}` });
+        }
+      }
+      renderComposerAttachments();
+      try { ta.focus(); ta.selectionStart = ta.selectionEnd = ta.value.length; } catch (e) {}
+    }
+    setComposerNote(errMsg ? `<span class="err">${esc(errMsg)}</span>` : '');
+    state.detailMtime = null;
+    rerenderCurrentEvents('keep');
+    setTimeout(() => { refreshAll(); }, 150);
+  }
+  function rerenderCurrentEvents(scroll) {
+    if (state.viewingSub) return;
+    const tgt = currentTarget();
+    const sid = (state.selected && state.selected.id) || (tgt && tgt.sessionId) || '';
+    if (!sid) return;
+    const key = 's:' + sid;
+    if (state.chatKey !== key) {
+      const w = currentWindow();
+      if (w && w.kind !== 'background' && !w.file_id) renderNoSessionWindow(w);
+      return;
+    }
+    const evs = (state.detail && state.detail.session && state.detail.session.id === sid) ? (state.detail.events || []) : [];
+    renderEvents(evs, key, scroll || 'keep');
+  }
+
   function updateComposerUi() {
     const ta = els.composerInput, btn = els.composerSend;
     if (!ta || !btn) return;
@@ -1771,15 +2038,19 @@
   }
 
   /* reading detail */
+  let _detailSeq = 0;   // 详情请求序号：切换/连续刷新时丢弃过期响应，防旧会话覆盖新会话
   async function loadDetail(pk, id) {
+    const seq = ++_detailSeq;
     try {
       const r = await fetch(`/api/session/${enc(pk)}/${enc(id)}`);
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const d = await r.json();
+      if (seq !== _detailSeq) return;
       state.detail = d;
       state.detailMtime = (d.session || {}).mtime || null;
       renderDetail(d);
     } catch (e) {
+      if (seq !== _detailSeq) return;
       state.detail = null;
       state.detailMtime = null;
       renderDetailError(e.message);
@@ -1795,16 +2066,56 @@
 
   function _evProc(ev) { return ev.kind === 'thinking' || ev.kind === 'tool' || ev.kind === 'tool_result_orphan'; }
 
+  function optimisticMsgHtml(o) {
+    const ut = String(o.text || '');
+    const body = ut ? esc(ut).replace(/\n/g, '<br>') : '<span>（图片消息）</span>';
+    const tip = o.error ? ('投递失败：' + o.error) : '等待 Claude Code 接收…';
+    const errCls = o.error ? ' is-pending-err' : '';
+    return `<div class="msg user is-pending${errCls}" data-outid="${esc(o.id)}" title="${esc(tip)}"><div class="avatar user" data-user-avatar="1" title="点击更换头像">${esc(state.userEmoji || '🧑')}</div><div class="bubble">${body}</div></div>`;
+  }
+
+  function renderChatRuler() {
+    const ruler = document.getElementById('chat-ruler');
+    const ev = document.getElementById('events');
+    if (!ruler || !ev) return;
+    if (state.viewingSub || state.tab !== 'chat') { ruler.classList.add('hidden'); ruler.innerHTML = ''; return; }
+    const msgs = Array.from(ev.querySelectorAll('.msg.user'));
+    if (!msgs.length) { ruler.classList.add('hidden'); ruler.innerHTML = ''; return; }
+    ruler.classList.remove('hidden');
+    const evRect = ev.getBoundingClientRect();
+    const total = Math.max(ev.scrollHeight, ev.clientHeight, 1);
+    const rulerH = ruler.clientHeight || (ev.clientHeight - 16) || 1;
+    const minPct = Math.max(0.25, (2 / Math.max(1, rulerH)) * 100);   // 最小 2px，长会话也不糊成一片
+    const marks = [];
+    msgs.forEach((m) => {
+      const r = m.getBoundingClientRect();
+      if (r.height <= 0) return;
+      const topPx = r.top - evRect.top + ev.scrollTop;
+      let hPct = (r.height / total) * 100;
+      let topPct = (topPx / total) * 100;
+      if (hPct < minPct) hPct = minPct;
+      if (topPct < 0) topPct = 0;
+      if (topPct + hPct > 100) topPct = Math.max(0, 100 - hPct);
+      const pend = m.classList.contains('is-pending');
+      marks.push(`<div class="ruler-mark${pend ? ' pending' : ''}" style="top:${topPct.toFixed(2)}%;height:${hPct.toFixed(2)}%"></div>`);
+    });
+    ruler.innerHTML = marks.join('');
+    ruler.classList.toggle('hidden', !marks.length);
+  }
+
   function renderEvents(events, key, scrollMode) {
     const prevTop = els.events.scrollTop, prevH = els.events.scrollHeight, prevClient = els.events.clientHeight;
     const rows = events || [];
-    if (!rows.length) {
+    const sidForKey = key && key.indexOf('s:') === 0 ? key.slice(2) : '';
+    const outs = sidForKey ? outgoingFor(sidForKey) : [];
+    if (!rows.length && !outs.length) {
       els.events.innerHTML = `<div class="chat-empty">暂无消息</div>`;
       if (scrollMode === 'bottom') els.events.scrollTop = 0;
+      renderChatRuler();
       return;
     }
     const w = currentWindow();
-    const running = !!(w && w.state === 'running');
+    const running = !!(w && (w.state === 'running' || w.state === 'scheduled'));
     const units = [];
     let cur = null;
     rows.forEach((ev, i) => {
@@ -1832,6 +2143,7 @@
       }
       return `<details class="ev-group ${active ? 'is-running' : ''}" data-grpkey="${esc(gkey)}" ${open ? 'open' : ''}><summary>${sum}</summary><div class="ev-group-body">${u.items.map((x) => eventHtml(x.ev, x.i, key)).join('')}</div></details>`;
     });
+    outs.forEach((o) => parts.push(optimisticMsgHtml(o)));
     if (running && units.length && units[units.length - 1].type !== 'proc') {
       parts.push(`<div class="ev-live"><span class="avatar asst ev-av">✳</span><span class="ev-live-row"><span class="ev-spin"></span><span class="ev-live-txt">正在思考…</span></span></div>`);
     }
@@ -1841,6 +2153,7 @@
       const wasBottom = prevH <= prevClient + 40 || (prevH - prevTop - prevClient) < 90;
       els.events.scrollTop = wasBottom ? els.events.scrollHeight : prevTop;
     }
+    renderChatRuler();
   }
 
   function metaLine(s, w, c) {
@@ -1867,6 +2180,7 @@
     els.composer.classList.remove('hidden');
     renderChatWinbar();
     renderArtifacts(d);
+    reconcileOutgoing(s.id, d.events || []);
     renderEvents(d.events || [], newKey, keyChanged ? 'bottom' : 'keep');
     state.chatHasContent = true;
     if (state.awaitReply && state.awaitReply.sid === s.id) {
@@ -1880,7 +2194,7 @@
       if (idx >= 0 && evs.slice(idx + 1).some((e) => e.role === 'assistant' || e.kind === 'thinking' || e.kind === 'tool')) {
         state.awaitReply = null; setComposerNote('');
       } else if (Date.now() - state.awaitReply.at > 60000) {
-        state.awaitReply = null; setComposerNote('<span>已发送 · 仍未看到回复</span>');
+        state.awaitReply = null;
       }
     }
     updateComposerUi();
@@ -1916,6 +2230,7 @@
     els.meta.textContent = '';
     setBaseTitle('Claude Helm');
     els.events.innerHTML = `<div class="chat-empty">选择左侧窗口或会话</div>`;
+    renderChatRuler();
   }
 
   function renderNoSessionWindow(w) {
@@ -1927,16 +2242,19 @@
     els.meta.innerHTML = metaLine(null, w, null);
     renderChatWinbar();
     els.artifacts.classList.add('hidden');
-    const busy = !!(w && ['running', 'needs_user', 'unknown'].includes(w.state));
+    const busy = !!(w && ['running', 'scheduled', 'needs_user', 'unknown'].includes(w.state));
     if (busy) {
       const label = w.state === 'needs_user' ? '等待你操作…' : '正在思考…';
       els.events.innerHTML = `<div class="ev-live ev-live-start"><span class="avatar asst ev-av">✳</span><span class="ev-live-row"><span class="ev-spin"></span><span class="ev-live-txt">${label}</span></span></div>`;
     } else {
       els.events.innerHTML = `<div class="chat-empty">等待第一条消息…</div>`;
     }
+    const outs0 = outgoingFor(w && w.sessionId);
+    if (outs0.length) els.events.innerHTML += outs0.map(optimisticMsgHtml).join('');
     state.noSessState = w && w.state ? w.state : '';
     state.chatHasContent = true;
     updateComposerUi();
+    renderChatRuler();
   }
 
   function renderDetailError(msg) {
@@ -1949,6 +2267,7 @@
     els.meta.textContent = '';
     setBaseTitle('读取失败 · Claude Helm');
     els.events.innerHTML = `<div class="chat-empty">读取失败：${esc(msg || '')}</div>`;
+    renderChatRuler();
   }
 
   function selectSession(pk, id, opts = {}) {
@@ -2022,6 +2341,9 @@
   }
 
   /* ---------- composer ---------- */
+  function _newClientMsgId() {
+    return 'c' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+  }
   async function sendComposer() {
     if (state.sending) return;
     const ta = els.composerInput;
@@ -2035,13 +2357,22 @@
       return;
     }
     const sid = tgt.sessionId;
+    const clientId = _newClientMsgId();
+    // 按下发送就把灰色「待接收」消息同步放进会话流并清空输入框，不等 HTTP 返回
+    const outgoing = addOutgoing(sid, tgt.pid, text, clientId, true);
+    outgoing.awaitingResponse = true;
+    ta.value = '';
+    autoGrowComposer();
+    state.composerImages = [];
+    renderComposerAttachments();
+    rerenderCurrentEvents('bottom');
     state.sending = true; updateComposerUi(); setComposerNote('<span>发送中…（按 Esc 撤回）</span>');
     const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
     composerAbort = ctrl;
     let res;
     try {
       res = await postJson('/api/session/send', {
-        sessionId: sid, pid: tgt.pid, text,
+        sessionId: sid, pid: tgt.pid, text, client_msg_id: clientId,
         images: imgs.map((im) => ({ media_type: im.mediaType, data: im.data })),
       }, ctrl ? { signal: ctrl.signal } : undefined);
     } catch (e) {
@@ -2049,25 +2380,44 @@
     }
     composerAbort = null;
     state.sending = false;
+    const restoreDraft = () => {
+      removeOutgoing(clientId);
+      ta.value = text;
+      try { ta.selectionStart = ta.selectionEnd = ta.value.length; } catch (e) {}
+      autoGrowComposer();
+      state.composerImages = imgs.slice();
+      renderComposerAttachments();
+      rerenderCurrentEvents('keep');
+    };
     if (res.aborted) {
+      restoreDraft();
       setComposerNote('<span>已撤回（消息未发出，内容仍在输入框）</span>');
       updateComposerUi();
       return;
     }
     if (res.ok) {
-      ta.value = '';
-      autoGrowComposer();
-      state.composerImages = [];
-      renderComposerAttachments();
       pushInputHistory(text);
       state.detailMtime = null;
-      state.awaitReply = { sid, text, at: Date.now() };
-      setComposerNote('<span>已发送，等待回复…</span>');
-      setTimeout(() => refreshAll(), 200);
+      outgoing.awaitingResponse = false;
+      if (res.item_id) outgoing.id = String(res.item_id);
+      if (res.message_uuid) outgoing.uuid = String(res.message_uuid);
+      if (res.queued) {
+        state.awaitReply = null;
+        outgoing.queued = true;
+        setPendingForTarget(sid, tgt.pid, res.pending || []);
+      } else {
+        outgoing.queued = false;
+        state.awaitReply = { sid, text, at: Date.now() };
+      }
+      setComposerNote('');
+      rerenderCurrentEvents('keep');
+      setTimeout(() => refreshAll(), 120);
     } else if (res.code === 'needs_cross_session_setting') {
+      restoreDraft();
       state.pendingText = text;
       setComposerNote(`<span>需要允许跨会话自动投递</span><button id="enable-cs" class="btn-primary sm">允许并发送</button>`);
     } else {
+      restoreDraft();
       setComposerNote(`<span class="err">${esc(res.error || '发送失败')}</span>`);
     }
     updateComposerUi();
@@ -2078,14 +2428,37 @@
     if (!res.ok) { setComposerNote(`<span class="err">${esc(res.error || '设置失败')}</span>`); return; }
     state.csMode = 'accept';
     const t = state.pendingText; state.pendingText = null;
-    if (t) {
-      const tgt = currentTarget();
-      if (tgt) {
-        const r2 = await postJson('/api/session/send', { sessionId: tgt.sessionId, pid: tgt.pid, text: t });
-        if (r2.ok) { els.composerInput.value = ''; setComposerNote(''); state.detailMtime = null; setTimeout(() => refreshAll(), 200); }
-        else setComposerNote(`<span class="err">${esc(r2.error || '发送失败')}</span>`);
+    if (!t) { setComposerNote(''); return; }
+    const tgt = currentTarget();
+    if (!tgt) { setComposerNote('<span class="err">没有可发送的窗口</span>'); return; }
+    const clientId = _newClientMsgId();
+    const outgoing = addOutgoing(tgt.sessionId, tgt.pid, t, clientId, true);
+    outgoing.awaitingResponse = true;
+    els.composerInput.value = ''; autoGrowComposer();
+    state.composerImages = []; renderComposerAttachments();
+    rerenderCurrentEvents('bottom');
+    let r2;
+    try { r2 = await postJson('/api/session/send', { sessionId: tgt.sessionId, pid: tgt.pid, text: t, client_msg_id: clientId }); }
+    catch (e) { r2 = { ok: false, error: e && e.message }; }
+    if (r2.ok) {
+      outgoing.awaitingResponse = false;
+      if (r2.item_id) outgoing.id = String(r2.item_id);
+      if (r2.message_uuid) outgoing.uuid = String(r2.message_uuid);
+      if (r2.queued) {
+        state.awaitReply = null;
+        setPendingForTarget(tgt.sessionId, tgt.pid, r2.pending || []);
+      } else {
+        state.awaitReply = { sid: tgt.sessionId, text: t, at: Date.now() };
       }
-    } else setComposerNote('');
+      setComposerNote('');
+      rerenderCurrentEvents('keep');
+      state.detailMtime = null; setTimeout(() => refreshAll(), 120);
+    } else {
+      removeOutgoing(clientId);
+      els.composerInput.value = t; autoGrowComposer();
+      rerenderCurrentEvents('keep');
+      setComposerNote(`<span class="err">${esc(r2.error || '发送失败')}</span>`);
+    }
   }
 
   /* ---------- actions ---------- */
@@ -2101,7 +2474,7 @@
 
   async function closeWindow(sid, pid) {
     const w = state.windows.find((x) => x.sessionId === sid);
-    if (w && ['running', 'needs_user', 'unknown'].includes(w.state)) {
+    if (w && ['running', 'scheduled', 'needs_user', 'unknown'].includes(w.state)) {
       if (!confirm(`窗口「${w.label}」仍在运行，确定关闭？`)) return;
     }
     const res = await postJson('/api/session/close', { sessionId: sid, pid: pid || undefined });
@@ -2253,6 +2626,7 @@
     if (tab === 'chat') {
       if (!state.chatHasContent) renderChatPlaceholder();
       updateComposerUi();
+      try { requestAnimationFrame(() => renderChatRuler()); } catch (e) {}
     } else if (tab === 'route') { if (state.route || state.providers) renderRoute(); fetchRoute(); fetchProviders(); }
     else if (tab === 'tasks') { if (state.tasks) renderTasks(); fetchTasks(); }
     else if (tab === 'mech') { if (state.mech) renderMech(); fetchMech(); }
@@ -2281,6 +2655,8 @@
 
     const onWinArea = (container) => {
       container.addEventListener('click', (e) => {
+        // 正在编辑窗口标题时，点输入框只为了编辑文字，不要跳进会话页
+        if (e.target.closest && (e.target.closest('.wc-resp.is-editing-title') || e.target.closest('[contenteditable="true"]'))) { e.stopPropagation(); return; }
         const closeBtn = e.target.closest('[data-close-sid]');
         if (closeBtn) { e.stopPropagation(); closeWindow(closeBtn.dataset.closeSid); return; }
         const edBtn = e.target.closest('[data-edit-title]');
@@ -2423,6 +2799,8 @@
       if (mm) { state.memMode = mm.dataset.memmode; renderMemory(); return; }
       const sk = e.target.closest('[data-skill]');
       if (sk) { openSkill(sk.dataset.skill); return; }
+      if (e.target.closest('#task-new-daily')) { openTaskModal('daily'); return; }
+      if (e.target.closest('#task-new-weekly')) { openTaskModal('weekly'); return; }
       if (e.target.closest('#task-new')) { openTaskModal(); return; }
       if (e.target.closest('#task-modal-close') || e.target.closest('#ct-cancel') || e.target === document.getElementById('task-modal')) { closeTaskModal(); return; }
       if (e.target.closest('#ct-save')) { saveCustomTask(); return; }
@@ -2570,6 +2948,7 @@
       if (e.key === 'Escape') {
         if (state.sending && composerAbort) { e.preventDefault(); try { composerAbort.abort(); } catch (err) {} return; }
         if (state.pendingText) { e.preventDefault(); state.pendingText = null; setComposerNote(''); return; }
+        if (currentPending().entries.length) { e.preventDefault(); recallPending(); return; }
         return;
       }
       if (e.key === 'ArrowUp' && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
@@ -2610,6 +2989,19 @@
       files.forEach((f) => addComposerImageFile(f));
     });
 
+    // 焦点不在输入框时（例如刚点过「发送」按钮）按 Esc 也能统一收回待发送消息
+    document.addEventListener('keydown', (e) => {
+      if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
+      if (state.tab !== 'chat' || state.viewingSub) return;
+      if (document.querySelector('.modal:not(.hidden)')) return;
+      const ae = document.activeElement;
+      if (ae && ae !== document.body && ae !== els.composerInput &&
+          ae.tagName && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)) return;
+      if (!currentPending().entries.length) return;
+      e.preventDefault();
+      recallPending();
+    });
+
     document.addEventListener('toggle', (e) => {
       const d = e.target;
       if (!d || !d.classList) return;
@@ -2637,6 +3029,32 @@
     $$('#theme-switch button[data-theme]').forEach((b) => b.classList.toggle('active', b.dataset.theme === t));
   }
 
+  function applySidebarCollapsed(v, save) {
+    const on = !!v;
+    state.sidebarCollapsed = on;
+    const app = document.getElementById('app');
+    if (app) app.classList.toggle('sidebar-collapsed', on);
+    const btn = document.getElementById('sidebar-toggle');
+    if (btn) {
+      btn.textContent = on ? '›' : '‹';
+      btn.title = on ? '展开侧栏' : '折叠侧栏';
+      btn.setAttribute('aria-label', btn.title);
+      btn.setAttribute('aria-expanded', on ? 'false' : 'true');
+    }
+    if (save) { try { localStorage.setItem('helm_sidebar_collapsed', on ? '1' : '0'); } catch (e) {} }
+  }
+
+  function applyChatFont(sz, save) {
+    const v = Math.max(11, Math.min(20, Number(sz) || 13));
+    state.chatFont = v;
+    const vc = document.getElementById('events');
+    if (vc) vc.style.setProperty('--chat-fs', v + 'px');
+    const el = document.getElementById('chat-font-val');
+    if (el) el.textContent = String(v);
+    if (save) { try { localStorage.setItem('helm_chat_font_size', String(v)); } catch (e) {} }
+    try { requestAnimationFrame(() => renderChatRuler()); } catch (e) {}
+  }
+
   async function init() {
     bindEls();
     bindEvents();
@@ -2645,23 +3063,42 @@
     if (scb) scb.addEventListener('click', () => { setTab('contact'); try { history.replaceState(null, '', '#/contact'); } catch (e) {} });
     const tsw = document.getElementById('theme-switch');
     if (tsw) tsw.addEventListener('click', (e) => { const b = e.target.closest('button[data-theme]'); if (b) applyTheme(b.dataset.theme); });
-    const cpb = document.getElementById('ct-cron-pick');
-    if (cpb) cpb.addEventListener('click', () => {
+    const openCronStart = () => {
       const pk = document.getElementById('cron-picker');
-      if (pk) { pk.classList.toggle('hidden'); updateCronPicker(); }
-    });
+      if (pk) pk.classList.remove('hidden');
+      const st = document.getElementById('cron-start');
+      if (st) { try { st.focus(); if (typeof st.showPicker === 'function') st.showPicker(); } catch (e) {} }
+      updateCronPicker();
+    };
+    const cpb = document.getElementById('ct-cron-pick');
+    if (cpb) cpb.addEventListener('click', openCronStart);
+    const ctc = document.getElementById('ct-cron');
+    if (ctc) ctc.addEventListener('click', openCronStart);
     ['cron-start', 'cron-end', 'cron-freq'].forEach((id) => {
       const el = document.getElementById(id);
       if (el) el.addEventListener('input', updateCronPicker);
       if (el) el.addEventListener('change', updateCronPicker);
     });
-    const cap = document.getElementById('cron-apply');
-    if (cap) cap.addEventListener('click', () => {
-      const r = cronFromPicker();
-      const inp = document.getElementById('ct-cron');
-      if (inp && r.cron) inp.value = r.cron;
-      const pk = document.getElementById('cron-picker'); if (pk) pk.classList.add('hidden');
+    applyChatFont(state.chatFont, false);
+    applySidebarCollapsed(state.sidebarCollapsed, false);
+    const sbt = document.getElementById('sidebar-toggle');
+    if (sbt) sbt.addEventListener('click', () => applySidebarCollapsed(!state.sidebarCollapsed, true));
+    const fm = document.getElementById('chat-font-minus');
+    const fp = document.getElementById('chat-font-plus');
+    if (fm) fm.addEventListener('click', () => applyChatFont(state.chatFont - 1, true));
+    if (fp) fp.addEventListener('click', () => applyChatFont(state.chatFont + 1, true));
+    const rulerEl = document.getElementById('chat-ruler');
+    if (rulerEl) rulerEl.addEventListener('click', (e) => {
+      const ev = document.getElementById('events');
+      if (!ev) return;
+      const rc = rulerEl.getBoundingClientRect();
+      let frac = (e.clientY - rc.top) / Math.max(1, rc.height);
+      frac = Math.max(0, Math.min(1, frac));
+      const total = Math.max(ev.scrollHeight, ev.clientHeight);
+      ev.scrollTop = Math.max(0, frac * total - ev.clientHeight / 2);
     });
+    window.addEventListener('resize', () => { try { renderChatRuler(); } catch (e) {} });
+    if (els.events) els.events.addEventListener('toggle', () => { try { renderChatRuler(); } catch (e) {} }, true);
     setSide('windows');
     state.tab = 'overview';
     await Promise.all([refreshAll(), fetchRoute(), fetchCsMode()]);

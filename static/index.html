@@ -9,7 +9,8 @@
 </head>
 <body data-theme="white">
 <div id="app">
-  <aside class="sidebar">
+  <aside class="sidebar" id="sidebar">
+    <button id="sidebar-toggle" class="sidebar-toggle" type="button" title="折叠侧栏" aria-label="折叠侧栏" aria-expanded="true">‹</button>
     <div class="brand">
       <div class="brand-row">
         <div class="logo">◈</div>
@@ -76,23 +77,31 @@
           <div id="meta" class="meta"></div>
         </div>
         <div class="chat-head-right">
+          <div class="chat-font-ctl" id="chat-font-ctl" title="调整对话区字体大小（只影响对话内容，顶部标题/模型信息不变）">
+            <button type="button" id="chat-font-minus" class="btn-ghost" aria-label="缩小对话字体">A−</button>
+            <span id="chat-font-val" class="chat-font-val">13</span>
+            <button type="button" id="chat-font-plus" class="btn-ghost" aria-label="放大对话字体">A+</button>
+          </div>
           <button id="reload" class="btn-ghost" title="重新读取">↻</button>
         </div>
       </header>
       <div id="chat-winbar" class="chat-winbar hidden"></div>
       <div id="artifacts" class="artifacts hidden"></div>
-      <div id="events" class="events"></div>
+      <div class="events-wrap" id="events-wrap">
+        <div id="events" class="events"></div>
+        <div id="chat-ruler" class="chat-ruler hidden" title="对话缩略条：绿色 = 我们发出的消息，点击可跳转"></div>
+      </div>
       <footer class="composer" id="composer">
         <div id="composer-note" class="composer-note hidden"></div>
         <div class="composer-box cli-style">
           <div id="composer-attachments" class="composer-attachments hidden"></div>
           <div class="composer-line">
             <span class="composer-prompt" aria-hidden="true">❯</span>
-            <textarea id="composer-input" rows="1" placeholder="输入消息…（Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史 · Esc 撤回 · 可粘贴图片）"></textarea>
+            <textarea id="composer-input" rows="1" placeholder="输入消息…（Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史 · Esc 收回未发出消息 · 可粘贴图片）"></textarea>
             <button id="composer-send" class="send-btn">发送</button>
           </div>
         </div>
-        <div class="cli-foot-hint"><span>? for shortcuts</span><span>·</span><span>Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史 · Esc 撤回</span><span class="sp"></span><span>⏵⏵ accept edits on (shift+tab to cycle)</span></div>
+        <div class="cli-foot-hint"><span>? for shortcuts</span><span>·</span><span>Enter 发送 · Shift+Enter 换行 · ↑/↓ 历史 · Esc 收回未发出消息</span><span class="sp"></span><span>⏵⏵ accept edits on (shift+tab to cycle)</span></div>
       </footer>
     </section>
 
@@ -221,27 +230,30 @@
 
 <div id="task-modal" class="modal hidden">
   <div class="modal-box prov-modal-box">
-    <div class="modal-head"><b>新增定时任务</b><button id="task-modal-close" class="btn-ghost">×</button></div>
+    <div class="modal-head"><b id="task-modal-title">新增定时任务</b><button id="task-modal-close" class="btn-ghost">×</button></div>
     <div class="prov-form">
       <label>任务名称<input id="ct-title" placeholder="如：每日情报汇总（可留空）"></label>
       <label>执行窗口（必选）<select id="ct-window"></select></label>
-      <label>定时规则（cron）<span class="cron-pick-wrap"><input id="ct-cron" placeholder="分 时 日 月 周，如 37 8 * * *（每天 08:37）"><button type="button" class="cron-clock-btn" id="ct-cron-pick" title="按时间范围选择" aria-label="按时间范围选择">🕒</button></span></label>
-      <div id="cron-picker" class="cron-picker hidden">
+      <label>定时时间范围（点右侧时钟选择日期与时间）<span class="cron-pick-wrap"><input id="ct-cron" readonly placeholder="点右侧 🕒，直接选择开始与结束的日期和时间"><button type="button" class="cron-clock-btn" id="ct-cron-pick" title="选择日期与时间" aria-label="选择日期与时间">🕒</button></span></label>
+      <div id="cron-picker" class="cron-picker">
         <div class="cron-picker-row">
-          <span class="cpl">从</span><input type="time" id="cron-start" value="09:00">
-          <span class="cpl">到</span><input type="time" id="cron-end" value="18:00">
+          <span class="cpl">开始</span><input type="datetime-local" id="cron-start" step="60">
+          <span class="cpl">结束</span><input type="datetime-local" id="cron-end" step="60">
+        </div>
+        <div class="cron-picker-row">
           <span class="cpl">频率</span>
           <select id="cron-freq">
             <option value="hour">每小时（开始时间的分钟）</option>
-            <option value="30">每 30 分钟</option>
-            <option value="15">每 15 分钟</option>
-            <option value="5">每 5 分钟</option>
+            <option value="daily">每天一次（开始时间）</option>
+            <option value="weekly">每周一次（开始日期所在星期）</option>
+            <option value="30">起始分钟每 30 分钟</option>
+            <option value="15">起始分钟每 15 分钟</option>
+            <option value="5">起始分钟每 5 分钟</option>
           </select>
+          <span class="cron-hint">只在「开始 → 结束」之间执行</span>
         </div>
         <div class="cron-picker-row cron-picker-foot">
           <span>将生成：<code id="cron-result">—</code></span><span id="cron-hint" class="cron-hint"></span>
-          <span class="sp"></span>
-          <button type="button" class="btn-primary sm" id="cron-apply">填入规则</button>
         </div>
       </div>
       <label>定时任务描述（必选）<textarea id="ct-desc" rows="3" placeholder="要窗口做什么、怎么做…"></textarea></label>

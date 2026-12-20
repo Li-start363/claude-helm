@@ -38,10 +38,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
         waitForServer()
     }
 
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    // 关闭窗口不退出：后端（8787 路由代理、定时任务调度、窗口监控）继续在后台运行。
+    // 真正退出请用 ⌘Q / 菜单「退出 Claude Helm」，此时 applicationWillTerminate 会结束服务进程。
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            showMainWindow()
+        }
+        return true
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         if let p = serverProcess, p.isRunning { p.terminate() }
+    }
+
+    @objc func showMainWindow() {
+        window.deminiaturize(nil)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc func closeMainWindow() {
+        window.performClose(nil)
     }
 
     func setupMenu() {
@@ -79,6 +98,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
         viewMenu.addItem(reloadItem)
         viewItem.submenu = viewMenu
 
+        let winItem = NSMenuItem()
+        mainMenu.addItem(winItem)
+        let winMenu = NSMenu(title: "窗口")
+        let openItem = NSMenuItem(title: "打开主窗口", action: #selector(showMainWindow), keyEquivalent: "0")
+        openItem.target = self
+        winMenu.addItem(openItem)
+        let closeItem = NSMenuItem(title: "关闭窗口", action: #selector(closeMainWindow), keyEquivalent: "w")
+        closeItem.target = self
+        winMenu.addItem(closeItem)
+        winMenu.addItem(NSMenuItem.separator())
+        winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        winItem.submenu = winMenu
+
         NSApp.mainMenu = mainMenu
     }
 
@@ -95,6 +127,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, WKUIDelegate, WKNavigationDe
         p.arguments = ["--port", "8765"]
         var env = ProcessInfo.processInfo.environment
         env["CCVIEW_FROM_DESKTOP_APP"] = "1"
+        env["CCVIEW_NO_OPEN"] = "1"   // 由原生窗口承载界面，服务端不要再弹浏览器标签页
         p.environment = env
         let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/claude-local-view")
         try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)

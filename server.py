@@ -63,13 +63,17 @@ def _find_claude_bin():
 CLAUDE_BIN = _find_claude_bin()
 HOME_PROJECT_KEY = '-' + re.sub(r'[^A-Za-z0-9]+', '-', str(HOME).strip('/')).strip('-')
 MEMORY_DIR = PROJECTS / HOME_PROJECT_KEY / 'memory'
-SWITCHKIT_PORT = 8787
+try:
+    SWITCHKIT_PORT = int(os.environ.get('CLAUDE_HELM_PROXY_PORT') or 8787)
+except ValueError:
+    SWITCHKIT_PORT = 8787
 DIRECT_CFG = HOME / '.config' / 'claude-local-view' / 'direct.json'
 PREFS_CFG = HOME / '.config' / 'claude-local-view' / 'prefs.json'
 CCSWITCH_DB = HOME / '.cc-switch' / 'cc-switch.db'
 LIVE_SETTINGS = HOME / '.claude' / 'ccswitch-live' / 'settings.json'
 MCP_DESC_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_desc.json'
 WINDOW_TITLES_CFG = HOME / '.config' / 'claude-local-view' / 'window_titles.json'
+PENDING_CFG = HOME / '.config' / 'claude-local-view' / 'pending_queue.json'
 TITLE_LOCK = threading.Lock()
 MCP_CATALOG_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_catalog_cache.json'
 MCP_BUILTIN_DESC = {
@@ -93,8 +97,8 @@ ACTIVITY_CACHE = {}
 LOCK = threading.Lock()
 INTERACTIVE_TOOLS = {'AskUserQuestion', 'ExitPlanMode'}   # 卡住等用户操作的交互工具
 STATE_LABELS = {'running': '运行中', 'waiting': '静默等待', 'needs_user': '需要你操作',
-                'done': '已完成', 'unknown': '未知'}
-STATE_PRIORITY = {'needs_user': 0, 'running': 1, 'waiting': 2, 'done': 3, 'unknown': 4}
+                'scheduled': '执行定时任务', 'done': '已完成', 'unknown': '未知'}
+STATE_PRIORITY = {'needs_user': 0, 'scheduled': 1, 'running': 2, 'waiting': 3, 'done': 4, 'unknown': 5}
 MAX_TEXT = 30000
 MAX_THINK = 24000
 MAX_RESULT = 30000
@@ -308,7 +312,7 @@ def _parse_events(path):
                         body = (m_peer.group(1) or '').strip()
                         if body:
                             events.append({'role': 'user', 'kind': 'text', 'text': _clip(body, MAX_TEXT),
-                                           'ts': o.get('timestamp'), 'via': 'view'})
+                                           'ts': o.get('timestamp'), 'via': 'view', 'uuid': o.get('uuid') or ''})
                             counts['user_text'] += 1
                         continue
                 if not is_meta:
@@ -335,7 +339,8 @@ def _parse_events(path):
                 elif bt == 'text':
                     txt = (b.get('text') or '').strip()
                     if txt:
-                        events.append({'role': 'user', 'kind': 'text', 'text': _clip(txt, MAX_TEXT), 'ts': o.get('timestamp')})
+                        events.append({'role': 'user', 'kind': 'text', 'text': _clip(txt, MAX_TEXT),
+                                       'ts': o.get('timestamp'), 'uuid': o.get('uuid') or ''})
                         counts['user_text'] += 1
     meta = _scan_meta(path, st)
     res = {
@@ -430,6 +435,9 @@ def _transcript_activity(path):
     last_model = None
     requested_model = None
     last_used = None
+    turn_ended = None            # 尾段最后一条事件是否为回合结束标记
+    last_user_text = ''
+    last_user_ts = None
     for raw in _tail_chunk(path):
         try:
             o = json.loads(raw)
@@ -438,8 +446,13 @@ def _transcript_activity(path):
         if o.get('timestamp'):
             last_ts = o.get('timestamp')
         typ = o.get('type')
+        if typ == 'system':
+            if o.get('subtype') in ('stop_hook_summary', 'turn_duration'):
+                turn_ended = True
+            continue
         if typ not in ('assistant', 'user'):
             continue
+        turn_ended = False
         msg = o.get('message') or {}
         content = msg.get('content')
         if isinstance(content, str):
@@ -464,6 +477,7 @@ def _transcript_activity(path):
         else:
             if o.get('isMeta'):
                 continue
+            texts = []
             for b in content:
                 if not isinstance(b, dict):
                     continue
@@ -471,8 +485,13 @@ def _transcript_activity(path):
                     results.add(b.get('tool_use_id'))
                 elif b.get('type') in ('text', 'image', 'document'):
                     txt = b.get('text')
+                    if b.get('type') == 'text' and isinstance(txt, str) and txt.strip():
+                        texts.append(txt)
                     if b.get('type') != 'text' or (isinstance(txt, str) and txt.strip()):
                         user_text_after = True
+            if texts:
+                last_user_text = ' '.join(texts)[:2000]
+                last_user_ts = o.get('timestamp')
     pending = []
     if last_tool_uses and not user_text_after:
         pending = [name for tid, name in last_tool_uses if tid not in results]
@@ -482,6 +501,9 @@ def _transcript_activity(path):
         'pending_user': [n for n in pending if n in INTERACTIVE_TOOLS],
         'model': last_model, 'requested_model': requested_model,
         'context_used': last_used,
+        'turn_ended': turn_ended,
+        'last_user_text': last_user_text,
+        'last_user_ts': last_user_ts,
     }
     with LOCK:
         ACTIVITY_CACHE[path] = (key, info)
@@ -499,6 +521,147 @@ def _iso_to_epoch(s):
         return datetime.fromisoformat(str(s).replace('Z', '+00:00')).timestamp()
     except Exception:
         return None
+
+
+def _epoch_any(v):
+    """把 epoch 毫秒/秒或 ISO 时间串统一成秒（窗口固定排序用）。"""
+    if v in (None, '') or isinstance(v, bool):
+        return None
+    try:
+        if isinstance(v, (int, float)):
+            x = float(v)
+        else:
+            s = str(v).strip()
+            try:
+                x = float(s)
+            except Exception:
+                return _iso_to_epoch(s)
+        if x != x or x in (float('inf'), float('-inf')):
+            return None
+        return x / 1000.0 if x > 1e11 else x
+    except Exception:
+        return None
+
+
+def _window_order_key(w):
+    """左侧窗口固定顺序：交互窗口在前、后台任务在后；各自按「打开时间」升序（先开后开固定不变）。
+    只依赖打开时间与稳定标识（pid/key），绝不依赖运行状态/活动时间/转录 mtime。"""
+    kind = 0 if w.get('kind') != 'background' else 1
+    ts = w.get('opened_ts')
+    pid = w.get('pid')
+    try:
+        pidn = int(pid)
+    except Exception:
+        pidn = 0
+    return (kind, 0 if ts is not None else 1, float(ts) if ts is not None else 0.0,
+            pidn, str(w.get('key') or w.get('id') or ''))
+
+
+# ---- 定时任务执行中的展示状态（不改变队列判定；只给窗口状态一个准确标签）----
+SCHED_DISPATCH = {}        # (sid, pid_s) -> {'label': str, 'ts': float}
+SCHED_DISPATCH_LOCK = threading.Lock()
+SCHED_LABEL_MAX_AGE = 6 * 3600
+_SCHED_TASKS_CACHE = {'key': None, 'tasks': []}
+
+
+def _task_short_label(text):
+    s = re.sub(r'\s+', ' ', str(text or '')).strip()
+    s = re.sub(r'^【[^】]*】\s*', '', s)
+    if not s:
+        return ''
+    return s[:24] + ('…' if len(s) > 24 else '')
+
+
+def _native_scheduled_tasks():
+    p = HOME / '.claude' / 'scheduled_tasks.json'
+    try:
+        st = p.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return []
+    if _SCHED_TASKS_CACHE.get('key') == key:
+        return _SCHED_TASKS_CACHE.get('tasks') or []
+    try:
+        d = json.loads(p.read_text(encoding='utf-8'))
+        tasks = [t for t in ((d.get('tasks') if isinstance(d, dict) else []) or []) if isinstance(t, dict)]
+    except Exception:
+        tasks = []
+    _SCHED_TASKS_CACHE['key'] = key
+    _SCHED_TASKS_CACHE['tasks'] = tasks
+    return tasks
+
+
+def _mark_scheduled_dispatch(sid, pid, label, ts=None):
+    """记下「这个窗口刚收到一条定时任务」——list_windows 用它把状态显示为「执行定时任务」。"""
+    sid = str(sid or '')
+    label = str(label or '').strip()[:60]
+    if not sid or not label:
+        return
+    now = ts or time.time()
+    key = (sid, str(pid if pid not in (None, '') else ''))
+    with SCHED_DISPATCH_LOCK:
+        SCHED_DISPATCH[key] = {'label': label, 'ts': now}
+        if len(SCHED_DISPATCH) > 80:
+            for k in list(SCHED_DISPATCH):
+                if now - float(SCHED_DISPATCH[k].get('ts') or 0) > SCHED_LABEL_MAX_AGE:
+                    SCHED_DISPATCH.pop(k, None)
+
+
+def _scheduled_active_label(sid, pid, act, st):
+    """窗口正在执行定时任务时的任务短标签；没有可靠证据返回 ''。
+    证据：窗口状态 running，或转录尾部显示当前回合尚未结束（状态文件可能滞后）。
+    自定义任务按投递记录匹配；原生 Claude 定时任务按最近用户消息与任务 prompt 匹配。"""
+    sid = str(sid or '')
+    pid_s = str(pid if pid not in (None, '') else '')
+    now = time.time()
+    turn_open = bool(act) and act.get('turn_ended') is False
+    last_age = _iso_age((act or {}).get('last_ts')) if act else None
+    recent_open = turn_open and (last_age is None or last_age < 600)
+    active = (st == 'running') or recent_open
+    label = ''
+    with SCHED_DISPATCH_LOCK:
+        hint = SCHED_DISPATCH.get((sid, pid_s)) or SCHED_DISPATCH.get((sid, ''))
+        if hint:
+            age = now - float(hint.get('ts') or 0)
+            if age > SCHED_LABEL_MAX_AGE:
+                SCHED_DISPATCH.pop((sid, pid_s), None)
+                SCHED_DISPATCH.pop((sid, ''), None)
+            elif active:
+                label = hint.get('label') or ''
+            elif (st in ('waiting', 'done') and (not act or act.get('turn_ended') is True) and age > 45) \
+                    or (not act and age > 300):
+                # 已经看到窗口空闲且回合确实结束：清掉提示，避免之后误标
+                SCHED_DISPATCH.pop((sid, pid_s), None)
+                SCHED_DISPATCH.pop((sid, ''), None)
+    if label:
+        return label
+    if not active or not act:
+        return ''
+    lut = re.sub(r'\s+', ' ', str(act.get('last_user_text') or '')).strip()
+    if not lut:
+        return ''
+    lut_ts = _epoch_any(act.get('last_user_ts'))
+    try:
+        for t in _native_scheduled_tasks():
+            t_sid = str(t.get('createdBySessionId') or '')
+            t_pid = str(t.get('createdByPid') or '')
+            if not ((t_sid and t_sid == sid) or (t_pid and t_pid == pid_s)):
+                continue
+            fired = _epoch_any(t.get('lastFiredAt'))
+            if fired is not None and now - fired > SCHED_LABEL_MAX_AGE:
+                continue
+            prompt = re.sub(r'\s+', ' ', str(t.get('prompt') or '')).strip()
+            if not prompt:
+                continue
+            if not lut.startswith(prompt[:40]):
+                continue
+            if lut_ts is not None and fired is not None and lut_ts < fired - 180:
+                continue
+            return _task_short_label(prompt or t.get('id') or '定时任务')
+    except Exception as e:
+        _log_err('scheduled label', e)
+    return ''
+
 
 
 def _subagent_tail(jf):
@@ -743,8 +906,12 @@ def list_windows():
             raw_status = d.get('status') or 'idle'
             waiting_for = d.get('waitingFor') or None
             st, reason = _classify_interactive(raw_status, act, waiting_for)
+            sched_lbl = _scheduled_active_label(sid, pid, act, st)
+            if sched_lbl:
+                st, reason = 'scheduled', '正在执行定时任务：' + sched_lbl
             updated_ms = d.get('updatedAt')
             updated_ts = updated_ms / 1000.0 if isinstance(updated_ms, (int, float)) else None
+            opened_ts = _epoch_any(d.get('startedAt'))
             last_ts = _iso_to_epoch((act or {}).get('last_ts'))
             activity_ts = max([x for x in (mtime, updated_ts, last_ts) if x is not None], default=None)
             subs = _list_subagents(sid, sf.parent.name if sf else None)
@@ -762,7 +929,7 @@ def list_windows():
                 'state': st, 'state_label': STATE_LABELS.get(st, st),
                 'state_reason': reason,
                 'cwd': d.get('cwd') or '', 'startedAt': d.get('startedAt'),
-                'updatedAt': updated_ms, 'updated_ts': updated_ts,
+                'updatedAt': updated_ms, 'updated_ts': updated_ts, 'opened_ts': opened_ts,
                 'title': meta.get('title') or (minfo.get('name') if minfo else '') or d.get('name') or sid[:8],
                 'responsibility': meta.get('title') or meta.get('first_user') or (minfo.get('name') if minfo else '') or d.get('name') or '',
                 'project_key': sf.parent.name if sf else None,
@@ -802,6 +969,13 @@ def list_windows():
             intent = (d.get('intent') or '').strip().split('\n')[0][:140]
             st, reason = _classify_job(d)
             updated_ts = _iso_to_epoch(d.get('updatedAt'))
+            opened_ts = _epoch_any(d.get('startedAt')) or _epoch_any(d.get('createdAt'))
+            if opened_ts is None:
+                try:
+                    stt = sf.stat()
+                    opened_ts = getattr(stt, 'st_birthtime', None) or stt.st_ctime
+                except Exception:
+                    opened_ts = None
             subs = _list_subagents(sid, pj.parent.name if pj else None)
             wins.append({
                 'kind': 'background', 'id': jd.name, 'key': jd.name,
@@ -809,7 +983,7 @@ def list_windows():
                 'sessionId': sid, 'status': state or 'unknown',
                 'state': st, 'state_label': STATE_LABELS.get(st, st), 'state_reason': reason,
                 'cwd': d.get('cwd') or '', 'startedAt': None, 'updatedAt': d.get('updatedAt'),
-                'updated_ts': updated_ts,
+                'updated_ts': updated_ts, 'opened_ts': opened_ts,
                 'title': d.get('name') or d.get('detail') or '',
                 'responsibility': d.get('detail') or intent,
                 'job_detail': d.get('detail') or '', 'in_flight': d.get('inFlight') or {},
@@ -825,7 +999,7 @@ def list_windows():
     for w in wins:
         if w.get('kind') == 'background':
             w['linked_label'] = by_sid.get(w.get('sessionId'))
-    wins.sort(key=lambda w: (STATE_PRIORITY.get(w.get('state'), 9), -(w.get('activity_ts') or 0), -(w.get('mtime') or 0)))
+    wins.sort(key=_window_order_key)
     n_inter = sum(1 for w in wins if w.get('kind') == 'interactive')
     n_bg = sum(1 for w in wins if w.get('kind') == 'background')
     try:
@@ -838,7 +1012,8 @@ def list_windows():
             w['custom_title'] = titles[sidv]
             w['title'] = titles[sidv]
             w['responsibility'] = titles[sidv]
-    return {'windows': wins, 'interactive_count': n_inter, 'background_count': n_bg, 'ts': now}
+    return {'windows': wins, 'interactive_count': n_inter, 'background_count': n_bg,
+            'pending': _pending_all_pub(), 'ts': now}
 
 
 def _beat_info(stem):
@@ -990,6 +1165,81 @@ def _decision_exec():
     }
 
 
+# ---- 桌面文件读取不阻塞请求 ----
+# macOS 对「桌面」文件夹有 TCC 授权：未授权/授权框未点击时 open() 会一直卡住。
+# 所有读到 ~/Desktop（经 gpt_handoff 软链）的内容都放后台线程缓存，HTTP 请求只取上次结果，
+# 这样任务页/机制页在等待授权时也能立即打开，授权通过后自动补齐。
+_DESKTOP_CACHE = {'task_state': None, 'decision_exec': None, 'docs': None, 'ts': 0}
+_DESKTOP_CACHE_LOCK = threading.Lock()
+_DESKTOP_CACHE_STARTED = False
+
+
+def _desktop_docs_snapshot():
+    docs = []
+    for name, rel, desc in [
+        ('CLAUDE.md', '~/CLAUDE.md', '项目索引 / 常用约定'),
+        ('写作机制卡', '~/.claude/hooks/写作机制卡.md', '写作机制五层'),
+        ('写作硬门清单', '~/.claude/hooks/写作机制卡_硬门清单.md', '外发前硬门'),
+        ('每日情报/周评', '~/Desktop/gpt_handoff/规则库/每日情报任务_v1.md', '每日情报 + 周评流程'),
+        ('累犯榜', '~/Desktop/gpt_handoff/规则库/累犯榜.md', '累犯加权'),
+        ('R1 唯一校验器', '~/.claude/hooks/gpt_pkg_validate.py', 'GPT 任务书包首三段校验'),
+        ('GPT 闸门契约', '~/.claude/hooks/gpt_gate_contracts.json', '非任务书调用登记'),
+    ]:
+        pp = Path(os.path.expanduser(rel))
+        if pp.is_file():
+            st = pp.stat()
+            docs.append({'name': name, 'path': str(pp), 'desc': desc, 'exists': True,
+                         'size': st.st_size, 'mtime': st.st_mtime})
+        else:
+            docs.append({'name': name, 'path': str(pp), 'desc': desc, 'exists': False})
+    return docs
+
+
+def _desktop_load_once():
+    out = {'task_state': None, 'decision_exec': None, 'docs': None}
+    try:
+        out['task_state'] = json.loads((HOME / 'Desktop' / 'gpt_handoff' / '每日情报' / '.task_state.json').read_text(encoding='utf-8'))
+    except Exception:
+        pass
+    try:
+        out['decision_exec'] = _decision_exec()
+    except Exception:
+        pass
+    try:
+        out['docs'] = _desktop_docs_snapshot()
+    except Exception:
+        pass
+    return out
+
+
+def _start_desktop_cache():
+    global _DESKTOP_CACHE_STARTED
+    with _DESKTOP_CACHE_LOCK:
+        if _DESKTOP_CACHE_STARTED:
+            return
+        _DESKTOP_CACHE_STARTED = True
+
+    def loop():
+        while True:
+            try:
+                res = _desktop_load_once()
+                if any(v is not None for v in res.values()):
+                    with _DESKTOP_CACHE_LOCK:
+                        _DESKTOP_CACHE.update(res)
+                        _DESKTOP_CACHE['ts'] = time.time()
+            except Exception as e:
+                _log_err('desktop cache loop', e)
+            time.sleep(15)
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def _desktop_cached(key, default=None):
+    _start_desktop_cache()
+    with _DESKTOP_CACHE_LOCK:
+        v = _DESKTOP_CACHE.get(key)
+    return default if v is None else v
+
+
 HOOK_META = {
     'session-health': ('会话健康体检', '会话启动时检查各 hooks 是否存活/心跳是否正常，只在异常时提示'),
     'task-due-guard': ('到期任务补跑提醒', '会话启动时检查每日情报/周评是否到期或错过，只提醒、不自动跑'),
@@ -1093,28 +1343,8 @@ def list_mechanisms():
             })
     except Exception:
         pass
-    task_state = None
-    try:
-        task_state = json.loads((HOME / 'Desktop/gpt_handoff/每日情报/.task_state.json').read_text(encoding='utf-8'))
-    except Exception:
-        pass
-    docs = []
-    for name, rel, desc in [
-        ('CLAUDE.md', '~/CLAUDE.md', '项目索引 / 常用约定'),
-        ('写作机制卡', '~/.claude/hooks/写作机制卡.md', '写作机制五层'),
-        ('写作硬门清单', '~/.claude/hooks/写作机制卡_硬门清单.md', '外发前硬门'),
-        ('每日情报/周评', '~/Desktop/gpt_handoff/规则库/每日情报任务_v1.md', '每日情报 + 周评流程'),
-        ('累犯榜', '~/Desktop/gpt_handoff/规则库/累犯榜.md', '累犯加权'),
-        ('R1 唯一校验器', '~/.claude/hooks/gpt_pkg_validate.py', 'GPT 任务书包首三段校验'),
-        ('GPT 闸门契约', '~/.claude/hooks/gpt_gate_contracts.json', '非任务书调用登记'),
-    ]:
-        pp = Path(os.path.expanduser(rel))
-        if pp.is_file():
-            st = pp.stat()
-            docs.append({'name': name, 'path': str(pp), 'desc': desc, 'exists': True,
-                         'size': st.st_size, 'mtime': st.st_mtime})
-        else:
-            docs.append({'name': name, 'path': str(pp), 'desc': desc, 'exists': False})
+    task_state = _desktop_cached('task_state', None)
+    docs = _desktop_cached('docs', [])
     valid_log = None
     vl = HOOKS_DIR / '.gpt_pkg_validate.log'
     if vl.is_file():
@@ -1126,7 +1356,7 @@ def list_mechanisms():
             pass
     return {'ts': now, 'hooks': hooks, 'flags': flags, 'tasks': tasks,
             'task_state': task_state, 'docs': docs, 'valid_log': valid_log,
-            'decision_exec': _decision_exec()}
+            'decision_exec': _desktop_cached('decision_exec', None)}
 
 # ============ v2：交互、路由、MCP、记忆、定时任务 ============
 
@@ -1486,7 +1716,7 @@ def _clean_images(images):
     return out
 
 
-def _managed_send(sid, text, images=None):
+def _managed_send(sid, text, images=None, msg_uuid=None):
     if not isinstance(text, str):
         return {'ok': False, 'error': '消息文本类型不合法'}
     info = _managed_lookup(sid)
@@ -1499,13 +1729,15 @@ def _managed_send(sid, text, images=None):
         blocks.append({'type': 'image', 'source': {'type': 'base64', 'media_type': im['media_type'], 'data': im['data']}})
     if not blocks:
         return {'ok': False, 'error': '消息为空'}
-    payload = {'type': 'user', 'message': {'role': 'user', 'content': blocks}}
+    # 流式输入支持调用方给定 uuid：CLI 会把它写进转录里的用户消息行，前端据此精确对账（未接收灰 → 接收亮）
+    mu = str(msg_uuid) if msg_uuid else str(uuid.uuid4())
+    payload = {'type': 'user', 'uuid': mu, 'message': {'role': 'user', 'content': blocks}}
     try:
         info['proc'].stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
         info['proc'].stdin.flush()
     except Exception as e:
         return {'ok': False, 'error': str(e)}
-    return {'ok': True, 'via': 'stdin'}
+    return {'ok': True, 'via': 'stdin', 'message_uuid': mu}
 
 
 def _live_records_for_sid(sid):
@@ -1572,7 +1804,351 @@ def _uds_send(rec, text):
     return {'ok': True, 'via': 'uds'}
 
 
-def send_to_session(sid, text, pid=None, images=None):
+# ---- 待发送队列：服务端持久化 + 忙时排队 + 单窗口串行投递 + Esc 统一收回 ----
+# 状态：queued（等窗口空闲）→ delivering（本次写传输中）→ 成功后移出；失败/未知保留并标记 error。
+PENDING_LOCK = threading.Lock()
+PENDING = {}                  # (sessionId, pid_str) -> [{'id','text','images','ts','msg_uuid','state','error'}]
+_PENDING_INFLIGHT = set()     # 正在投递中的 key（防止投递与收回/下一轮打架）
+_PENDING_GATES = {}           # key -> {'ts','mtime'}：上一条刚投出，等窗口动起来/转录更新后才放行下一条
+_PENDING_STARTED = False
+_PENDING_START_LOCK = threading.Lock()
+_PENDING_LOADED = False
+_RECENT_LOCK = threading.Lock()
+_RECENT_SEND_IDS = {}         # client_msg_id -> {'ts','result'}（重复提交幂等）
+_CMID_RE = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
+
+
+def _pending_key(sid, pid):
+    return (str(sid or ''), str(pid if pid not in (None, '') else ''))
+
+
+def _pending_save_locked():
+    try:
+        PENDING_CFG.parent.mkdir(parents=True, exist_ok=True)
+        data = {'tasks': [{'sessionId': k[0], 'pid': k[1],
+                           'items': [dict(it) for it in v]} for k, v in PENDING.items() if v]}
+        tmp = str(PENDING_CFG) + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False)
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, str(PENDING_CFG))
+    except Exception as e:
+        _log_err('pending_save', e)
+
+
+def _pending_load_locked():
+    global _PENDING_LOADED
+    if _PENDING_LOADED:
+        return
+    _PENDING_LOADED = True
+    try:
+        if not PENDING_CFG.is_file():
+            return
+        d = json.loads(PENDING_CFG.read_text(encoding='utf-8'))
+    except Exception as e:
+        _log_err('pending_load', e)
+        return
+    for grp in (d.get('tasks') or []) if isinstance(d, dict) else []:
+        if not isinstance(grp, dict):
+            continue
+        key = _pending_key(grp.get('sessionId') or '', grp.get('pid') or '')
+        items = []
+        for it in (grp.get('items') or []):
+            if not isinstance(it, dict) or not it.get('id'):
+                continue
+            row = {'id': str(it.get('id')), 'text': str(it.get('text') or ''),
+                   'images': [x for x in (it.get('images') or []) if isinstance(x, dict)],
+                   'ts': it.get('ts') or time.time(), 'msg_uuid': str(it.get('msg_uuid') or ''),
+                   'sched_label': str(it.get('sched_label') or ''),
+                   'state': 'queued', 'error': it.get('error')}
+            if it.get('state') == 'delivering':
+                # 上次退出时正在写传输：结果未知，绝不自动重发，保留给用户核对/收回
+                row['state'] = 'unknown'
+                row['error'] = row.get('error') or '上次投递结果未知，未自动重发'
+            elif it.get('error'):
+                row['state'] = 'error'
+            if row['error']:
+                row['state'] = 'error'
+            items.append(row)
+        if items:
+            PENDING.setdefault(key, []).extend(items)
+
+
+def _pending_public_items(items):
+    out = []
+    for it in items or []:
+        row = {'id': it.get('id'), 'text': it.get('text') or '', 'ts': it.get('ts'),
+               'n_images': len(it.get('images') or []),
+               'message_uuid': it.get('msg_uuid') or ''}
+        if it.get('error'):
+            row['error'] = it['error']
+        out.append(row)
+    return out
+
+
+def _pending_list_pub(key):
+    with PENDING_LOCK:
+        _pending_load_locked()
+        return _pending_public_items(PENDING.get(key) or [])
+
+
+def _pending_all_pub():
+    with PENDING_LOCK:
+        _pending_load_locked()
+        snapshot = [(k, list(v)) for k, v in PENDING.items() if v]
+    return [{'sessionId': sid, 'pid': pid_s, 'items': _pending_public_items(items)}
+            for (sid, pid_s), items in snapshot]
+
+
+def _pending_has(key):
+    with PENDING_LOCK:
+        _pending_load_locked()
+        return bool(PENDING.get(key))
+
+
+def _session_record_for(sid, pid=None):
+    """取目标窗口自己的 ~/.claude/sessions 记录：有 pid 直接读对应文件，否则按 sessionId 唯一匹配。"""
+    if pid not in (None, ''):
+        try:
+            f = SESS_DIR / (str(pid) + '.json')
+            d = json.loads(f.read_text(encoding='utf-8'))
+            if isinstance(d, dict) and str(d.get('sessionId') or '') == str(sid or '') and _pid_alive(d.get('pid')):
+                return d
+        except Exception:
+            pass
+        return None
+    return _find_live_record_by_sid(sid, None)
+
+
+def _window_busy(sid, pid=None):
+    """窗口是否正在处理上一轮 / 等你回应。是 → 新消息先留在待发送队列，等空闲再投递给 CLI。"""
+    rec = _session_record_for(sid, pid)
+    if not rec:
+        return False
+    sf = _find_session_file(sid)
+    act = None
+    try:
+        if sf and sf.is_file():
+            act = _transcript_activity(sf)
+    except Exception:
+        act = None
+    st, _ = _classify_interactive(rec.get('status') or 'idle', act, rec.get('waitingFor') or None)
+    # 只在窗口确实忙着处理上一轮时排队；「等你操作」时用户的消息应直接放行（否则可能永远发不出去）
+    return st == 'running'
+
+
+def _transcript_mtime(sid):
+    try:
+        sf = _find_session_file(sid)
+        return sf.stat().st_mtime if sf and sf.is_file() else 0
+    except Exception:
+        return 0
+
+
+def _pending_enqueue(key, text, imgs, msg_uuid=None, item_id=None):
+    item = {'id': str(item_id) if item_id else uuid.uuid4().hex, 'text': text,
+            'images': list(imgs or []), 'ts': time.time(),
+            'msg_uuid': str(msg_uuid) if msg_uuid else '', 'state': 'queued', 'error': None}
+    with PENDING_LOCK:
+        _pending_load_locked()
+        PENDING.setdefault(key, []).append(item)
+        _pending_save_locked()
+    _ensure_pending_loop()
+    return item
+
+
+def _pending_recall(sid, pid=None):
+    """把该窗口所有尚未投递的消息一次性收回（返回完整文本与图片，供输入框恢复）。
+    投递中的项不 pop、不假装成功；结果未知的项原样返回供核对。"""
+    sid = str(sid or '')
+    key = None
+    if pid not in (None, ''):
+        key = _pending_key(sid, pid)
+    elif sid:
+        with PENDING_LOCK:
+            _pending_load_locked()
+            cands = [k for k, v in PENDING.items() if k[0] == sid and v]
+        if len(cands) == 1:
+            key = cands[0]
+        elif len(cands) > 1:
+            return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个窗口存在待发送消息，无法确定收回哪个'}
+    if not key:
+        return {'ok': True, 'items': [], 'pending': []}
+    deadline = time.time() + 1.5
+    while time.time() < deadline:
+        with PENDING_LOCK:
+            if key not in _PENDING_INFLIGHT:
+                break
+        time.sleep(0.02)
+    with PENDING_LOCK:
+        if key in _PENDING_INFLIGHT:
+            return {'ok': False, 'code': 'busy', 'error': '消息正在投递，请稍后再按 Esc 收回'}
+        _pending_load_locked()
+        # 只收回未进入写传输的项；结果未知(error)的也一并交回供核对
+        cur = PENDING.get(key) or []
+        keep, got = [], []
+        for it in cur:
+            if it.get('state') == 'delivering':
+                keep.append(it)
+            else:
+                got.append(it)
+        if keep:
+            PENDING[key] = keep
+        else:
+            PENDING.pop(key, None)
+        _pending_save_locked()
+        if not keep:
+            _PENDING_GATES.pop(key, None)
+    out = [{'id': it['id'], 'text': it.get('text') or '', 'ts': it.get('ts'),
+            'images': [dict(x) for x in (it.get('images') or [])]} for it in got]
+    res = {'ok': True, 'items': out, 'pending': _pending_list_pub(key) if keep else []}
+    if keep:
+        res['error'] = '部分消息正在投递，未收回'
+    return res
+
+
+def _deliver_now(sid, pid_s, text, images=None, msg_uuid=None):
+    """按目标窗口类型投递：视图内窗口写 stdin；外部窗口走自己的 UDS。"""
+    minfo = _managed_lookup(sid)
+    if minfo is not None and str(minfo.get('pid')) == str(pid_s):
+        if msg_uuid:
+            return _managed_send(sid, text, images, msg_uuid=msg_uuid)
+        return _managed_send(sid, text, images)
+    recs = [r for r in _live_records_for_sid(sid) if str(r.get('pid')) == str(pid_s)]
+    if not recs:
+        return {'ok': False, 'code': 'not_running', 'error': '窗口已不在运行'}
+    if images:
+        return {'ok': False, 'code': 'images_text_only', 'error': '外部终端窗口的跨会话消息只支持文字；图片请发给视图内窗口'}
+    if _cross_session_mode() != 'accept':
+        return {'ok': False, 'code': 'needs_cross_session_setting', 'error': '需要先在设置里允许跨会话消息自动投递'}
+    return _uds_send(recs[0], text)
+
+
+def _pending_flush_tick():
+    """窗口空闲时把堆积的消息按先后顺序逐条投递；投递成功即移出队列（出现在会话消息行里）。
+    同一窗口严格串行：上一条投出后，等「窗口进入忙态」或「转录确实更新」才允许下一条。"""
+    with PENDING_LOCK:
+        _pending_load_locked()
+        keys = [k for k, v in PENDING.items() if v]
+    for key in keys:
+        sid, pid_s = key
+        with PENDING_LOCK:
+            items = PENDING.get(key)
+            if not items or key in _PENDING_INFLIGHT or items[0].get('error'):
+                continue
+            gate = _PENDING_GATES.get(key)
+            _PENDING_INFLIGHT.add(key)
+            it = dict(items[0])
+        try:
+            gate_ok = True
+            if gate is not None:
+                elapsed = time.time() - float(gate.get('ts') or 0)
+                if _window_busy(sid, pid_s):
+                    _PENDING_GATES.pop(key, None)       # 看到进入忙态：本轮跳过，空闲后正常放行
+                    gate_ok = False
+                else:
+                    mtime_now = _transcript_mtime(sid)
+                    if gate.get('mtime') is not None and mtime_now != gate.get('mtime') and elapsed >= 0.3:
+                        _PENDING_GATES.pop(key, None)   # 转录已动：让状态落定一拍，本轮不投下一条
+                    gate_ok = False
+            if gate_ok and _window_busy(sid, pid_s):
+                gate_ok = False
+            if not gate_ok:
+                continue
+            with PENDING_LOCK:
+                cur = PENDING.get(key) or []
+                tgt = next((x for x in cur if x.get('id') == it.get('id')), None)
+                if tgt is None:
+                    continue
+                tgt['state'] = 'delivering'
+                _pending_save_locked()
+            mtime_before = _transcript_mtime(sid)
+            res = _deliver_now(sid, pid_s, it.get('text') or '', (it.get('images') or None),
+                               msg_uuid=it.get('msg_uuid') or None)
+            if res.get('ok'):
+                with PENDING_LOCK:
+                    cur = PENDING.get(key)
+                    if cur:
+                        cur[:] = [x for x in cur if x.get('id') != it.get('id')]
+                        if not cur:
+                            PENDING.pop(key, None)
+                    _pending_save_locked()
+                _PENDING_GATES[key] = {'ts': time.time(), 'mtime': mtime_before}
+                if it.get('sched_label'):
+                    _mark_scheduled_dispatch(sid, pid_s, it.get('sched_label'))
+            elif res.get('code') == 'needs_cross_session_setting':
+                with PENDING_LOCK:
+                    for x in (PENDING.get(key) or []):
+                        if x.get('id') == it.get('id'):
+                            x['state'] = 'queued'
+                    _pending_save_locked()
+            else:
+                with PENDING_LOCK:
+                    for x in (PENDING.get(key) or []):
+                        if x.get('id') == it.get('id'):
+                            x['error'] = res.get('error') or res.get('code') or '投递失败'
+                            x['state'] = 'error'
+                    _pending_save_locked()
+        finally:
+            with PENDING_LOCK:
+                _PENDING_INFLIGHT.discard(key)
+
+
+def _pending_init():
+    with PENDING_LOCK:
+        _pending_load_locked()
+        has = any(PENDING.values())
+    if has:
+        _ensure_pending_loop()
+
+
+def _ensure_pending_loop():
+    global _PENDING_STARTED
+    with _PENDING_START_LOCK:
+        if _PENDING_STARTED:
+            return
+        _PENDING_STARTED = True
+
+    def loop():
+        while True:
+            try:
+                _pending_flush_tick()
+            except Exception as e:
+                _log_err('pending_queue loop', e)
+            time.sleep(0.25)
+
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def _recent_send_get(cmid):
+    if not cmid:
+        return None
+    with _RECENT_LOCK:
+        e = _RECENT_SEND_IDS.get(cmid)
+        if e and time.time() - e.get('ts', 0) <= 600:
+            return dict(e.get('result') or {})
+        if e:
+            _RECENT_SEND_IDS.pop(cmid, None)
+    return None
+
+
+def _recent_send_put(cmid, res):
+    if not cmid or not isinstance(res, dict):
+        return
+    with _RECENT_LOCK:
+        _RECENT_SEND_IDS[cmid] = {'ts': time.time(),
+                                  'result': {k: v for k, v in res.items() if k != 'duplicate'}}
+        while len(_RECENT_SEND_IDS) > 500:
+            try:
+                _RECENT_SEND_IDS.pop(next(iter(_RECENT_SEND_IDS)))
+            except Exception:
+                break
+
+
+def send_to_session(sid, text, pid=None, images=None, client_msg_id=None):
     if not isinstance(text, str):
         return {'ok': False, 'error': '消息文本类型不合法'}
     sid = str(sid or '')
@@ -1582,6 +2158,14 @@ def send_to_session(sid, text, pid=None, images=None):
         return {'ok': False, 'error': '消息为空'}
     if not sid:
         return {'ok': False, 'error': '缺少目标窗口'}
+    cmid = str(client_msg_id or '').strip()
+    if not _CMID_RE.match(cmid):
+        cmid = ''
+    if cmid:
+        prev = _recent_send_get(cmid)
+        if prev is not None:
+            prev['duplicate'] = True
+            return prev
     minfo = _managed_lookup(sid)
     recs = _live_records_for_sid(sid)
     cand_pids = set()
@@ -1590,31 +2174,72 @@ def send_to_session(sid, text, pid=None, images=None):
     for r in recs:
         cand_pids.add(str(r.get('pid')))
     pid_s = '' if pid in (None, '') else str(pid)
+    target_pid = ''
+    target_managed = False
     if pid_s:
         if minfo is not None and str(minfo.get('pid')) == pid_s:
-            return _managed_send(sid, text, imgs)
-        recs2 = [r for r in recs if str(r.get('pid')) == pid_s]
-        if not recs2:
-            return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消发送'}
-        if imgs:
-            return {'ok': False, 'code': 'images_text_only', 'error': '外部终端窗口的跨会话消息只支持文字；图片请发给视图内窗口'}
-        if _cross_session_mode() != 'accept':
-            return {'ok': False, 'code': 'needs_cross_session_setting',
-                    'error': '需要先在设置里允许跨会话消息自动投递'}
-        return _uds_send(recs2[0], text)
-    if minfo is not None and len(cand_pids) <= 1:
-        return _managed_send(sid, text, imgs)
-    if len(cand_pids) > 1:
-        return {'ok': False, 'code': 'ambiguous',
-                'error': '该会话有多个运行中的窗口进程，无法确定发送对象；请从左侧选择具体窗口后重试'}
-    if not recs:
-        return {'ok': False, 'code': 'not_running', 'error': '该会话窗口未在运行'}
-    if imgs:
-        return {'ok': False, 'code': 'images_text_only', 'error': '外部终端窗口的跨会话消息只支持文字；图片请发给视图内窗口'}
-    if _cross_session_mode() != 'accept':
-        return {'ok': False, 'code': 'needs_cross_session_setting',
-                'error': '需要先在设置里允许跨会话消息自动投递'}
-    return _uds_send(recs[0], text)
+            target_pid = pid_s
+            target_managed = True
+        else:
+            recs2 = [r for r in recs if str(r.get('pid')) == pid_s]
+            if not recs2:
+                return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消发送'}
+            if imgs:
+                return {'ok': False, 'code': 'images_text_only', 'error': '外部终端窗口的跨会话消息只支持文字；图片请发给视图内窗口'}
+            if _cross_session_mode() != 'accept':
+                return {'ok': False, 'code': 'needs_cross_session_setting',
+                        'error': '需要先在设置里允许跨会话消息自动投递'}
+            target_pid = pid_s
+    else:
+        if minfo is not None and len(cand_pids) <= 1:
+            target_pid = str(minfo.get('pid')) if minfo.get('pid') is not None else ''
+            target_managed = True
+        elif len(cand_pids) > 1:
+            return {'ok': False, 'code': 'ambiguous',
+                    'error': '该会话有多个运行中的窗口进程，无法确定发送对象；请从左侧选择具体窗口后重试'}
+        elif not recs:
+            return {'ok': False, 'code': 'not_running', 'error': '该会话窗口未在运行'}
+        else:
+            if imgs:
+                return {'ok': False, 'code': 'images_text_only', 'error': '外部终端窗口的跨会话消息只支持文字；图片请发给视图内窗口'}
+            if _cross_session_mode() != 'accept':
+                return {'ok': False, 'code': 'needs_cross_session_setting',
+                        'error': '需要先在设置里允许跨会话消息自动投递'}
+            target_pid = str(recs[0].get('pid'))
+    key = _pending_key(sid, target_pid)
+    # 重复提交（同 client_msg_id）：若还在队列里，直接返回原项，不重复入队
+    with PENDING_LOCK:
+        _pending_load_locked()
+        cur_items = PENDING.get(key) or []
+        dup = next((x for x in cur_items if cmid and x.get('id') == cmid), None)
+    if dup is not None:
+        pub = _pending_list_pub(key)
+        out = {'ok': True, 'queued': True, 'item_id': dup['id'], 'pending': pub,
+               'pending_count': len(pub), 'duplicate': True}
+        if dup.get('msg_uuid'):
+            out['message_uuid'] = dup['msg_uuid']
+        _recent_send_put(cmid, out)
+        return out
+    msg_uuid = str(uuid.uuid4()) if target_managed else ''
+    item_id = cmid or uuid.uuid4().hex
+    # 正在处理或已有堆积 → 先入队，等窗口空闲自动投递；期间按 Esc 可统一收回输入框
+    if _pending_has(key) or _window_busy(sid, target_pid):
+        item = _pending_enqueue(key, text, imgs, msg_uuid=msg_uuid, item_id=item_id)
+        pub = _pending_list_pub(key)
+        out = {'ok': True, 'queued': True, 'item_id': item['id'], 'pending': pub, 'pending_count': len(pub)}
+        if msg_uuid:
+            out['message_uuid'] = msg_uuid
+        _recent_send_put(cmid, out)
+        return out
+    res = _deliver_now(sid, target_pid, text, imgs or None, msg_uuid=(msg_uuid or None))
+    if isinstance(res, dict) and res.get('ok'):
+        res = dict(res)
+        res['queued'] = False
+        res['item_id'] = item_id
+        if msg_uuid:
+            res['message_uuid'] = res.get('message_uuid') or msg_uuid
+        _recent_send_put(cmid, res)
+    return res
 
 
 def close_session(sid, pid=None):
@@ -2249,13 +2874,45 @@ def _cron_valid(expr):
     return True
 
 
+def _cron_dow_match(field, wd):
+    """星期字段（0 与 7 都表示周日，1–6 为周一至周六；支持 * / 步长 / a-b 区间 / 逗号列表）。"""
+    def _norm(v):
+        return 0 if v == 7 else v
+    for part in str(field or '*').strip().split(','):
+        part = part.strip()
+        if not part:
+            continue
+        m = re.match(r'^(\*|\d+(?:-\d+)?)(?:/(\d+))?$', part)
+        if not m:
+            return False
+        step = int(m.group(2)) if m.group(2) else 1
+        if step <= 0:
+            return False
+        base = m.group(1)
+        if base == '*':
+            vals = range(0, 7, step)
+        elif '-' in base:
+            a, b = map(int, base.split('-', 1))
+            if a < 0 or b > 7 or a > b:
+                return False
+            vals = range(a, b + 1, step)
+        else:
+            v = int(base)
+            if v < 0 or v > 7:
+                return False
+            vals = [v]
+        if any(_norm(v) == wd for v in vals):
+            return True
+    return False
+
+
 def _cron_match(expr, dt):
     parts = str(expr or '').strip().split()
     if len(parts) != 5:
         return False
     minute, hour, dom, month, dow = parts
     wd = (dt.weekday() + 1) % 7          # 0=Sunday
-    dow_ok = _cron_field_match(dow.replace('7', '0'), wd, 0, 6) or (str(dow).strip() == '7')
+    dow_ok = _cron_dow_match(dow, wd)
     return (_cron_field_match(minute, dt.minute, 0, 59)
             and _cron_field_match(hour, dt.hour, 0, 23)
             and _cron_field_match(dom, dt.day, 1, 31)
@@ -2275,6 +2932,44 @@ def _compose_task_text(task):
     return '\n\n'.join(parts)
 
 
+def _ms_num(v):
+    if v in (None, '') or isinstance(v, bool):
+        return None
+    try:
+        x = float(v)
+    except Exception:
+        return None
+    if x != x or x in (float('inf'), float('-inf')):
+        return None
+    return int(x)
+
+
+def _task_in_window(task, now=None):
+    """定时任务的起止时间窗口（按分钟对齐；含开始分钟与结束分钟）。无起止时间的旧任务视为全程有效。"""
+    start = task.get('startAt')
+    end = task.get('endAt')
+    if start in (None, '') and end in (None, ''):
+        return True
+    try:
+        if isinstance(now, datetime):
+            now_ms = int(now.timestamp() * 1000)
+        elif isinstance(now, (int, float)):
+            now_ms = int(now * 1000)
+        else:
+            now_ms = int(time.time() * 1000)
+    except Exception:
+        now_ms = int(time.time() * 1000)
+    now_min = now_ms - (now_ms % 60000)
+    try:
+        if start not in (None, '') and now_min < int(float(start)):
+            return False
+        if end not in (None, '') and now_min > int(float(end)):
+            return False
+    except Exception:
+        return True
+    return True
+
+
 def _custom_task_create(d):
     desc = str(d.get('description') or '').strip()
     cron = str(d.get('cron') or '').strip()
@@ -2287,6 +2982,16 @@ def _custom_task_create(d):
         return {'ok': False, 'error': '定时规则不能为空'}
     if not _cron_valid(cron):
         return {'ok': False, 'error': 'cron 格式应为 5 段：分 时 日 月 周'}
+    has_s = d.get('startAt') not in (None, '')
+    has_e = d.get('endAt') not in (None, '')
+    if has_s != has_e:
+        return {'ok': False, 'error': '开始时间与结束时间需同时提供'}
+    start_ms = _ms_num(d.get('startAt'))
+    end_ms = _ms_num(d.get('endAt'))
+    if has_s and (start_ms is None or end_ms is None):
+        return {'ok': False, 'error': '开始/结束时间格式不合法'}
+    if has_s and end_ms <= start_ms:
+        return {'ok': False, 'error': '结束时间必须晚于开始时间'}
     if not sid:
         return {'ok': False, 'error': '必须选择一个执行窗口'}
     pid = d.get('windowPid')
@@ -2301,6 +3006,7 @@ def _custom_task_create(d):
     task = {
         'id': 'c' + uuid.uuid4().hex[:8], 'title': title or desc.split('\n')[0][:40],
         'cron': cron, 'description': desc, 'resources': res,
+        'startAt': start_ms, 'endAt': end_ms,
         'windowSessionId': sid, 'windowPid': w.get('pid'), 'windowLabel': w.get('label') or '',
         'createdAt': time.time(), 'enabled': True,
         'lastFiredAt': None, 'lastFiredKey': '', 'lastResult': None, 'lastError': None,
@@ -2312,6 +3018,28 @@ def _custom_task_create(d):
     return {'ok': True, 'id': task['id'], 'composed': _compose_task_text(task)}
 
 
+def _note_task_sent(task, res):
+    """定时任务文本成功发出后：直接投递 → 记窗口提示；还在队列里 → 给队列项打标（投出时再记）。"""
+    if not isinstance(res, dict) or not res.get('ok'):
+        return
+    label = _task_short_label(task.get('title') or task.get('description') or task.get('id'))
+    if not label:
+        return
+    if res.get('queued'):
+        iid = str(res.get('item_id') or '')
+        if not iid:
+            return
+        with PENDING_LOCK:
+            _pending_load_locked()
+            for items in PENDING.values():
+                for x in items:
+                    if str(x.get('id')) == iid:
+                        x['sched_label'] = label
+            _pending_save_locked()
+    else:
+        _mark_scheduled_dispatch(task.get('windowSessionId') or '', task.get('windowPid'), label)
+
+
 def _custom_task_run(task_id):
     with CTASK_LOCK:
         tasks = _custom_tasks_load()
@@ -2321,6 +3049,7 @@ def _custom_task_run(task_id):
         return {'ok': False, 'error': '任务不存在'}
     text = _compose_task_text(t)
     res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'))
+    _note_task_sent(t, res)
     fired = time.time()
     with CTASK_LOCK:
         tasks = _custom_tasks_load()
@@ -2386,11 +3115,7 @@ def _custom_scheduler_tick(now=None):
                 continue
             if snapshot.get('lastFiredKey') == key or _SCHED_FIRED_MEMO.get(tid) == key:
                 continue
-            try:
-                created = int(snapshot.get('createdAt') or 0)
-            except (TypeError, ValueError):
-                created = 0
-            if created // 60 == int(time.time()) // 60:
+            if not _task_in_window(snapshot, now):
                 continue
             if not _cron_match(snapshot.get('cron') or '', now):
                 continue
@@ -2400,6 +3125,7 @@ def _custom_scheduler_tick(now=None):
             _SCHED_FIRED_MEMO[tid] = key
             text = _compose_task_text(task)
             res = send_to_session(task.get('windowSessionId') or '', text, pid=task.get('windowPid'))
+            _note_task_sent(task, res)
             _custom_task_finish(tid, key, res)
         except Exception as e:
             _log_err(f'custom_scheduler task={tid}', e)
@@ -2432,11 +3158,7 @@ def _tasks_list():
         tasks = d.get('tasks') or []
     except Exception:
         tasks = []
-    state = None
-    try:
-        state = json.loads((HOME / 'Desktop' / 'gpt_handoff' / '每日情报' / '.task_state.json').read_text(encoding='utf-8'))
-    except Exception:
-        pass
+    state = _desktop_cached('task_state', None)
     hooks = []
     for h in ('task-due-guard.sh', 'longtask-schedule-guard.sh', 'preplan-remind.sh'):
         p = HOOKS_DIR / h
@@ -3896,7 +4618,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/session/send':
                 self._send(200, send_to_session(d.get('sessionId') or '', d.get('text') or '', pid=d.get('pid'),
-                                                images=d.get('images')))
+                                                images=d.get('images'), client_msg_id=d.get('client_msg_id')))
+                return
+            if path == '/api/session/queue/recall':
+                self._send(200, _pending_recall(d.get('sessionId') or '', pid=d.get('pid')))
                 return
             if path == '/api/open_url':
                 self._send(200, _open_external_url(d))
@@ -4008,6 +4733,11 @@ def _say(msg):
 
 
 def main():
+    try:
+        import faulthandler, signal
+        faulthandler.register(signal.SIGUSR1)   # 排障：kill -USR1 <pid> 把各线程 Python 栈打到 stderr(server.log)
+    except Exception:
+        pass
     ap = argparse.ArgumentParser()
     ap.add_argument('--port', type=int, default=8765)
     ap.add_argument('--open', action='store_true', help='启动后自动在默认浏览器打开界面')
@@ -4032,6 +4762,8 @@ def main():
     srv.daemon_threads = True
     _start_switchkit_server()
     _start_custom_scheduler()
+    _pending_init()
+    _start_desktop_cache()
     _say(f'Claude Helm v1.0.0 → {base_url}')
     if want_open:
         def _delayed_open():
