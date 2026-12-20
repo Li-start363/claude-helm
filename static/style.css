@@ -1607,3 +1607,9 @@ body[data-theme="paper"] {
 .app-upd-meta { font-size: 11.5px; color: var(--muted); margin-top: 5px; line-height: 1.5; }
 .app-ver-box .cli-ver-actions .btn-ghost { text-decoration: none; display: inline-flex; align-items: center; }
 .tab.has-update::after { content: ''; display: inline-block; width: 6px; height: 6px; border-radius: 50%; background: var(--err); margin-left: 5px; vertical-align: middle; }
+
+/* API 请求失败（断网/上游错误）消息样式 */
+.msg.assistant.is-error .avatar.asst.err-av { background: var(--err); color: #fff; }
+.msg.assistant.is-error .msg-body { width: 100%; }
+.api-err-tag { display: inline-block; margin-bottom: 5px; padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600; color: var(--err); background: var(--c-fbeeea); border: 1px solid var(--err); }
+.msg.assistant.is-error .content.api-error-text { border-left: 3px solid var(--err); padding: 6px 10px; border-radius: 0 8px 8px 0; background: var(--c-fbeeea); color: var(--text); }

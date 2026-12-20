@@ -234,7 +234,7 @@ def _parse_events(path):
     cwd = None
     version = None
     git_branch = None
-    counts = {'user_text': 0, 'assistant_text': 0, 'thinking': 0, 'tools': 0, 'tool_error': 0}
+    counts = {'user_text': 0, 'assistant_text': 0, 'thinking': 0, 'tools': 0, 'tool_error': 0, 'api_error': 0}
     ts_first = None
     ts_last = None
     last_model = None
@@ -261,6 +261,24 @@ def _parse_events(path):
             continue
         content = msg.get('content')
         if typ == 'assistant':
+            blocks = content if isinstance(content, list) else ([{'type': 'text', 'text': content}] if isinstance(content, str) else [])
+            if o.get('isApiErrorMessage'):
+                texts = []
+                for b in blocks:
+                    if isinstance(b, dict) and b.get('type') == 'text':
+                        t = b.get('text') or ''
+                        if t.strip():
+                            texts.append(t)
+                raw_err = '\n'.join(texts).strip() or 'API 请求失败'
+                err_field = o.get('error')
+                if isinstance(err_field, dict):
+                    err_code = str(err_field.get('type') or err_field.get('message') or err_field.get('code') or '')[:80]
+                else:
+                    err_code = str(err_field or '')[:80]
+                events.append({'role': 'assistant', 'kind': 'api_error', 'text': _clip(raw_err, MAX_TEXT),
+                               'error': err_code, 'is_error': True, 'ts': o.get('timestamp')})
+                counts['api_error'] += 1
+                continue
             if msg.get('model'):
                 last_model = msg.get('model')
             if o.get('requestedModel'):
@@ -270,7 +288,6 @@ def _parse_events(path):
                 used = (u.get('input_tokens') or 0) + (u.get('cache_read_input_tokens') or 0) + (u.get('cache_creation_input_tokens') or 0)
                 if used:
                     last_used = used
-            blocks = content if isinstance(content, list) else ([{'type': 'text', 'text': content}] if isinstance(content, str) else [])
             for b in blocks:
                 if not isinstance(b, dict):
                     continue
@@ -445,6 +462,8 @@ def _transcript_activity(path):
     turn_ended = None            # 尾段最后一条事件是否为回合结束标记
     last_user_text = ''
     last_user_ts = None
+    api_error_ts = None
+    api_error_text = ''
     for raw in _tail_chunk(path):
         try:
             o = json.loads(raw)
@@ -467,6 +486,14 @@ def _transcript_activity(path):
         if not isinstance(content, list):
             continue
         if typ == 'assistant':
+            if o.get('isApiErrorMessage'):
+                api_error_ts = o.get('timestamp') or '1'
+                _txts = [str(b.get('text') or '') for b in content
+                         if isinstance(b, dict) and b.get('type') == 'text' and str(b.get('text') or '').strip()]
+                api_error_text = '\n'.join(_txts).strip()[:500] or 'API 请求失败'
+                continue
+            api_error_ts = None
+            api_error_text = ''
             if msg.get('model'):
                 last_model = msg.get('model')
             if o.get('requestedModel'):
@@ -484,6 +511,8 @@ def _transcript_activity(path):
         else:
             if o.get('isMeta'):
                 continue
+            api_error_ts = None
+            api_error_text = ''
             texts = []
             for b in content:
                 if not isinstance(b, dict):
@@ -509,6 +538,9 @@ def _transcript_activity(path):
         'model': last_model, 'requested_model': requested_model,
         'context_used': last_used,
         'turn_ended': turn_ended,
+        'api_error': bool(api_error_ts),
+        'api_error_ts': api_error_ts,
+        'api_error_text': api_error_text,
         'last_user_text': last_user_text,
         'last_user_ts': last_user_ts,
     }
@@ -806,18 +838,26 @@ def _classify_interactive(raw_status, act, waiting_for=None):
     pending_user = (act or {}).get('pending_user') or []
     pending = (act or {}).get('pending') or []
     rs = (raw_status or '').lower()
+    last_age = _iso_age((act or {}).get('last_ts')) if act else None
+    api_err = bool((act or {}).get('api_error'))
+    if api_err and not waiting_for and not pending_user and (last_age is None or last_age >= 1.5):
+        return 'waiting', 'API 请求失败（可能断网或上游服务异常），请检查网络后重试'
     if rs == 'waiting':
         wf = waiting_for or 'input needed'
         return 'needs_user', WAITING_FOR_LABELS.get(wf, '等待你操作：' + wf)
     if waiting_for and rs != 'busy':
         return 'needs_user', WAITING_FOR_LABELS.get(waiting_for, '等待你操作：' + waiting_for)
     if rs == 'busy':
+        if act and act.get('turn_ended') is True and last_age is not None and last_age >= 2:
+            return 'waiting', '会话状态 busy 滞后，转录回合已结束'
         why = '会话 busy'
         if waiting_for:
             why += f'（waitingFor 残留：{waiting_for}）'
         if pending:
             why += ' · 正在执行 ' + ', '.join(pending[:2])
         return 'running', why
+    if rs == 'idle' and api_err:
+        return 'waiting', 'API 请求失败（可能断网或上游服务异常），请检查网络后重试'
     if rs == 'shell':
         return 'running', '会话处于 shell 状态（后台命令是否仍在执行未确认）'
     if rs == 'idle':
@@ -934,7 +974,7 @@ def list_windows():
                 'status': raw_status, 'waitingFor': waiting_for,
                 'shell_flag': (raw_status or '').lower() == 'shell',
                 'state': st, 'state_label': STATE_LABELS.get(st, st),
-                'state_reason': reason,
+                'state_reason': reason, 'api_error': bool((act or {}).get('api_error')),
                 'cwd': d.get('cwd') or '', 'startedAt': d.get('startedAt'),
                 'updatedAt': updated_ms, 'updated_ts': updated_ts, 'opened_ts': opened_ts,
                 'title': meta.get('title') or (minfo.get('name') if minfo else '') or d.get('name') or sid[:8],
@@ -3817,6 +3857,7 @@ def _app_version_state(force=False):
     if not reason and err:
         reason = f'检查更新失败：{err}'
     can_install = bool(has_update and asset and sha and not reason and fresh)
+    channel_ahead = bool(cur_v and lat_v and cur_v > lat_v)
     with _APP_LOCK:
         fetched_ts = float(_APP_RELEASE_CACHE.get('ts') or 0.0)
     out = {
@@ -3824,6 +3865,7 @@ def _app_version_state(force=False):
         'app_version': cur, 'current_version': cur,
         'latest_version': latest, 'latest': latest,
         'has_update': has_update,
+        'channel_ahead': channel_ahead,
         'tag': (rel or {}).get('tag') or '',
         'release_url': (rel or {}).get('html_url') or APP_RELEASES_PAGE,
         'release_name': (rel or {}).get('name') or '',

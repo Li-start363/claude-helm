@@ -237,6 +237,11 @@
       if (cm) return `<div class="msg user" data-evkey="${esc(evkey)}"><div class="avatar user">⌘</div><div class="bubble ghost">${esc(cm[1])}</div></div>`;
       return `<div class="msg user" data-evkey="${esc(evkey)}"><div class="avatar user" data-user-avatar="1" title="点击更换头像">${esc(state.userEmoji || '🧑')}</div><div class="bubble">${esc(ut).replace(/\n/g, '<br>')}</div></div>`;
     }
+    if (ev.kind === 'api_error') {
+      const label = ev.error ? `API 请求失败（${esc(ev.error)}）` : 'API 请求失败';
+      const tip = '上游 API 请求失败，通常是网络断开或服务异常；检查网络后可重新发送。';
+      return `<div class="msg assistant is-error" data-evkey="${esc(evkey)}" title="${esc(tip)}"><div class="avatar asst err-av">!</div><div class="msg-body"><div class="api-err-tag">${label}</div><div class="content api-error-text">${md(ev.text || 'API 请求失败')}</div></div></div>`;
+    }
     if (ev.kind === 'text' && ev.role === 'assistant') {
       return `<div class="msg assistant" data-evkey="${esc(evkey)}"><div class="avatar asst">✳</div><div class="msg-body"><div class="content">${md(ev.text)}</div></div></div>`;
     }
@@ -2487,7 +2492,8 @@
       return;
     }
     const w = currentWindow();
-    const running = !!(w && (w.state === 'running' || w.state === 'scheduled'));
+    const lastRow = rows.length ? rows[rows.length - 1] : null;
+    const running = !!(w && (w.state === 'running' || w.state === 'scheduled') && !(lastRow && lastRow.kind === 'api_error'));
     const units = [];
     let cur = null;
     rows.forEach((ev, i) => {
@@ -3188,6 +3194,7 @@
     } else {
       if (cur) line = `当前版本 <b>v${esc(cur)}</b>`;
       if (v.has_update && lat) line += ` → 最新版本 <b>v${esc(lat)}</b>`;
+      else if (v.channel_ahead && lat) line += `${cur ? ' · ' : ''}本地/预览版（发布通道最新 v${esc(lat)}）`;
       else if (lat) line += `${cur ? ' · ' : ''}已是最新版本（最新 v${esc(lat)}）`;
       if (!lat && v.error) line = `${cur ? `当前版本 <b>v${esc(cur)}</b> · ` : ''}<span class="err">检查更新失败：${esc(v.error)}</span>`;
       if (v.error) extra += `<div class="cli-ver-time">${esc(v.error)}</div>`;
