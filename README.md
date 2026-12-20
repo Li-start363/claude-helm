@@ -2,9 +2,9 @@
 
 [中文](README.md) | [English](README.en.md)
 
-![Claude Helm 总览](docs/screenshot-overview.png)
+![Claude Helm 总览](docs/screenshots/01-总览-白玉.png)
 
-![Claude Helm MCP 推荐](docs/screenshot-mcp.png)
+![Claude Helm 会话窗格](docs/screenshots/02-会话-CLI复刻-白玉.png)
 
 > 轻巧的 Claude Code CLI 本机可视化工作台：多窗口巡视、会话接续/压缩、模型路由、定时任务、MCP 与记忆 / Skills，都收在一个本地网页里。
 
@@ -25,13 +25,7 @@
 
 ## 界面截图
 
-截图为演示数据（`demo-*`），不涉及真实用户信息。
-
-![总览（白玉主题）](docs/screenshots/01-总览-白玉.png)
-*总览（白玉主题）：多窗口、上下文进度、钩子注入状态、子代理与后台任务*
-
-![会话窗格（CLI 复刻，白玉主题）](docs/screenshots/02-会话-CLI复刻-白玉.png)
-*会话窗格：Claude Code CLI 风格输出（白玉主题）*
+截图为演示数据（`demo-*`），不涉及真实用户信息；顶部两幅为总览与会话窗格（白玉主题），其余四幅如下。
 
 ![会话窗格（墨夜主题）](docs/screenshots/03-会话-墨夜主题.png)
 *会话窗格：墨夜主题*

@@ -2,9 +2,9 @@
 
 [中文](README.md) | **English**
 
-![Claude Helm overview](docs/screenshot-overview.png)
+![Claude Helm overview](docs/screenshots/01-总览-白玉.png)
 
-![Claude Helm MCP catalog](docs/screenshot-mcp.png)
+![Claude Helm chat pane](docs/screenshots/02-会话-CLI复刻-白玉.png)
 
 > A lightweight local cockpit for the Claude Code CLI: watch multiple sessions, send messages, continue/compact context, route models, manage scheduled tasks, MCP servers, memory and Skills — all in one native macOS window.
 
@@ -25,13 +25,7 @@ Current version: **v1.1.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Screenshots
 
-Screenshots use demo data (`demo-*`) and contain no real user information.
-
-![Overview (White theme)](docs/screenshots/01-总览-白玉.png)
-*Overview (White theme): windows, context usage, hooks status, subagents and background tasks*
-
-![Chat pane (CLI replica, White theme)](docs/screenshots/02-会话-CLI复刻-白玉.png)
-*Chat pane: Claude Code CLI-style output (White theme)*
+Screenshots use demo data (`demo-*`) and contain no real user information. The top two show the overview and chat pane (White theme); the other four follow.
 
 ![Chat pane (Night theme)](docs/screenshots/03-会话-墨夜主题.png)
 *Chat pane: Night theme*
