@@ -988,6 +988,13 @@
       renderNewWinModelStatus();
     }
   }
+  const NW_DEF_KEYS = { router: 'helm_nw_router_default', skip: 'helm_nw_skip_default' };
+  function readNwDefault(kind) {
+    try { const v = localStorage.getItem(NW_DEF_KEYS[kind]); return v === '1' ? true : (v === '0' ? false : null); } catch (e) { return null; }
+  }
+  function writeNwDefault(kind, on) {
+    try { localStorage.setItem(NW_DEF_KEYS[kind], on ? '1' : '0'); } catch (e) {}
+  }
   function openNewWinModal() {
     const m = document.getElementById('new-win-modal');
     if (!m) return;
@@ -996,8 +1003,13 @@
     const t = document.getElementById('nw-text'); if (t) t.value = '';
     const c = document.getElementById('nw-cwd'); if (c) c.value = state.newCwd || '';
     const injected = !!(state.route && state.route.injected);
-    const r = document.getElementById('nw-router'); if (r) { r.checked = !!(state.newRouter && injected); r.disabled = !injected; r.title = injected ? '' : '尚未注入：请先到「路由 → 双层路由」点「注入角色分离/执行机制」'; }
-    const sk = document.getElementById('nw-skip'); if (sk) sk.checked = state.skipPerms !== false;
+    const routerDef = readNwDefault('router') === true && injected;
+    const r = document.getElementById('nw-router'); if (r) { r.checked = routerDef || !!(state.newRouter && injected); r.disabled = !injected; r.title = injected ? '' : '尚未注入：请先到「路由 → 双层路由」点「注入角色分离/执行机制」'; }
+    const rd = document.getElementById('nw-router-def'); if (rd) { rd.checked = routerDef; rd.disabled = !injected; rd.title = injected ? '勾选后，以后打开「新建窗口」时默认勾选「经双层路由」' : '尚未注入：请先到「路由 → 双层路由」点「注入角色分离/执行机制」'; }
+    const skipRaw = readNwDefault('skip');
+    const skipDef = skipRaw === null ? (state.skipPerms !== false) : skipRaw;
+    const sk = document.getElementById('nw-skip'); if (sk) sk.checked = skipDef;
+    const sd = document.getElementById('nw-skip-def'); if (sd) sd.checked = skipDef;
     renderNewWinModelStatus();
     m.classList.remove('hidden');
     fetchNewWinModels();
@@ -1206,7 +1218,7 @@
       <div class="rw-note">处理规则分数绑定打分时的两层模型，换任一层模型需重新打分。打分约 20 次模型调用、2–5 分钟，由你的供应商计费。<button class="btn-ghost sm" id="rt-open-debug">打开完整调试台</button></div>
     </div>`;
     el.innerHTML = routeTabsHtml() + `<div class="ov-head"><div class="ov-title-row"><h2>双层路由 <span class="ov-count">${r.ok ? '决策 + 执行' : '未就绪'}</span></h2></div></div>
-      <div class="route-warn"><b>⚠ 使用双层路由需要保持本软件运行</b>：请求经本软件内置代理 <code>http://127.0.0.1:8787</code> 自动分流到决策层 / 执行层；软件关闭后路由不可用（可切回「直通」直连）。新窗口默认不勾选「经双层路由」，需要路由时手动勾选。${r.proxy_ok === false ? `<br><b style="color:var(--err)">代理异常：${esc(r.proxy_error || '8787 不可用')}</b>` : ''}</div>
+      <div class="route-warn"><b>⚠ 使用双层路由需要保持本软件运行</b>：请求经本软件内置代理 <code>http://127.0.0.1:8787</code> 自动分流到决策层 / 执行层；软件关闭后路由不可用（可切回「直通」直连）。新窗口默认不勾选「经双层路由」（可在新建窗口里勾选「默认开启」记住），需要路由时手动勾选。${r.proxy_ok === false ? `<br><b style="color:var(--err)">代理异常：${esc(r.proxy_error || '8787 不可用')}</b>` : ''}</div>
       ${wizardHtml}
       <div class="inject-bar">
         <button class="btn-primary" id="rt-inject">${r.injected ? '重新注入机制' : '注入角色分离 / 执行机制'}</button>
@@ -1216,7 +1228,7 @@
         <label class="rt-debugchk ${r.injected ? '' : 'disabled'}" title="${r.injected ? '需要调试时勾选，再点右侧打开调试台（内置 switchkit 运行台）' : '先注入机制后才能开启调试'}"><input type="checkbox" id="rt-debug-flag" ${r.injected ? '' : 'disabled'} ${state.routeDebug ? 'checked' : ''}> 需要调试</label>
         <button class="btn-ghost" id="rt-debug-open" ${(r.injected && state.routeDebug) ? '' : 'disabled'} title="打开内置 switchkit 调试台">🔧 打开调试台 →</button>
       </div>
-      <div class="route-note">只想用一个模型：切到「直通」选供应商即可。想用决策层 / 执行层分离：点上面按钮一键写入本机机制配置与提示词；新窗口需要路由时手动勾选「经双层路由」（默认不勾选）。${r.router_default ? '（已注入）' : ''} 与独立版 switchkit 共用 ~/.config/switchkit 配置；请勿同时运行独立版占用 8787。</div>
+      <div class="route-note">只想用一个模型：切到「直通」选供应商即可。想用决策层 / 执行层分离：点上面按钮一键写入本机机制配置与提示词；新窗口需要路由时手动勾选「经双层路由」（可在新建窗口里勾选「默认开启」记住）。${r.router_default ? '（已注入）' : ''} 与独立版 switchkit 共用 ~/.config/switchkit 配置；请勿同时运行独立版占用 8787。</div>
       <datalist id="rt-models-route">${list.map(opt).join('')}</datalist>
       <div class="route-top">${layerCard('dec', '决策层（经双层路由时生效）', dec)}${layerCard('exe', '执行层（经双层路由时生效）', exe)}</div>
       <div class="route-bar">
@@ -3575,6 +3587,16 @@
     if (mhClose) mhClose.addEventListener('click', closeMechHint);
     const mhModal = document.getElementById('mech-hint-modal');
     if (mhModal) mhModal.addEventListener('click', (e) => { if (e.target === mhModal) closeMechHint(); });
+    const nwRouterDef = document.getElementById('nw-router-def');
+    if (nwRouterDef) nwRouterDef.addEventListener('change', () => {
+      writeNwDefault('router', nwRouterDef.checked);
+      const r = document.getElementById('nw-router'); if (r) r.checked = nwRouterDef.checked;
+    });
+    const nwSkipDef = document.getElementById('nw-skip-def');
+    if (nwSkipDef) nwSkipDef.addEventListener('change', () => {
+      writeNwDefault('skip', nwSkipDef.checked);
+      const sk = document.getElementById('nw-skip'); if (sk) sk.checked = nwSkipDef.checked;
+    });
     applyChatFont(state.chatFont, false);
     applySidebarCollapsed(state.sidebarCollapsed, false);
     const sbt = document.getElementById('sidebar-toggle');

@@ -568,6 +568,9 @@ mark.hl { background: var(--c-f7dd8a); color: inherit; border-radius: 2px; paddi
 /* v2.3 fixes */
 .prov-form label.chk { flex-direction: row; align-items: center; gap: 6px; color: var(--c-5b564f); font-size: 12px; }
 .prov-form label.chk input { width: auto; padding: 0; }
+.nw-opt-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.nw-opt-row label.chk-def { flex: none; margin-left: auto; color: var(--muted); font-size: 11.5px; }
+.nw-opt-row label.chk-def input { width: auto; padding: 0; }
 
 /* v2.4: skills / 自定义定时 / MCP 描述 */
 .mem-tabs { margin-bottom: 10px; }

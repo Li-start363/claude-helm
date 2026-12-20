@@ -183,8 +183,14 @@
       <label>模型（可选，默认当前通道）<select id="nw-model"><option value="">默认（当前通道）</option></select></label>
       <div id="nw-model-status" class="pf-status"></div>
       <label>工作目录（可选，默认主目录）<span class="path-pick-wrap"><input id="nw-cwd" readonly placeholder="点击 📁 选择文件夹（留空 = 主目录）" title="点击选择工作目录"><button type="button" class="path-pick-btn" id="nw-cwd-pick" title="选择文件夹">📁</button></span></label>
-      <label class="chk"><input type="checkbox" id="nw-router"> 经双层路由</label>
-      <label class="chk" title="不勾选时遇到权限确认将按 CLI 默认权限处理（可能等待确认）"><input type="checkbox" id="nw-skip"> 跳过权限确认（自动执行工具，有风险）</label>
+      <div class="nw-opt-row">
+        <label class="chk"><input type="checkbox" id="nw-router"> 经双层路由</label>
+        <label class="chk chk-def" title="勾选后，以后打开「新建窗口」时默认勾选「经双层路由」"><input type="checkbox" id="nw-router-def"> 默认开启</label>
+      </div>
+      <div class="nw-opt-row">
+        <label class="chk" title="不勾选时遇到权限确认将按 CLI 默认权限处理（可能等待确认）"><input type="checkbox" id="nw-skip"> 跳过权限确认（自动执行工具，有风险）</label>
+        <label class="chk chk-def" title="勾选后，以后打开「新建窗口」时默认勾选「跳过权限确认」"><input type="checkbox" id="nw-skip-def"> 默认开启</label>
+      </div>
       <div class="pf-actions"><button class="btn-primary" id="nw-create">创建窗口</button><button class="btn-ghost" id="nw-cancel">取消</button></div>
     </div>
   </div>
