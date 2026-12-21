@@ -9,6 +9,7 @@
 - 改进：**待发消息按原生 CLI 方式「步骤间隙自动插入」（mid-turn 队列）**——此前窗口忙时发的消息要等整轮任务结束才投递；现在后端在回合进行中一旦检测到步骤边界（转录出现新的 assistant/user 行，或 CLI 吸收了上一条的 `queue-operation remove`）就把队首待发消息交给 CLI（CLI 原生以 `queued_command` 中途注入，在下一个工具结果后生效），逐条按边界插入，空闲时立即投递。转录解析器把 `attachment.queued_command` 还原为用户消息（uuid = 原消息 uuid），中途插入的消息在会话流中按吸收位置转亮显示。
 - 改进：**输入框按键**——`↑/↓`：有未发出（待发）消息时先收回输入框编辑（再按继续走输入历史，两功能共用一个键）；`Esc`：把待发队列第一条未被接收的消息立即发出，再按一次发下一条（新增 `POST /api/session/queue/flush`）。输入框占位符与底部提示同步更新。
 - 新增 `tests/test_mid_turn_queue.py`（4 项：queued_command 解析与 uuid、步骤边界检测）；`tests/test_pending_and_task_window.py` 按新语义更新并新增「Esc 逐条发」回归（28 项），全套 145 项通过。
+- 修复：**会话页顶部横幅的 Claude Code 版本号不再写死 `v1.0.0`**——改为读取当前会话转录里的 CLI 版本（无转录版本时回退本机已装 CLI 版本），显示如 `Claude Code v2.1.337`；切换会话/子代理/占位页时同步刷新。
 - 边界：原生终端窗口仅支持 macOS / Linux（Windows 需另做 ConPTY）；暂不支持图片消息；终端窗口内字号随全局对话字号，不单独可调。
 - 新增 `tests/test_term_window.py`（17 项离线回归：输入/尺寸端点校验、SSE 头/回放/退出事件与 404、终端窗口发送/图片拒绝/Ctrl+C 中断、spawn 参数与平台校验），全套 140 项通过。
 

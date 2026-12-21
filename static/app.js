@@ -2156,6 +2156,8 @@
     const w = currentWindow();
     const bar = els.winbar;
     if (!w) { bar.classList.add('hidden'); bar.innerHTML = ''; return; }
+    const verEl = document.getElementById('cli-banner-ver');
+    if (verEl && !verEl.textContent) _setCliBannerVer('');
     const m = sm(w);
     const key = winKey(w);
     const cbs = document.getElementById('cli-banner-sub');
@@ -2724,9 +2726,28 @@
     _termAttach(w);
   }
 
+  // 顶部横幅「Claude Code vX.Y.Z」：优先取当前会话转录里的 CLI 版本，没有则退回本机已装 CLI 版本
+  function _setCliBannerVer(sessionVer) {
+    const el = document.getElementById('cli-banner-ver');
+    if (!el) return;
+    let v = String(sessionVer || '').trim();
+    if (!v) {
+      const cv = state.cliVer || {};
+      v = String(cv.installed_version || cv.installed || '').trim();
+    }
+    if (!v) { el.textContent = ''; return; }
+    const m = v.match(/(\d+\.\d+\.\d+(?:[-+][\w.-]+)?)/);
+    el.textContent = 'v' + (m ? m[1] : v);
+  }
+  function _refreshCliBannerVer() {
+    const sv = state.detail && state.detail.session ? state.detail.session.version : '';
+    _setCliBannerVer(sv || '');
+  }
+
   function renderDetail(d) {
     _termHide();
     const s = d.session || {};
+    _setCliBannerVer(s.version);
     const newKey = 's:' + (s.id || '');
     const keyChanged = state.chatKey !== newKey;
     state.chatKey = newKey;
@@ -2760,6 +2781,7 @@
   function renderSubagentView(d) {
     _termHide();
     const s = d.session || {};
+    _setCliBannerVer(s.version);
     const sub = d.subagent || {};
     if (state.viewingSub) {
       if (sub.agentType) state.viewingSub.agentType = sub.agentType;
@@ -2781,6 +2803,7 @@
 
   function renderChatPlaceholder() {
     _termHide();
+    _setCliBannerVer('');
     state.chatKey = '';
     els.winbar.classList.add('hidden'); els.winbar.innerHTML = '';
     els.artifacts.classList.add('hidden'); els.artifacts.innerHTML = '';
@@ -2794,6 +2817,7 @@
 
   function renderNoSessionWindow(w) {
     _termHide();
+    _setCliBannerVer('');
     const m = sm(w);
     state.chatKey = '';
     els.composer.classList.remove('hidden');
@@ -2819,6 +2843,7 @@
 
   function renderDetailError(msg) {
     _termHide();
+    _setCliBannerVer('');
     state.chatKey = '';
     state.chatHasContent = true;
     els.composer.classList.add('hidden');
@@ -3244,6 +3269,7 @@
       state.cliVer = { ok: false, found: false, error: '无法连接本机服务：' + ((e && e.message) || '网络错误') };
     }
     state.cliVerLoading = false;
+    _refreshCliBannerVer();
     updateContactTabBadge();
     if (state.tab === 'contact') renderCliVersion();
   }
