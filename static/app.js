@@ -43,7 +43,7 @@
     routeMode: 'direct', providers: null, provEditing: null, provMsg: '', injectMsg: '', routerPrefInit: false,
     memMode: 'memory', skillName: '', skillBody: '', memOpt: null, memOptTimer: null, onboard: null, onboardTimer: null, onboardLastPrereqs: [], mcpRefreshing: false, mcpMsg: '',
     routeModels: { dec: [], exe: [] }, routeModelsLoaded: false, injectBusy: false, openGrp: new Set(), diag: null, skipPerms: null, flash: '',
-    ctxMenu: null, contTarget: null, contPrompt: '', contLoading: false, contSource: '', contPref: '', pfModels: [], openWinMenus: new Set(), mcpCatalog: null, mcpCatalogLoading: false, mcpCatalogMsg: '', mcpAdding: '', dirPath: '', dirParent: '', dirDirs: [], dirLoading: false, dirErr: '', dirHome: '', dirDesktop: '', dirTarget: '', newCwd: '', nwModels: [], nwModelsTs: 0, nwModelsLoading: false, nwModelsErr: '', nwModelsSeq: 0, nwProviderName: '', nwProviderBase: '',
+    ctxMenu: null, contTarget: null, contPrompt: '', contLoading: false, contSource: '', contPref: '', pfModels: [], openWinMenus: new Set(), hiddenJobs: (() => { try { const a = JSON.parse(localStorage.getItem('helm_hidden_jobs_v1') || '[]'); return new Set(Array.isArray(a) ? a.map(String) : []); } catch (e) { return new Set(); } })(), sessSig: '', sessionsPointerDown: false, sessionsDirty: false, winListPointerDown: false, winPendingRender: false, mcpCatalog: null, mcpCatalogLoading: false, mcpCatalogMsg: '', mcpAdding: '', dirPath: '', dirParent: '', dirDirs: [], dirLoading: false, dirErr: '', dirHome: '', dirDesktop: '', dirTarget: '', newCwd: '', nwModels: [], nwModelsTs: 0, nwModelsLoading: false, nwModelsErr: '', nwModelsSeq: 0, nwProviderName: '', nwProviderBase: '',
     userEmoji: (() => { try { return localStorage.getItem('ccview_user_emoji') || '🧑'; } catch (e) { return '🧑'; } })(),
     stopping: false, composerNoteSeq: 0,
     cliVer: null, cliVerLoading: false, cliVerCheckedAt: 0, cliUpdating: false, cliVerMsg: '', cliVerMsgErr: false, cliUpdOut: '',
@@ -158,6 +158,26 @@
     return `<button type="button" class="win-hooks ${all ? 'ok' : 'bad'}" data-hook-win="${esc(winKey(w))}" title="${esc(tip)}">${esc(txt)}</button>`;
   }
   function sm(w) { return STATE_META[w.state] || STATE_META.unknown; }
+  function smLabel(w) {
+    if (w && w.kind === 'background' && (String(w.status || '') === 'stopped' || /stopped/i.test(String(w.state_reason || '')))) return '已停止';
+    return sm(w).label;
+  }
+  function bgReasonText(w) {
+    if (w && w.kind === 'background' && (String(w.status || '') === 'stopped' || /stopped/i.test(String(w.state_reason || '')))) {
+      return 'Claude Code 后台任务记录 · 已停止' + (w.opened_ts ? ' · 创建 ' + fmtTime(w.opened_ts) : '');
+    }
+    return (w && w.state_reason) || '';
+  }
+  function bgTooltip(w, fallback) {
+    if (!w || w.kind !== 'background') return fallback || '';
+    const bits = ['Claude Code 后台任务记录 #' + (w.id || '')];
+    if (w.opened_ts) bits.push('创建 ' + fmtTime(w.opened_ts));
+    if (w.job_backend) bits.push('方式 ' + w.job_backend);
+    const it = String(w.job_intent || '').replace(/\s+/g, ' ').trim();
+    if (it) bits.push('摘要 ' + it.slice(0, 160));
+    bits.push('仅列表显示，不控制进程');
+    return bits.join(' · ');
+  }
 
   async function postJson(url, body, opts) {
     const r = await fetch(url, Object.assign({ method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) }, opts || {}));
@@ -342,18 +362,56 @@
     const sig = part + '#' + minuteBucket + '#' + (state.selectedWinKey || '') + '#' + (state.viewingSub ? 'sub' : 'main');
     if (sig !== state.winSig) {
       state.winSig = sig;
-      renderWindows();
-      renderOverview();
-      if (state.tab === 'chat') renderChatWinbar();
+      if (state.winListPointerDown) {
+        state.winPendingRender = true;
+        if (_winPendingTimer) clearTimeout(_winPendingTimer);
+        _winPendingTimer = setTimeout(() => { _winPendingTimer = null; _flushPendingWindowsRender(); }, 1500);
+      } else {
+        state.winPendingRender = false;
+        renderWindows();
+        renderOverview();
+        if (state.tab === 'chat') renderChatWinbar();
+      }
     }
     els.winCount.textContent = state.dataMode === 'err' ? '—' : state.windows.filter((w) => w.kind !== 'background').length;
   }
 
+  let _winPendingTimer = null;
+  function _flushPendingWindowsRender() {
+    if (state.winListPointerDown || !state.winPendingRender) return;
+    state.winPendingRender = false;
+    renderWindows();
+    renderOverview();
+    if (state.tab === 'chat') renderChatWinbar();
+  }
+  function _flushPendingSessionsRender() {
+    if (state.sessionsPointerDown || !state.sessionsDirty) return;
+    if (_sessionsSelecting()) return;
+    state.sessionsDirty = false;
+    renderSidebar();
+  }
+
+  function _sessionsSelecting() {
+    try {
+      const sel = window.getSelection && window.getSelection();
+      if (sel && !sel.isCollapsed && sel.anchorNode && els.sessions && els.sessions.contains(sel.anchorNode)) return true;
+    } catch (e) {}
+    return false;
+  }
   async function fetchSessions() {
     const r = await fetch('/api/sessions');
     if (!r.ok) throw new Error('HTTP ' + r.status);
     const d = await r.json();
     state.sessions = d.sessions || [];
+    const nowBucket = Math.floor(Date.now() / 60000);
+    const sig = nowBucket + '#' + state.query + '#' + state.sessions.map((s) => [
+      s.project_key, s.id, s.title || '', s.sidechain ? 1 : 0,
+      fmtAgo(s.mtime), fmtSize(s.size),
+    ].join('|')).join('\n');
+    if (sig === state.sessSig) return;
+    state.sessSig = sig;
+    if (state.sessionsPointerDown || _sessionsSelecting()) { state.sessionsDirty = true; return; }
+    state.sessionsDirty = false;
     renderSidebar();
   }
 
@@ -426,15 +484,25 @@
     if (m) m.classList.add('hidden');
     state.ctxMenu = null;
   }
+  function _scrollMenuIntoView(mkey) {
+    const run = () => {
+      const list = els.winList;
+      if (!list) return;
+      const el = Array.from(list.querySelectorAll('.win-menu-inline')).find((x) => x.dataset.menuFor === mkey);
+      if (!el) return;
+      const lr = list.getBoundingClientRect(), er = el.getBoundingClientRect();
+      const pad = 8;
+      if (er.bottom > lr.bottom - pad) list.scrollTop += (er.bottom - lr.bottom + pad);
+      else if (er.top < lr.top + pad) list.scrollTop -= (lr.top + pad - er.top);
+    };
+    try { requestAnimationFrame(() => requestAnimationFrame(run)); } catch (e) { setTimeout(run, 0); }
+  }
   function toggleWinMenu(sid) {
     if (!sid) return;
     if (state.openWinMenus.has(sid)) state.openWinMenus.delete(sid);
     else state.openWinMenus.add(sid);
     renderWindows();
-    if (state.openWinMenus.has(sid)) {
-      const el = Array.from(document.querySelectorAll('.win-menu-inline')).find((x) => x.dataset.menuFor === sid);
-      if (el) el.scrollIntoView({ block: 'nearest' });
-    }
+    if (state.openWinMenus.has(sid)) _scrollMenuIntoView(sid);
   }
   function openWinMenu(anchor, w) {
     if (!w || !w.sessionId) return;
@@ -565,11 +633,56 @@
     }
   }
 
+  function isHiddenJob(id) { return !!(id && state.hiddenJobs && state.hiddenJobs.has(String(id))); }
+  function _saveHiddenJobs() {
+    try { localStorage.setItem('helm_hidden_jobs_v1', JSON.stringify(Array.from(state.hiddenJobs || []))); return true; }
+    catch (e) { return false; }
+  }
+  function hideBackgroundJob(id) {
+    const jid = String(id || '');
+    if (!jid) return;
+    const w = state.windows.find((x) => x.kind === 'background' && String(x.id || '') === jid);
+    if (!w) return;
+    state.hiddenJobs.add(jid);
+    const saved = _saveHiddenJobs();
+    state.openWinMenus.delete('bg:' + jid);
+    const wkey = winKey(w);
+    if (state.selectedWinKey === wkey) {
+      state.selected = null; state.detail = null; state.detailMtime = null; state.selectedWinKey = null; state.chatHasContent = false;
+      try { history.replaceState(null, '', '#/overview'); } catch (e) {}
+      setTab('overview');
+      try { renderChatPlaceholder(); } catch (e) {}
+    }
+    state.winSig = '';
+    renderWindows();
+    renderOverview();
+    try { if (state.tab === 'chat') renderChatWinbar(); } catch (e) {}
+    const running = ['running', 'scheduled', 'needs_user'].includes(w.state);
+    let msg = running
+      ? `任务仍在运行，已从 Helm 列表隐藏（列表底部「恢复显示」可恢复）`
+      : `已隐藏这条后台任务记录（列表底部「恢复显示」可恢复）`;
+    if (!saved) msg += '；注意：隐藏状态未能保存，刷新后可能重新出现';
+    try { flash(msg); } catch (e) {}
+  }
+  function restoreHiddenJobs() {
+    if (!state.hiddenJobs || !state.hiddenJobs.size) return;
+    const ids = state.windows.filter((w) => w.kind === 'background' && isHiddenJob(w.id)).map((w) => String(w.id));
+    if (!ids.length) return;
+    ids.forEach((id) => state.hiddenJobs.delete(id));
+    const saved = _saveHiddenJobs();
+    state.winSig = '';
+    renderWindows();
+    renderOverview();
+    try { if (state.tab === 'chat') renderChatWinbar(); } catch (e) {}
+    try { flash(saved ? '已恢复显示隐藏的后台任务记录' : '已恢复显示；隐藏状态未能保存'); } catch (e) {}
+  }
   function renderWindows() {
     const wins = state.windows;
     const mode = state.dataMode;
     const inter = wins.filter((w) => w.kind !== 'background');
-    const bg = wins.filter((w) => w.kind === 'background');
+    const bgAll = wins.filter((w) => w.kind === 'background');
+    const bgHidden = bgAll.filter((w) => isHiddenJob(w.id));
+    const bg = bgAll.filter((w) => !isHiddenJob(w.id));
     els.winCount.textContent = mode === 'err' ? '—' : inter.length;
     const prev = els.winList.scrollTop;
     if (mode === 'err') {
@@ -587,27 +700,31 @@
       const model = shortModel(w.model);
       const shell = w.shell_flag ? '<span class="tag-shell">Shell</span>' : '';
       const link = w.kind === 'background' && w.linked_label ? `<span class="link-tag">↔ ${esc(w.linked_label)}</span>` : '';
-      const close = w.managed && w.sessionId ? `<button class="wclose" data-close-sid="${esc(w.sessionId)}" title="关闭窗口">×</button>` : '';
+      const isBg = w.kind === 'background';
+      const close = isBg
+        ? `<button class="wclose bg-hide" data-hide-job="${esc(w.id || '')}" title="从列表隐藏后台任务（不停止任务、不改原始记录）">×</button>`
+        : (w.managed && w.sessionId ? `<button class="wclose" data-close-sid="${esc(w.sessionId)}" title="关闭窗口">×</button>` : '');
       const mkey = key;
       const menuOpen = state.openWinMenus.has(mkey);
       const repLabel = w.managed ? '本窗接续' : '本窗接续（结束本窗进程）';
       const menuHtml = menuOpen ? `<div class="win-menu-inline" data-menu-for="${esc(mkey)}">
-          <div class="wim-head">窗口功能${w.context_pct >= 80 ? ' · <b class="wim-warn">上下文已超 80%</b>' : ''}</div>
-          <button class="wim-item" data-win-action="open" data-sid="${esc(w.sessionId || '')}" data-win="${esc(key)}">打开会话</button>
-          ${w.sessionId && w.kind !== 'background' ? `<button class="wim-item" data-win-action="term-resume" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">原生终端接续（实验）</span><span class="wim-d">结束本窗进程 → 在 Helm 里用真终端（claude --resume）打开同一会话</span></button>` : ''}
-          ${w.sessionId ? `<button class="wim-item" data-win-action="cont-new" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">新窗接续（保留原窗）</span><span class="wim-d">生成接续提示词 → 新建窗口发送；当前窗口继续运行</span></button>
+          <div class="wim-head">${isBg ? '后台任务' : '窗口功能'}${w.context_pct >= 80 ? ' · <b class="wim-warn">上下文已超 80%</b>' : ''}</div>
+          <button class="wim-item" data-win-action="open" data-sid="${esc(w.sessionId || '')}" data-win="${esc(key)}">${isBg ? '查看任务' : '打开会话'}</button>
+          ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="term-resume" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">原生终端接续（实验）</span><span class="wim-d">结束本窗进程 → 在 Helm 里用真终端（claude --resume）打开同一会话</span></button>` : ''}
+          ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="cont-new" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">新窗接续（保留原窗）</span><span class="wim-d">生成接续提示词 → 新建窗口发送；当前窗口继续运行</span></button>
           <button class="wim-item ${w.managed ? '' : 'danger'}" data-win-action="cont-replace" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">${repLabel}</span><span class="wim-d">${w.managed ? '生成提示词 → 清空本窗口 → 把提示词填入（上下文归零）' : '生成提示词 → 结束本窗口进程（转录保留）→ 新建窗口填入提示词'}</span></button>
           <button class="wim-item" data-win-action="compact" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">压缩当前会话（compact）</span><span class="wim-d">${w.managed ? '调用 Claude Code 原生 /compact：摘要历史对话、压缩上下文，窗口保留继续运行（不清空、不换窗）' : '外部 CLI 窗口请在对应终端输入 /compact（视图不能代发斜杠命令）'}</span></button>` : ''}
-          ${w.sessionId && w.kind !== 'background' ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">关闭窗口</span>${w.managed ? '' : '<span class="wim-d">结束该外部 CLI 窗口进程（会话转录保留）</span>'}</button>` : ''}
+          ${!isBg && w.sessionId ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">关闭窗口</span>${w.managed ? '' : '<span class="wim-d">结束该外部 CLI 窗口进程（会话转录保留）</span>'}</button>` : ''}
+          ${isBg ? `<button class="wim-item danger" data-win-action="hide-job" data-job-id="${esc(w.id || '')}"><span class="wim-t">从列表隐藏</span><span class="wim-d">仅从 Helm 列表移除（不停止任务、不改原始记录）；可在列表底部恢复</span></button>` : ''}
         </div>` : '';
-      return `<div class="witem st-${esc(w.state)} ${w.kind === 'background' ? 'bg-item' : ''} ${isActive ? 'active' : ''} ${menuOpen ? 'menu-open' : ''}" data-win="${esc(key)}" title="${esc(title)}">
+      return `<div class="witem st-${esc(w.state)} ${w.kind === 'background' ? 'bg-item' : ''} ${isActive ? 'active' : ''} ${menuOpen ? 'menu-open' : ''}" data-win="${esc(key)}" title="${esc(isBg ? bgTooltip(w, title) : title)}">
         <div class="witem-top">
           <span class="state-dot ${esc(w.state)}"></span>
           <span class="witem-label">${esc(w.label)}${shell}</span>
           ${close}
-          <span class="state-chip ${esc(w.state)}">${esc(m.label)}</span>
+          <span class="state-chip ${esc(w.state)}">${esc(smLabel(w))}</span>
         </div>
-        <div class="witem-resp">${esc(title)}</div>
+        <div class="witem-resp">${esc(isBg && String(w.status || '') === 'stopped' ? 'Claude Code 后台任务记录（已停止）' : title)}</div>
         <div class="witem-meta">${model ? `<span class="w-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}${w.kind === 'background' ? '' : (w.term ? '<span class="tag-managed tag-term">原生终端</span>' : (w.managed ? `<span class="tag-managed">${w.via_router ? '视图·路由' : '视图·直连'}</span>` : '<span class="tag-ext">外部</span>'))}${link}</div>
         ${hookBadgeHtml(w)}
         ${subBlockHtml(w, 'side:' + key, false)}
@@ -617,6 +734,7 @@
     let html = inter.map(itemHtml).join('');
     if (!inter.length && bg.length) html += `<div class="side-empty">没有交互窗口</div>`;
     if (bg.length) html += `<div class="side-subhead">后台任务 <span class="side-n">${bg.length}</span></div>` + bg.map(itemHtml).join('');
+    if (bgHidden.length) html += `<div class="side-hidden-row"><span>有 ${bgHidden.length} 条后台任务记录未显示</span><button type="button" class="link-btn" id="bg-restore-all">恢复显示</button></div>`;
     els.winList.innerHTML = html;
     els.winList.scrollTop = prev;
   }
@@ -676,7 +794,9 @@
     const idShort = (w.kind === 'background' ? (w.id || '') : (w.sessionId || '')).slice(0, 8);
     const shell = w.shell_flag ? '<span class="tag-shell">Shell</span>' : '';
     const link = w.kind === 'background' && w.linked_label ? `<div class="wc-reason">↔ ${esc(w.linked_label)}</div>` : '';
-    const close = w.managed && w.sessionId ? `<button class="btn-danger-sm" data-close-sid="${esc(w.sessionId)}">关闭</button>` : '';
+    const close = w.kind === 'background'
+      ? `<button class="btn-danger-sm" data-hide-job="${esc(w.id || '')}" title="从列表隐藏后台任务（不停止任务、不改原始记录）">隐藏</button>`
+      : (w.managed && w.sessionId ? `<button class="btn-danger-sm" data-close-sid="${esc(w.sessionId)}">关闭</button>` : '');
     const modelRow = (model || w.context_pct != null)
       ? `<div class="wc-model-row">${model ? `<span class="wc-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}</div>` : '';
     return `<article class="win-card ${w.kind === 'background' ? 'bg-card' : ''} st-${esc(w.state)}" data-win="${esc(key)}">
@@ -686,12 +806,12 @@
           <div class="wc-label">${esc(w.label)}${shell}</div>
           <div class="wc-kind">${kind}${idShort ? ' · #' + esc(idShort) : ''}${when ? ' · ' + esc(when) : ''}</div>
         </div>
-        <span class="state-chip ${esc(w.state)}">${esc(m.label)}</span>
+        <span class="state-chip ${esc(w.state)}">${esc(smLabel(w))}</span>
       </div>
       <div class="wc-resp-row"><div class="wc-resp">${esc(title || '（未命名）')}</div>${w.sessionId ? `<button class="wc-edit-btn" type="button" data-edit-title="${esc(w.sessionId)}" title="编辑窗口标题">✎ 编辑</button>` : ''}</div>
       ${modelRow}
       ${hookBadgeHtml(w)}
-      <div class="wc-reason">${esc(w.state_reason || '')}</div>
+      <div class="wc-reason">${esc(bgReasonText(w))}</div>
       ${link}
       ${subBlockHtml(w, key, true)}
       <div class="wc-foot">${close}<span class="wc-open">打开 →</span></div>
@@ -757,7 +877,9 @@
     }
     const wins = state.windows;
     const inter = wins.filter((w) => w.kind !== 'background');
-    const bg = wins.filter((w) => w.kind === 'background');
+    const bgAll = wins.filter((w) => w.kind === 'background');
+    const bgHidden = bgAll.filter((w) => isHiddenJob(w.id));
+    const bg = bgAll.filter((w) => !isHiddenJob(w.id));
     const counts = { running: 0, scheduled: 0, needs_user: 0, waiting: 0, done: 0, unknown: 0 };
     inter.forEach((w) => { counts[w.state] = (counts[w.state] || 0) + 1; });
     const chips = ['needs_user', 'scheduled', 'running', 'waiting', 'done', 'unknown'].map((k) => {
@@ -776,10 +898,12 @@
     }
     let bgHtml = '';
     if (bg.length) bgHtml = `<h3 class="ov-sec-h">后台任务 <span class="ov-count">${bg.length}</span></h3><div class="ov-grid">${bg.map(windowCardHtml).join('')}</div>`;
+    let bgHiddenHtml = '';
+    if (bgHidden.length) bgHiddenHtml = `<div class="ov-hidden-row"><span>有 ${bgHidden.length} 条后台任务记录未显示</span><button type="button" class="link-btn" id="bg-restore-all-ov">恢复显示</button></div>`;
     el.innerHTML = `<div class="ov-head">
         <div class="ov-title-row"><h2>窗口 <span class="ov-count">${mode === 'loading' && !wins.length ? '…' : inter.length}</span></h2><div class="ov-chips">${chips}</div></div>
       </div>
-      ${onboard}<div class="ov-grid">${interHtml}</div>${bgHtml}`;
+      ${onboard}<div class="ov-grid">${interHtml}</div>${bgHtml}${bgHiddenHtml}`;
     el.scrollTop = prevTop;
     _restoreFocus();
   }
@@ -2164,9 +2288,10 @@
     if (cbs) cbs.textContent = (shortModel(w.model || '') || '当前通道') + (w.cwd ? ' · ' + w.cwd : '');
     bar.classList.remove('hidden');
     bar.innerHTML = `<div class="cwb-row">
-        <span class="state-chip ${esc(w.state)}"><span class="state-dot ${esc(w.state)}"></span>${esc(m.label)}</span>
+        <span class="state-chip ${esc(w.state)}"><span class="state-dot ${esc(w.state)}"></span>${esc(smLabel(w))}</span>
         <span class="cwb-label">${esc(w.label)}</span>
-        <span class="cwb-reason">${esc(w.state_reason || '')}</span>
+        <span class="cwb-reason">${esc(bgReasonText(w))}</span>
+        ${w.kind === 'background' ? `<button type="button" class="cwb-hide" data-hide-job="${esc(w.id || '')}" title="从当前窗口列表隐藏（不停止任务、不改原始记录）">隐藏任务</button>` : ''}
       </div>
       ${subBlockHtml(w, key, true)}`;
   }
@@ -2615,7 +2740,8 @@
   }
 
   /* ---------- 原生终端窗口（实验 2026-12-21）：xterm.js + PTY 真 claude ---------- */
-  let _term = null;   // { sid, term, fit, es, ro }
+  let _term = null;   // { sid, term, fit, es, ro, gen, imeDispose }
+  let _termGen = 0;
 
   function _isTermWin(w) { return !!(w && w.term); }
 
@@ -2647,12 +2773,30 @@
       brightBlack: dim, brightRed: '#d33a2c', brightGreen: '#3a9d5d', brightYellow: '#a07a00', brightBlue: '#3b7ddd', brightMagenta: '#9a5cc4', brightCyan: '#1a99a3', brightWhite: fg };
   }
 
+  function _termNotice(msg, retry) {
+    try {
+      const wrap = els.termWrap;
+      if (!wrap) return;
+      let el = wrap.querySelector('.term-notice');
+      if (!msg) { if (el) el.remove(); return; }
+      if (!el) { el = document.createElement('div'); el.className = 'term-notice'; wrap.appendChild(el); }
+      el.innerHTML = '';
+      const sp = document.createElement('span'); sp.textContent = msg; el.appendChild(sp);
+      if (retry) {
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'term-notice-btn'; b.textContent = '重试';
+        b.addEventListener('click', () => { try { retry(); } catch (e) {} }); el.appendChild(b);
+      }
+    } catch (e) {}
+  }
+
   function _termDetach() {
     if (!_term) return;
+    try { if (_term.imeDispose) _term.imeDispose(); } catch (e) {}
     try { _term.es.close(); } catch (e) {}
     try { if (_term.ro) _term.ro.disconnect(); } catch (e) {}
     try { _term.term.dispose(); } catch (e) {}
     _term = null;
+    _termNotice('');
     try { els.termHost.innerHTML = ''; } catch (e) {}
   }
 
@@ -2664,7 +2808,11 @@
 
   function _termFit() {
     if (!_term) return;
-    try { _term.fit.fit(); } catch (e) {}
+    try {
+      const host = els.termHost;
+      if (!host || !host.isConnected || !host.clientWidth || !host.clientHeight) return;
+      _term.fit.fit();
+    } catch (e) {}
   }
 
   function _termAttach(w) {
@@ -2674,8 +2822,12 @@
     }
     const sid = String(w.sessionId || '');
     if (!sid) return;
-    if (_term && _term.sid === sid) { requestAnimationFrame(_termFit); return; }
+    if (_term && _term.sid === sid) {
+      requestAnimationFrame(_termFit);
+      return;
+    }
     _termDetach();
+    const gen = ++_termGen;
     const term = new window.Terminal({
       fontFamily: '"SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
       fontSize: state.chatFont,
@@ -2688,31 +2840,91 @@
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     term.open(els.termHost);
+    let imeDispose = null;
+    try { if (window.__helmPatchIme) imeDispose = window.__helmPatchIme(term); } catch (e) {}
+    if (!imeDispose) { try { console.warn('[term] IME 兼容补丁未安装（xterm 内部接口不匹配）'); } catch (e) {} }
     try { fit.fit(); } catch (e) {}
+    // Serialize terminal input per instance (IME commits / paste can emit
+    // several chunks back-to-back; concurrent POSTs could arrive out of order).
+    const sendQ = [];
+    let sendBusy = false;
+    let sendPaused = false;
+    const flushInput = async () => {
+      if (sendBusy) return;
+      sendBusy = true;
+      while (sendQ.length) {
+        if (!_term || _term.gen !== gen) { sendQ.length = 0; break; }
+        if (sendPaused) break;
+        const payload = sendQ[0];
+        try {
+          const r = await fetch('/api/term/input', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sid, data: payload }) });
+          const j = await r.json().catch(() => null);
+          if (!r.ok || !j || j.ok !== true) throw new Error((j && j.error) || ('HTTP ' + r.status));
+          sendQ.shift();
+        } catch (e) {
+          sendPaused = true;
+          let msg = (e && e.message) || '网络错误';
+          try {
+            _termNotice('终端输入发送失败：' + msg + '（已暂停后续发送，未自动重试）', () => {
+              if (!_term || _term.gen !== gen) return;
+              sendPaused = false; _termNotice(''); flushInput();
+            });
+          } catch (e2) {}
+          break;
+        }
+      }
+      sendBusy = false;
+    };
     term.onData((d) => {
-      const b = _termUtf8ToB64(d);
-      fetch('/api/term/input', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sid, data: b }) }).catch(() => {});
+      if (!_term || _term.gen !== gen) return;
+      const s = String(d == null ? '' : d);
+      if (!s) return;
+      const bytes = new TextEncoder().encode(s);
+      for (let i = 0; i < bytes.length; i += 65536) {
+        const part = bytes.subarray(i, Math.min(bytes.length, i + 65536));
+        let bin = '';
+        for (let j = 0; j < part.length; j++) bin += String.fromCharCode(part[j]);
+        sendQ.push(btoa(bin));
+      }
+      flushInput();
     });
     term.onResize((sz) => {
+      if (!_term || _term.gen !== gen) return;
       postJson('/api/term/resize', { sid, cols: sz.cols, rows: sz.rows }).catch(() => {});
     });
     const es = new EventSource('/api/term/stream?sid=' + encodeURIComponent(sid));
-    es.onmessage = (ev) => { try { term.write(_termB64Decode(ev.data)); } catch (e) {} };
-    es.addEventListener('exit', () => { try { es.close(); } catch (e) {} });
+    es.onmessage = (ev) => { if (!_term || _term.gen !== gen) return; try { term.write(_termB64Decode(ev.data)); } catch (e) {} };
+    es.addEventListener('gap', (ev) => {
+      if (!_term || _term.gen !== gen) return;
+      let info = {};
+      try { info = JSON.parse(ev.data || '{}'); } catch (e) {}
+      _termNotice('终端输出历史有缺口（已丢弃 ' + (info.dropped || '?') + ' 字节），当前画面可能不完整；可关闭重开或继续输入触发重绘');
+    });
+    es.onerror = () => {
+      if (!_term || _term.gen !== gen) return;
+      if (es.readyState === 2) _termNotice('终端输出流已断开，正在尝试重连…');
+    };
+    es.addEventListener('exit', (ev) => {
+      try { es.close(); } catch (e) {}
+      sendQ.length = 0; sendPaused = true;
+      try { term.options.disableStdin = true; } catch (e) {}
+      const code = String((ev && ev.data) || '').trim();
+      if (_term && _term.gen === gen) _termNotice('终端进程已退出' + (code ? '（exit ' + code + '）' : '') + '（只读；可关闭此窗口或重新打开）');
+    });
     let ro = null;
     if (window.ResizeObserver) {
-      ro = new ResizeObserver(() => _termFit());
+      ro = new ResizeObserver(() => { if (_term && _term.gen === gen) _termFit(); });
       ro.observe(els.termHost);
     }
-    _term = { sid, term, fit, es, ro };
+    _term = { sid, term, fit, es, ro, gen, imeDispose };
     requestAnimationFrame(() => {
+      if (!_term || _term.gen !== gen) return;
       try { fit.fit(); } catch (e) {}
       try { term.focus(); } catch (e) {}
       postJson('/api/term/resize', { sid, cols: term.cols, rows: term.rows }).catch(() => {});
     });
-    setTimeout(_termFit, 300);
+    setTimeout(() => { if (_term && _term.gen === gen) _termFit(); }, 300);
   }
-
   function renderTermWindow(w) {
     state.chatKey = '';
     state.viewingSub = null;
@@ -3604,6 +3816,7 @@
       container.addEventListener('click', (e) => {
         // 正在编辑窗口标题时，点输入框只为了编辑文字，不要跳进会话页
         if (e.target.closest && (e.target.closest('.wc-resp.is-editing-title') || e.target.closest('[contenteditable="true"]'))) { e.stopPropagation(); return; }
+        if (e.target.closest('[data-hide-job], #bg-restore-all, #bg-restore-all-ov')) return;
         const closeBtn = e.target.closest('[data-close-sid]');
         if (closeBtn) { e.stopPropagation(); closeWindow(closeBtn.dataset.closeSid); return; }
         const edBtn = e.target.closest('[data-edit-title]');
@@ -3617,6 +3830,7 @@
       });
     };
     els.winList.addEventListener('click', (e) => {
+      if (e.target.closest('[data-hide-job], #bg-restore-all')) return;
       const closeBtn = e.target.closest('[data-close-sid]');
       if (closeBtn) { e.stopPropagation(); closeWindow(closeBtn.dataset.closeSid); return; }
       if (e.target.closest('[data-win-action]')) return;
@@ -3638,6 +3852,9 @@
 
     // subagent click (all containers)
     document.addEventListener('click', (e) => {
+      const hideJobBtn = e.target.closest && e.target.closest('[data-hide-job]');
+      if (hideJobBtn) { e.preventDefault(); e.stopPropagation(); hideBackgroundJob(hideJobBtn.dataset.hideJob); return; }
+      if (e.target.closest && e.target.closest('#bg-restore-all, #bg-restore-all-ov')) { e.preventDefault(); restoreHiddenJobs(); return; }
       const arm = e.target.closest && e.target.closest('[data-att-rm]');
       if (arm) { e.preventDefault(); removeComposerImage(arm.dataset.attRm); return; }
       const ext = e.target.closest && e.target.closest('[data-ext-url]');
@@ -3811,6 +4028,11 @@
         const act = cma.dataset.winAction;
         const menuEl = cma.closest('.win-menu-inline');
         const mkey = menuEl && menuEl.dataset ? menuEl.dataset.menuFor : '';
+        if (act === 'hide-job') {
+          if (mkey) state.openWinMenus.delete(mkey);
+          hideBackgroundJob(cma.dataset.jobId || '');
+          return;
+        }
         if (act === 'open') {
           const key = cma.dataset.win;
           if (mkey) state.openWinMenus.delete(mkey);
@@ -3904,6 +4126,27 @@
       selectSession(decodeURIComponent(it.dataset.pk), decodeURIComponent(it.dataset.id));
     });
     els.q.addEventListener('input', (e) => { state.query = e.target.value; renderSidebar(); });
+    if (els.sessions) {
+      els.sessions.addEventListener('pointerdown', () => { state.sessionsPointerDown = true; }, true);
+      window.addEventListener('pointerup', () => {
+        if (!state.sessionsPointerDown) return;
+        state.sessionsPointerDown = false;
+        setTimeout(_flushPendingSessionsRender, 0);
+      });
+      window.addEventListener('pointercancel', () => { state.sessionsPointerDown = false; setTimeout(_flushPendingSessionsRender, 0); });
+      window.addEventListener('blur', () => { state.sessionsPointerDown = false; _flushPendingSessionsRender(); });
+    }
+    document.addEventListener('selectionchange', () => { _flushPendingSessionsRender(); });
+    if (els.winList) {
+      els.winList.addEventListener('pointerdown', () => { state.winListPointerDown = true; }, true);
+      window.addEventListener('pointerup', () => {
+        if (!state.winListPointerDown) return;
+        state.winListPointerDown = false;
+        setTimeout(_flushPendingWindowsRender, 0);
+      });
+      window.addEventListener('pointercancel', () => { state.winListPointerDown = false; setTimeout(_flushPendingWindowsRender, 0); });
+      window.addEventListener('blur', () => { state.winListPointerDown = false; _flushPendingWindowsRender(); });
+    }
 
     els.topbar.addEventListener('click', (e) => {
       const b = e.target.closest('.tab');
@@ -4045,6 +4288,9 @@
     if (vc) vc.style.setProperty('--chat-fs', v + 'px');
     const el = document.getElementById('chat-font-val');
     if (el) el.textContent = String(v);
+    if (_term) {
+      try { _term.term.options.fontSize = v; requestAnimationFrame(_termFit); } catch (e) {}
+    }
     if (save) { try { localStorage.setItem('helm_chat_font_size', String(v)); } catch (e) {} }
     try { requestAnimationFrame(() => renderChatRuler()); } catch (e) {}
   }

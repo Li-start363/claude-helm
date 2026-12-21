@@ -1639,12 +1639,25 @@ body[data-theme="paper"] {
 .msg.assistant.is-error .content.api-error-text { border-left: 3px solid var(--err); padding: 6px 10px; border-radius: 0 8px 8px 0; background: var(--c-fbeeea); color: var(--text); }
 
 /* ===== 原生终端窗口（实验 2026-12-21）：会话页整块 = 真终端（xterm.js + PTY） ===== */
-#view-chat .term-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--term-bg); padding: 6px 4px 4px 10px; }
+#view-chat .term-wrap { flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; flex-direction: column; background: var(--term-bg); padding: 6px 4px 4px 10px; }
 #view-chat .term-wrap.hidden { display: none; }
 #view-chat .term-host { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 #view-chat .term-host .xterm { height: 100%; }
 #view-chat .term-host .xterm-viewport { background: transparent !important; }
-#view-chat .term-host .xterm-helpers { z-index: 0; }
+#view-chat .term-host .xterm-helpers { z-index: 5; }
+#view-chat .term-host .xterm .composition-view {
+  background: var(--term-bg) !important;
+  color: var(--term-text) !important;
+  border: 1px solid var(--term-rule);
+  border-radius: 4px;
+  padding: 0 2px;
+  box-sizing: border-box;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 1.35;
+  z-index: 6;
+}
 #view-chat.term-mode > .cli-banner,
 #view-chat.term-mode > .chat-head,
 #view-chat.term-mode > .chat-winbar,
@@ -1653,3 +1666,14 @@ body[data-theme="paper"] {
 #view-chat.term-mode > .composer { display: none !important; }
 #view-chat .term-fallback { padding: 20px; color: var(--term-dim); font-family: var(--mono); font-size: 12.5px; }
 .tag-term { display: inline-block; font-family: var(--mono); font-size: 9.5px; background: var(--term-chip-bg); color: var(--term-chip-ink); border: 1px solid var(--term-chip-border); border-radius: 4px; padding: 0 4px; margin-left: 4px; vertical-align: 1px; }
+
+/* 后台任务隐藏/恢复 + 终端隐藏按钮（2026-12-21） */
+.wclose.bg-hide { font-size: 14px; }
+.side-hidden-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 8px 2px 2px; padding: 6px 8px; border: 1px dashed var(--line); border-radius: 8px; font-size: 11px; color: var(--muted); }
+.ov-hidden-row { margin-top: 10px; font-size: 11.5px; color: var(--muted); display: flex; gap: 8px; align-items: center; }
+.link-btn { border: none; background: transparent; color: var(--accent); cursor: pointer; font-family: inherit; font-size: 11px; padding: 0; text-decoration: underline; }
+.cwb-hide { margin-left: 8px; font-size: 11px; padding: 1px 7px; border: 1px solid var(--term-rule); border-radius: 6px; flex: none; }
+.cwb-hide:hover { background: var(--term-chip-bg); color: var(--term-text); }
+.win-menu-inline { max-height: min(55vh, 360px); overflow-y: auto; }
+#view-chat .term-notice { position: absolute; left: 10px; right: 10px; bottom: 10px; z-index: 8; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border: 1px solid var(--term-chip-border); border-radius: 8px; background: var(--term-chip-bg); color: var(--term-chip-ink); font-size: 12px; font-family: var(--mono); box-shadow: 0 3px 12px rgba(0,0,0,.12); }
+#view-chat .term-notice-btn { border: 1px solid var(--term-chip-border); background: var(--term-bg); color: var(--term-text); border-radius: 6px; padding: 2px 8px; font-size: 11px; cursor: pointer; font-family: inherit; flex: none; }

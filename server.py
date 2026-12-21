@@ -1167,6 +1167,10 @@ def list_windows():
                 'title': d.get('name') or d.get('detail') or '',
                 'responsibility': d.get('detail') or intent,
                 'job_detail': d.get('detail') or '', 'in_flight': d.get('inFlight') or {},
+                'job_intent': (d.get('intent') or '')[:400],
+                'job_created': d.get('createdAt') or '',
+                'job_backend': d.get('backend') or '',
+                'job_template': d.get('template') or '',
                 'project_key': pj.parent.name if pj else None,
                 'file_id': pj.stem if pj else None,
                 'mtime': mtime, 'size': pj_size,
@@ -1921,6 +1925,7 @@ class TermSession:
         self.closed = False
         self.exit_code = None
         self.cond = threading.Condition()
+        self.write_lock = threading.Lock()   # 同一 PTY 的写入串行化 + 与关闭互斥
 
     def append(self, data):
         with self.cond:
@@ -1933,13 +1938,49 @@ class TermSession:
             self.cond.notify_all()
 
     def write(self, data):
-        if self.closed:
+        """完整写入全部字节（循环处理短写/中断）；失败或已关闭返回 False。"""
+        if not isinstance(data, (bytes, bytearray, memoryview)):
             return False
-        try:
-            os.write(self.master_fd, data)
+        if not data:
             return True
-        except OSError:
-            return False
+        view = memoryview(data)
+        with self.write_lock:
+            if self.closed:
+                return False
+            fd = self.master_fd
+            total = 0
+            try:
+                while total < len(view):
+                    try:
+                        n = os.write(fd, view[total:])
+                    except InterruptedError:
+                        continue
+                    if not n or n < 0:
+                        return False
+                    total += n
+                return total == len(view)
+            except OSError:
+                return False
+
+    def mark_closed(self, code=None):
+        """读线程收尾：置关闭态、记录退出码并关闭 master fd（与写互斥，防 fd 复用）。"""
+        with self.write_lock:
+            with self.cond:
+                first = not self.closed
+                if first:
+                    self.closed = True
+                    self.exit_code = code
+            if first:
+                try:
+                    os.close(self.master_fd)
+                except OSError:
+                    pass
+                try:
+                    self.master_fd = -1
+                except Exception:
+                    pass
+                with self.cond:
+                    self.cond.notify_all()
 
 
 def _term_reader(ts):
@@ -1964,14 +2005,17 @@ def _term_reader(ts):
             code = ts.proc.wait(timeout=2)
         except Exception:
             pass
-        with ts.cond:
-            ts.closed = True
-            ts.exit_code = code
-            ts.cond.notify_all()
-        try:
-            os.close(fd)
-        except Exception:
-            pass
+        if hasattr(ts, 'mark_closed'):
+            ts.mark_closed(code)
+        else:
+            with ts.cond:
+                ts.closed = True
+                ts.exit_code = code
+                ts.cond.notify_all()
+            try:
+                os.close(fd)
+            except Exception:
+                pass
 
 
 def _term_get(sid):
@@ -7741,8 +7785,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             while True:
                 with ts.cond:
+                    gap_from = cur
                     if cur < ts.base:
                         cur = ts.base
+                    gap_to = cur
                     if cur < ts.end:
                         chunk = bytes(ts.buf[cur - ts.base:])
                         cur = ts.end
@@ -7750,6 +7796,8 @@ class Handler(BaseHTTPRequestHandler):
                         chunk = None
                     closed = ts.closed
                     code = ts.exit_code
+                if gap_to > gap_from:
+                    _chunk(('event: gap\ndata: %s\n\n' % json.dumps({'from': gap_from, 'to': gap_to, 'dropped': gap_to - gap_from})).encode('ascii'))
                 if chunk:
                     _chunk(('id: %d\ndata: %s\n\n' % (cur, base64.b64encode(chunk).decode('ascii'))).encode('ascii'))
                     continue
