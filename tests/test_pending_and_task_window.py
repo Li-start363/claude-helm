@@ -22,7 +22,10 @@ class PendingQueueTests(unittest.TestCase):
     def setUp(self):
         self._orig = (server._managed_lookup, server._live_records_for_sid,
                       server._window_busy, server._deliver_now, server._ensure_pending_loop,
-                      server.PENDING_CFG)
+                      server.PENDING_CFG, server._transcript_progress_after, server._find_session_file)
+        self.progress = {'v': False}
+        server._transcript_progress_after = lambda sid, since: self.progress['v']
+        server._find_session_file = lambda sid: None
         self._tmp = tempfile.TemporaryDirectory()
         server.PENDING_CFG = Path(self._tmp.name) / 'pending_queue.json'
         self.busy = {'v': True}
@@ -51,7 +54,7 @@ class PendingQueueTests(unittest.TestCase):
     def tearDown(self):
         (server._managed_lookup, server._live_records_for_sid,
          server._window_busy, server._deliver_now, server._ensure_pending_loop,
-         server.PENDING_CFG) = self._orig
+         server.PENDING_CFG, server._transcript_progress_after, server._find_session_file) = self._orig
         with server.PENDING_LOCK:
             server.PENDING.clear()
             server._PENDING_INFLIGHT.clear()
@@ -71,18 +74,18 @@ class PendingQueueTests(unittest.TestCase):
         self.assertEqual(r1.get('pending_count'), 1)
         self.assertEqual(r2.get('pending_count'), 2)
         self.assertEqual([x['text'] for x in server._pending_all_pub()[0]['items']], ['hello', 'world'])
-        server._pending_flush_tick()          # 忙：不投递
+        server._pending_flush_tick()          # 忙且本步尚未推进：不投递
         self.assertEqual(self.calls, [])
-        self.busy['v'] = False
-        server._pending_flush_tick()          # 空下来：本轮先投递队首
+        self.progress['v'] = True             # 回合中某一步完成（步骤边界）→ 自动插队首
+        server._pending_flush_tick()
         self.assertEqual([c['text'] for c in self.calls], ['hello'])
         self.assertEqual([x['text'] for x in server._pending_all_pub()[0]['items']], ['world'])
-        server._pending_flush_tick()          # 门闩未解除前不连投下一条（同窗口串行）
+        self.progress['v'] = False
+        time.sleep(0.27)
+        server._pending_flush_tick()          # 门闩未见到下一个边界：不连投下一条
         self.assertEqual([c['text'] for c in self.calls], ['hello'])
-        self.busy['v'] = True
-        server._pending_flush_tick()          # 看到窗口进入忙态 → 解除门闩
-        self.busy['v'] = False
-        server._pending_flush_tick()
+        self.progress['v'] = True
+        server._pending_flush_tick()          # 下一个步骤边界 → 投 world
         self.assertEqual([c['text'] for c in self.calls], ['hello', 'world'])
         self.assertEqual(server._pending_all_pub(), [])
 
@@ -139,25 +142,39 @@ class PendingQueueTests(unittest.TestCase):
         self.assertTrue(r1.get('message_uuid'))
         server._pending_flush_tick()
         self.assertEqual(self.calls, [])
-        self.busy['v'] = False
+        self.progress['v'] = True             # 步骤边界到了 → 投出
         server._pending_flush_tick()
         self.assertEqual([c['text'] for c in self.calls], ['queued1'])
         self.assertEqual(self.calls[0]['msg_uuid'], r1.get('message_uuid'))
+
+    def test_flush_one_sends_only_head_even_when_busy(self):
+        server.send_to_session('S1', 'a', pid=555)
+        server.send_to_session('S1', 'b', pid=555)
+        r = server._pending_flush_one('S1', 555)
+        self.assertTrue(r.get('ok'))
+        self.assertEqual([c['text'] for c in self.calls], ['a'])
+        self.assertEqual([x['text'] for x in r.get('pending') or []], ['b'])
+        r2 = server._pending_flush_one('S1', 555)
+        self.assertTrue(r2.get('ok'))
+        self.assertEqual([c['text'] for c in self.calls], ['a', 'b'])
+        self.assertEqual(r2.get('pending'), [])
+        r3 = server._pending_flush_one('S1', 555)
+        self.assertTrue(r3.get('ok'))
+        self.assertIsNone(r3.get('sent'))
 
     def test_serial_gate_holds_next_item_until_window_moves(self):
         r1 = server.send_to_session('S1', 'a', pid=555)
         r2 = server.send_to_session('S1', 'b', pid=555)
         self.assertTrue(r1.get('queued') and r2.get('queued'))
         self.busy['v'] = False
-        server._pending_flush_tick()                    # 投出 a，给 b 上门闩
+        server._pending_flush_tick()                    # 空闲：投出 a，给 b 上门闩
         self.assertEqual([c['text'] for c in self.calls], ['a'])
-        server._pending_flush_tick()                    # 门闩未解除：不投 b
-        self.assertEqual([c['text'] for c in self.calls], ['a'])
+        time.sleep(0.27)
         self.busy['v'] = True
-        server._pending_flush_tick()                    # 看到窗口进入忙态 → 门闩解除（本轮不投）
+        server._pending_flush_tick()                    # 回合中且无新边界：门闩保持，不投 b
         self.assertEqual([c['text'] for c in self.calls], ['a'])
-        self.busy['v'] = False
-        server._pending_flush_tick()                    # 空闲后投 b
+        self.progress['v'] = True
+        server._pending_flush_tick()                    # 步骤推进 → 放行 b
         self.assertEqual([c['text'] for c in self.calls], ['a', 'b'])
         self.assertEqual(server._pending_all_pub(), [])
 

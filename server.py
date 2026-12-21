@@ -262,6 +262,25 @@ def _parse_events(path):
             ts_last = o['timestamp']
             if ts_first is None:
                 ts_first = o['timestamp']
+        if typ == 'attachment':
+            # 回合进行中插入的用户消息：CLI 以 attachment(queued_command) 形式记在吸收位置（不是 user 行）
+            att = o.get('attachment')
+            if isinstance(att, dict) and att.get('type') == 'queued_command':
+                pr = att.get('prompt')
+                parts = []
+                if isinstance(pr, list):
+                    for b in pr:
+                        if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str) and b.get('text').strip():
+                            parts.append(b['text'])
+                elif isinstance(pr, str):
+                    parts.append(pr)
+                qtxt = '\n'.join(parts).strip()
+                if qtxt:
+                    events.append({'role': 'user', 'kind': 'text', 'text': _clip(qtxt, MAX_TEXT),
+                                   'ts': o.get('timestamp'), 'uuid': str(att.get('source_uuid') or ''),
+                                   'via': 'queued'})
+                    counts['user_text'] += 1
+            continue
         if typ not in ('assistant', 'user'):
             continue
         msg = o.get('message')
@@ -2350,9 +2369,44 @@ def _transcript_mtime(sid):
         return 0
 
 
+def _transcript_progress_after(sid, since_size):
+    """转录在 since_size 之后是否出现「步骤推进」行（assistant / user 行，或 CLI 吸收中途消息的 queue-operation remove）。
+    用于判断：上一条已投出的消息是否已被消化到边界，可以自动放行下一条待发（回合中 = 步骤间隙插入）。"""
+    try:
+        sf = _find_session_file(sid)
+        if not sf:
+            return False
+        st = sf.stat()
+        if st.st_size <= int(since_size or 0):
+            return False
+        if int(since_size or 0) < 0:
+            return False
+        with open(sf, 'rb') as f:
+            f.seek(int(since_size or 0))
+            data = f.read(256 * 1024)
+    except Exception:
+        return False
+    for raw in data.decode('utf-8', 'ignore').splitlines():
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        typ = o.get('type')
+        if typ in ('assistant', 'user'):
+            return True
+        if typ == 'queue-operation' and o.get('operation') == 'remove':
+            return True
+    return False
+
+
 def _pending_enqueue(key, text, imgs, msg_uuid=None, item_id=None):
+    try:
+        sf = _find_session_file(key[0])
+        base_size = sf.stat().st_size if sf and sf.is_file() else 0
+    except Exception:
+        base_size = 0
     item = {'id': str(item_id) if item_id else uuid.uuid4().hex, 'text': text,
-            'images': list(imgs or []), 'ts': time.time(),
+            'images': list(imgs or []), 'ts': time.time(), 'base_size': base_size,
             'msg_uuid': str(msg_uuid) if msg_uuid else '', 'state': 'queued', 'error': None}
     with PENDING_LOCK:
         _pending_load_locked()
@@ -2430,8 +2484,9 @@ def _deliver_now(sid, pid_s, text, images=None, msg_uuid=None):
 
 
 def _pending_flush_tick():
-    """窗口空闲时把堆积的消息按先后顺序逐条投递；投递成功即移出队列（出现在会话消息行里）。
-    同一窗口严格串行：上一条投出后，等「窗口进入忙态」或「转录确实更新」才允许下一条。"""
+    """把堆积的待发消息按先后逐条投出（投递成功即移出待发队列，转录里出现对应消息行后前端转亮）。
+    空闲时立即投；**回合进行中**则等到「步骤边界」（转录出现新的 assistant/user 行，或 CLI 吸收了上一条
+    的 queue-operation remove）再插下一条——像原生 CLI 的 mid-turn 注入，而不是等整轮任务结束才收。"""
     with PENDING_LOCK:
         _pending_load_locked()
         keys = [k for k, v in PENDING.items() if v]
@@ -2442,32 +2497,34 @@ def _pending_flush_tick():
             if not items or key in _PENDING_INFLIGHT or items[0].get('error'):
                 continue
             gate = _PENDING_GATES.get(key)
+            it0 = dict(items[0])
             _PENDING_INFLIGHT.add(key)
-            it = dict(items[0])
         try:
-            gate_ok = True
+            busy = _window_busy(sid, pid_s)
             if gate is not None:
                 elapsed = time.time() - float(gate.get('ts') or 0)
-                if _window_busy(sid, pid_s):
-                    _PENDING_GATES.pop(key, None)       # 看到进入忙态：本轮跳过，空闲后正常放行
-                    gate_ok = False
-                else:
-                    mtime_now = _transcript_mtime(sid)
-                    if gate.get('mtime') is not None and mtime_now != gate.get('mtime') and elapsed >= 0.3:
-                        _PENDING_GATES.pop(key, None)   # 转录已动：让状态落定一拍，本轮不投下一条
-                    gate_ok = False
-            if gate_ok and _window_busy(sid, pid_s):
-                gate_ok = False
-            if not gate_ok:
-                continue
+                if busy and not _transcript_progress_after(sid, int(gate.get('size') or 0)):
+                    continue                              # 回合中还没到下一个步骤边界：等
+                if elapsed < 0.25:
+                    continue
+                _PENDING_GATES.pop(key, None)
+            elif busy and not _transcript_progress_after(sid, int(it0.get('base_size') or 0)):
+                continue                                  # 忙时入队：等到本步结束（步骤边界）再插入
             with PENDING_LOCK:
                 cur = PENDING.get(key) or []
-                tgt = next((x for x in cur if x.get('id') == it.get('id')), None)
-                if tgt is None:
+                if not cur:
+                    continue
+                tgt = cur[0]
+                if tgt.get('error'):
                     continue
                 tgt['state'] = 'delivering'
+                it = dict(tgt)
                 _pending_save_locked()
-            mtime_before = _transcript_mtime(sid)
+            sf = _find_session_file(sid)
+            try:
+                size0 = sf.stat().st_size if sf and sf.is_file() else 0
+            except Exception:
+                size0 = 0
             res = _deliver_now(sid, pid_s, it.get('text') or '', (it.get('images') or None),
                                msg_uuid=it.get('msg_uuid') or None)
             if res.get('ok'):
@@ -2478,7 +2535,7 @@ def _pending_flush_tick():
                         if not cur:
                             PENDING.pop(key, None)
                     _pending_save_locked()
-                _PENDING_GATES[key] = {'ts': time.time(), 'mtime': mtime_before}
+                _PENDING_GATES[key] = {'ts': time.time(), 'size': size0}
                 if it.get('sched_label'):
                     _mark_scheduled_dispatch(sid, pid_s, it.get('sched_label'))
             elif res.get('code') == 'needs_cross_session_setting':
@@ -2497,6 +2554,85 @@ def _pending_flush_tick():
         finally:
             with PENDING_LOCK:
                 _PENDING_INFLIGHT.discard(key)
+
+
+def _pending_flush_one(sid, pid=None):
+    """Esc：立刻发出该窗口待发队列的第一条（不等待空闲/步骤边界；回合中交给 CLI 自己排队吸收）。"""
+    sid = str(sid or '')
+    key = None
+    if pid not in (None, ''):
+        key = _pending_key(sid, pid)
+    elif sid:
+        with PENDING_LOCK:
+            _pending_load_locked()
+            cands = [k for k, v in PENDING.items() if k[0] == sid and v]
+        if len(cands) == 1:
+            key = cands[0]
+        elif len(cands) > 1:
+            return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个窗口存在待发送消息，无法确定发哪一条'}
+    if not key:
+        return {'ok': True, 'sent': None, 'pending': []}
+    deadline = time.time() + 1.5
+    while time.time() < deadline:
+        with PENDING_LOCK:
+            if key not in _PENDING_INFLIGHT:
+                break
+        time.sleep(0.02)
+    it = None
+    head_bad = ''
+    with PENDING_LOCK:
+        if key in _PENDING_INFLIGHT:
+            return {'ok': False, 'code': 'busy', 'error': '消息正在投递，请稍后再试'}
+        _pending_load_locked()
+        cur = PENDING.get(key) or []
+        if cur:
+            if cur[0].get('state') == 'delivering':
+                return {'ok': False, 'code': 'busy', 'error': '消息正在投递，请稍后再试'}
+            if cur[0].get('error'):
+                head_bad = str(cur[0].get('error') or '投递失败')
+            else:
+                cur[0]['state'] = 'delivering'
+                it = dict(cur[0])
+                _pending_save_locked()
+    if head_bad:
+        return {'ok': False, 'code': 'head_error', 'error': '队首待发消息投递失败（可先用 ↑ 收回或重发）：' + head_bad,
+                'pending': _pending_list_pub(key)}
+    if it is None:
+        return {'ok': True, 'sent': None, 'pending': _pending_list_pub(key)}
+    sf = _find_session_file(key[0])
+    try:
+        size0 = sf.stat().st_size if sf and sf.is_file() else 0
+    except Exception:
+        size0 = 0
+    res = _deliver_now(key[0], key[1], it.get('text') or '', (it.get('images') or None),
+                       msg_uuid=it.get('msg_uuid') or None)
+    with PENDING_LOCK:
+        if res.get('ok'):
+            cur = PENDING.get(key)
+            if cur:
+                cur[:] = [x for x in cur if x.get('id') != it.get('id')]
+                if not cur:
+                    PENDING.pop(key, None)
+            _pending_save_locked()
+        elif res.get('code') == 'needs_cross_session_setting':
+            for x in (PENDING.get(key) or []):
+                if x.get('id') == it.get('id'):
+                    x['state'] = 'queued'
+            _pending_save_locked()
+        else:
+            for x in (PENDING.get(key) or []):
+                if x.get('id') == it.get('id'):
+                    x['error'] = res.get('error') or res.get('code') or '投递失败'
+                    x['state'] = 'error'
+            _pending_save_locked()
+    pend = _pending_list_pub(key)
+    if res.get('ok'):
+        _PENDING_GATES[key] = {'ts': time.time(), 'size': size0}
+        if it.get('sched_label'):
+            _mark_scheduled_dispatch(key[0], key[1], it.get('sched_label'))
+        return {'ok': True, 'sent': {'id': it.get('id'), 'message_uuid': res.get('message_uuid') or it.get('msg_uuid') or ''},
+                'pending': pend}
+    return {'ok': False, 'error': res.get('error') or res.get('code') or '投递失败', 'pending': pend}
 
 
 def _pending_init():
@@ -7825,6 +7961,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/session/queue/recall':
                 self._send(200, _pending_recall(d.get('sessionId') or '', pid=d.get('pid')))
+                return
+            if path == '/api/session/queue/flush':
+                self._send(200, _pending_flush_one(d.get('sessionId') or '', pid=d.get('pid')))
                 return
             if path == '/api/open_url':
                 self._send(200, _open_external_url(d))

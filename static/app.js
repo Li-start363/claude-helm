@@ -34,7 +34,7 @@
     okCount: 0, failStreak: 0, lastOkTs: null, lastErr: '', dataMode: 'loading',
     bannerSig: '', baseTitle: 'Claude Helm', csMode: 'default',
     chatKey: '', sending: false, pendingText: null, creating: false, newRouter: false, awaitReply: null, runningTask: null,
-    pending: [], recalling: false, outgoing: [], taskKind: 'once', mechHintOpenedThisModal: false,
+    pending: [], recalling: false, flushing: false, outgoing: [], taskKind: 'once', mechHintOpenedThisModal: false,
     sidebarCollapsed: (() => { try { return localStorage.getItem('helm_sidebar_collapsed') === '1'; } catch (e) { return false; } })(),
     chatFont: (() => { try { const v = parseInt(localStorage.getItem('helm_chat_font_size') || '13', 10); return (v >= 11 && v <= 20) ? v : 13; } catch (e) { return 13; } })(),
     composerImages: [], histIdx: -1, histDraft: '',
@@ -2283,15 +2283,15 @@
         if (_countUserText(events, o.norm) >= (o.baseCount || 0) + (o.rank || 1)) matched = true;
       }
       // 兜底：HTTP 已成功返回、不在服务端待发送队列、且已过 3 秒缓冲 —— 不长期挂灰色（正文/附件仍在会话流里）
-      if (!matched && !pendIds.has(o.id) && Date.now() - (o.ts || 0) > 3000) matched = true;
+      // 带 uuid 的（视图内托管窗口）不走此兜底：等转录里真出现该 uuid 再转正（回合中排队可能超过 3 秒才被吸收）
+      if (!matched && !o.uuid && !pendIds.has(o.id) && Date.now() - (o.ts || 0) > 3000) matched = true;
       if (matched) { changed = true; continue; }
       kept.push(o);
     }
     if (changed) state.outgoing = kept;
     return changed;
   }
-  async function recallPending() {
-    if (state.recalling) return;
+  async function recallPending() {    if (state.recalling) return;
     const p = currentPending();
     if (!p.entries.length) return;
     state.recalling = true;
@@ -2342,6 +2342,32 @@
     state.detailMtime = null;
     rerenderCurrentEvents('keep');
     setTimeout(() => { refreshAll(); }, 150);
+  }
+  // Esc：把待发队列里第一条「未被接收」的消息立即发出；再按一次发下一条
+  async function flushOnePending() {
+    const p = currentPending();
+    if (!p.entries.length || state.flushing) return;
+    state.flushing = true;
+    try {
+      for (const en of p.entries) {
+        let r;
+        try { r = await postJson('/api/session/queue/flush', { sessionId: en.sessionId, pid: en.pid }); }
+        catch (e) { r = { ok: false, error: e && e.message }; }
+        if (r && r.pending) setPendingForTarget(en.sessionId, en.pid, r.pending);
+        if (r && r.ok) {
+          if (r.sent) setComposerNote('已发出待发队列第一条（再按 Esc 发下一条）', 2500);
+          else setComposerNote('');
+          state.detailMtime = null;
+          rerenderCurrentEvents('keep');
+          setTimeout(() => { refreshAll(); }, 120);
+          return;
+        }
+        setComposerNote(`<span class="err">${esc((r && r.error) || '发送失败')}</span>`);
+        return;
+      }
+    } finally {
+      state.flushing = false;
+    }
   }
   function rerenderCurrentEvents(scroll) {
     if (state.viewingSub) return;
@@ -3886,15 +3912,17 @@
       if (e.key === 'Escape') {
         if (state.sending && composerAbort) { e.preventDefault(); try { composerAbort.abort(); } catch (err) {} return; }
         if (state.pendingText) { e.preventDefault(); state.pendingText = null; setComposerNote(''); return; }
-        if (currentPending().entries.length) { e.preventDefault(); recallPending(); return; }
+        if (currentPending().entries.length) { e.preventDefault(); flushOnePending(); return; }
         return;
       }
       if (e.key === 'ArrowUp' && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
-        if (!state.inputHistory.length) return;
         const v = ta.value || '';
         if (ta.selectionStart !== ta.selectionEnd) return;
         const pre = v.slice(0, ta.selectionStart == null ? 0 : ta.selectionStart);
         if (pre.includes('\n')) return;   // 光标不在首行：正常上移
+        // 待发（未发出）消息：↑ 收回输入框编辑（与输入历史共用一个键：收回后再按 ↑ 走历史）
+        if (state.histIdx === -1 && currentPending().entries.length) { e.preventDefault(); recallPending(); return; }
+        if (!state.inputHistory.length) return;
         e.preventDefault();
         if (state.histIdx === -1) { state.histDraft = v; state.histIdx = state.inputHistory.length - 1; }
         else if (state.histIdx > 0) state.histIdx -= 1;
@@ -3902,10 +3930,11 @@
         return;
       }
       if (e.key === 'ArrowDown' && !e.altKey && !e.metaKey && !e.ctrlKey && !e.shiftKey) {
-        if (state.histIdx === -1) return;
         const v = ta.value || '';
         const suf = v.slice(ta.selectionEnd == null ? v.length : ta.selectionEnd);
         if (suf.includes('\n')) return;   // 光标不在末行：正常下移
+        if (state.histIdx === -1 && !v.trim() && currentPending().entries.length) { e.preventDefault(); recallPending(); return; }
+        if (state.histIdx === -1) return;
         e.preventDefault();
         if (state.histIdx < state.inputHistory.length - 1) { state.histIdx += 1; setComposerValue(state.inputHistory[state.histIdx] || ''); }
         else { state.histIdx = -1; const d = state.histDraft || ''; state.histDraft = ''; setComposerValue(d); }
@@ -3927,7 +3956,7 @@
       files.forEach((f) => addComposerImageFile(f));
     });
 
-    // 焦点不在输入框时（例如刚点过「发送」按钮）按 Esc 也能统一收回待发送消息
+    // 焦点不在输入框时（例如刚点过「发送」按钮）按 Esc 也发出待发队列第一条（再按发下一条）
     document.addEventListener('keydown', (e) => {
       if (e.key !== 'Escape' || e.isComposing || e.defaultPrevented) return;
       if (state.tab !== 'chat' || state.viewingSub) return;
@@ -3937,7 +3966,7 @@
           ae.tagName && ['INPUT', 'TEXTAREA', 'SELECT'].includes(ae.tagName)) return;
       if (!currentPending().entries.length) return;
       e.preventDefault();
-      recallPending();
+      flushOnePending();
     });
 
     document.addEventListener('toggle', (e) => {

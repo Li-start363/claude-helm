@@ -6,6 +6,9 @@
 - 新增：**终端窗口的 I/O 端点与回放**——输出走 SSE `GET /api/term/stream`（HTTP/1.1 chunked，1 MB 环形缓冲先回放后实时推送，`Last-Event-ID` 续传，刷新页面可重放当前画面）；输入走 `POST /api/term/input`（base64 字节）、尺寸走 `POST /api/term/resize`（`TIOCSWINSZ` 跟随窗口缩放）；新建 `POST /api/term/new`、接续 `POST /api/term/resume`；关闭沿用既有 `/api/session/close`（进程回收）。xterm.js + addon-fit（MIT）vendor 于 `static/vendor/xterm/`，无 CDN 依赖。
 - 新增：**窗口列表/总览标记「原生终端」**；终端窗口的「发送/中断」走终端语义（文本 + 回车写入 PTY，停止发 Ctrl+C）；窗口菜单支持对此类窗口直接关闭/收回。
 - 新增：**新建窗口的「原生终端窗口（实验）」默认选项**——该勾选旁加「默认开启」勾选（存 `helm_nw_term_default`，与「经双层路由 / 跳过权限确认」默认项同一交互）：未设置过时默认开（打开新建窗口弹窗即自动勾选原生终端），取消「默认开启」即记住关闭。
+- 改进：**待发消息按原生 CLI 方式「步骤间隙自动插入」（mid-turn 队列）**——此前窗口忙时发的消息要等整轮任务结束才投递；现在后端在回合进行中一旦检测到步骤边界（转录出现新的 assistant/user 行，或 CLI 吸收了上一条的 `queue-operation remove`）就把队首待发消息交给 CLI（CLI 原生以 `queued_command` 中途注入，在下一个工具结果后生效），逐条按边界插入，空闲时立即投递。转录解析器把 `attachment.queued_command` 还原为用户消息（uuid = 原消息 uuid），中途插入的消息在会话流中按吸收位置转亮显示。
+- 改进：**输入框按键**——`↑/↓`：有未发出（待发）消息时先收回输入框编辑（再按继续走输入历史，两功能共用一个键）；`Esc`：把待发队列第一条未被接收的消息立即发出，再按一次发下一条（新增 `POST /api/session/queue/flush`）。输入框占位符与底部提示同步更新。
+- 新增 `tests/test_mid_turn_queue.py`（4 项：queued_command 解析与 uuid、步骤边界检测）；`tests/test_pending_and_task_window.py` 按新语义更新并新增「Esc 逐条发」回归（28 项），全套 145 项通过。
 - 边界：原生终端窗口仅支持 macOS / Linux（Windows 需另做 ConPTY）；暂不支持图片消息；终端窗口内字号随全局对话字号，不单独可调。
 - 新增 `tests/test_term_window.py`（17 项离线回归：输入/尺寸端点校验、SSE 头/回放/退出事件与 404、终端窗口发送/图片拒绝/Ctrl+C 中断、spawn 参数与平台校验），全套 140 项通过。
 
