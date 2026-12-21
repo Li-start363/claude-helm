@@ -6,6 +6,7 @@
 <title>Claude Helm</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/vendor/xterm/xterm.css">
 </head>
 <body data-theme="white">
 <div id="onboarding" class="ob-overlay hidden">
@@ -123,6 +124,7 @@
       </header>
       <div id="chat-winbar" class="chat-winbar hidden"></div>
       <div id="artifacts" class="artifacts hidden"></div>
+      <div id="term-wrap" class="term-wrap hidden"><div id="term-host" class="term-host"></div></div>
       <div class="events-wrap" id="events-wrap">
         <div id="events" class="events"></div>
         <div id="chat-ruler" class="chat-ruler hidden" title="对话缩略条：绿色 = 我们发出的消息，点击可跳转"></div>
@@ -183,6 +185,9 @@
       <label>初始任务（可留空，留空则开一个空窗口等你说第一句话）<textarea id="nw-text" rows="3" placeholder="给新窗口的第一条消息…"></textarea></label>
       <label>模型（可选，默认当前通道）<select id="nw-model"><option value="">默认（当前通道）</option></select></label>
       <div id="nw-model-status" class="pf-status"></div>
+      <div class="nw-opt-row">
+        <label class="chk" title="实验：在 Helm 窗口里直接嵌一个真终端运行原生 claude 交互界面（真 TUI，不是复刻样式）"><input type="checkbox" id="nw-term"> 原生终端窗口（实验）</label>
+      </div>
       <label>工作目录（可选，默认主目录）<span class="path-pick-wrap"><input id="nw-cwd" readonly placeholder="点击 📁 选择文件夹（留空 = 主目录）" title="点击选择工作目录"><button type="button" class="path-pick-btn" id="nw-cwd-pick" title="选择文件夹">📁</button></span></label>
       <div class="nw-opt-row">
         <label class="chk"><input type="checkbox" id="nw-router"> 经双层路由</label>
@@ -405,6 +410,8 @@
 <script>
 (function(){try{var t=localStorage.getItem('helm_theme');if(t==='white'||t==='dark'||t==='paper')document.body.setAttribute('data-theme',t);}catch(e){}})();
 </script>
+<script src="/static/vendor/xterm/xterm.js"></script>
+<script src="/static/vendor/xterm/addon-fit.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

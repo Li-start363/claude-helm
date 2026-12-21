@@ -61,6 +61,7 @@
       viewTasks: $('#view-tasks'), viewMech: $('#view-mech'), viewMcp: $('#view-mcp'), viewMemory: $('#view-memory'), viewContact: $('#view-contact'),
       title: $('#title'), meta: $('#meta'), reload: $('#reload'), winbar: $('#chat-winbar'),
       artifacts: $('#artifacts'), events: $('#events'),
+      termWrap: $('#term-wrap'), termHost: $('#term-host'),
       composer: $('#composer'), composerInput: $('#composer-input'), composerSend: $('#composer-send'), composerStop: $('#composer-stop'), composerNote: $('#composer-note'),
       composerAttach: $('#composer-attachments'),
       docModal: $('#doc-modal'), docTitle: $('#doc-title'), docBody: $('#doc-body'), docClose: $('#doc-close'),
@@ -444,6 +445,7 @@
     const pct = w.context_pct != null ? w.context_pct + '%' : '?';
     m.innerHTML = `<div class="ctx-menu-head">${esc(w.label)} · 上下文 ${pct}${w.context_pct >= 80 ? ' · ⚠ 已超过 80%' : ''}</div>
       <button class="ctx-menu-item" data-win-action="open">打开会话</button>
+      ${w.sessionId && w.kind !== 'background' ? '<button class="ctx-menu-item" data-win-action="term-resume">原生终端接续（实验）：结束本窗 → 真终端 claude --resume</button>' : ''}
       <div class="ctx-menu-sep"></div>
       <button class="ctx-menu-item" data-win-action="cont-new">接续：生成提示词并发送到新窗口（本窗口继续）</button>
       <button class="ctx-menu-item" data-win-action="cont-replace">本窗接续：生成提示词 → 填入本窗口</button>
@@ -592,6 +594,7 @@
       const menuHtml = menuOpen ? `<div class="win-menu-inline" data-menu-for="${esc(mkey)}">
           <div class="wim-head">窗口功能${w.context_pct >= 80 ? ' · <b class="wim-warn">上下文已超 80%</b>' : ''}</div>
           <button class="wim-item" data-win-action="open" data-sid="${esc(w.sessionId || '')}" data-win="${esc(key)}">打开会话</button>
+          ${w.sessionId && w.kind !== 'background' ? `<button class="wim-item" data-win-action="term-resume" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">原生终端接续（实验）</span><span class="wim-d">结束本窗进程 → 在 Helm 里用真终端（claude --resume）打开同一会话</span></button>` : ''}
           ${w.sessionId ? `<button class="wim-item" data-win-action="cont-new" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">新窗接续（保留原窗）</span><span class="wim-d">生成接续提示词 → 新建窗口发送；当前窗口继续运行</span></button>
           <button class="wim-item ${w.managed ? '' : 'danger'}" data-win-action="cont-replace" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">${repLabel}</span><span class="wim-d">${w.managed ? '生成提示词 → 清空本窗口 → 把提示词填入（上下文归零）' : '生成提示词 → 结束本窗口进程（转录保留）→ 新建窗口填入提示词'}</span></button>
           <button class="wim-item" data-win-action="compact" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">压缩当前会话（compact）</span><span class="wim-d">${w.managed ? '调用 Claude Code 原生 /compact：摘要历史对话、压缩上下文，窗口保留继续运行（不清空、不换窗）' : '外部 CLI 窗口请在对应终端输入 /compact（视图不能代发斜杠命令）'}</span></button>` : ''}
@@ -605,7 +608,7 @@
           <span class="state-chip ${esc(w.state)}">${esc(m.label)}</span>
         </div>
         <div class="witem-resp">${esc(title)}</div>
-        <div class="witem-meta">${model ? `<span class="w-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}${w.kind === 'background' ? '' : (w.managed ? `<span class="tag-managed">${w.via_router ? '视图·路由' : '视图·直连'}</span>` : '<span class="tag-ext">外部</span>')}${link}</div>
+        <div class="witem-meta">${model ? `<span class="w-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}${w.kind === 'background' ? '' : (w.term ? '<span class="tag-managed tag-term">原生终端</span>' : (w.managed ? `<span class="tag-managed">${w.via_router ? '视图·路由' : '视图·直连'}</span>` : '<span class="tag-ext">外部</span>'))}${link}</div>
         ${hookBadgeHtml(w)}
         ${subBlockHtml(w, 'side:' + key, false)}
         ${menuHtml}
@@ -669,7 +672,7 @@
     const title = w.responsibility || w.title || w.label;
     const model = shortModel(w.model);
     const when = w.activity_ts ? fmtAgo(w.activity_ts) : '';
-    const kind = w.kind === 'background' ? '后台任务' : (w.managed ? (w.via_router ? '视图内 · 路由' : '视图内 · 直连') : '外部 · 路由未知');
+    const kind = w.kind === 'background' ? '后台任务' : (w.term ? '原生终端 · 实验' : (w.managed ? (w.via_router ? '视图内 · 路由' : '视图内 · 直连') : '外部 · 路由未知'));
     const idShort = (w.kind === 'background' ? (w.id || '') : (w.sessionId || '')).slice(0, 8);
     const shell = w.shell_flag ? '<span class="tag-shell">Shell</span>' : '';
     const link = w.kind === 'background' && w.linked_label ? `<div class="wc-reason">↔ ${esc(w.linked_label)}</div>` : '';
@@ -1083,6 +1086,25 @@
     ['nw-cwd', 'new-win-cwd'].forEach((id) => { const el = document.getElementById(id); if (el) el.value = state.dirPath; });
     closeDirPicker();
   }
+  async function openCreatedTermWindow(sid, pid) {
+    // 等窗口出现在窗口列表（CLI 写 ~/.claude/sessions 记录）；超时则先把终端直接开出来（例如等信任确认时）
+    for (let i = 0; i < 16; i++) {
+      await refreshAll();
+      const w = state.windows.find((x) => x.sessionId === sid && x.kind !== 'background');
+      if (w) { openWindow(winKey(w)); return true; }
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    const key = 'i:' + sid + ':' + (pid != null ? pid : '');
+    state.viewingSub = null; state.subDetail = null; state.subParent = null;
+    state.selectedWinKey = key; state.selected = null; state.detail = null; state.detailMtime = null;
+    state.chatHasContent = true;
+    try { history.replaceState(null, '', '#/w/' + enc(key)); } catch (e) {}
+    renderWindows(); renderSidebar();
+    setTab('chat');
+    renderTermWindow({ sessionId: sid, pid: pid, term: true, label: '原生终端', state: 'running' });
+    return false;
+  }
+
   async function createFromNewWinModal() {
     const val = (id) => (document.getElementById(id) || {}).value || '';
     const text = val('nw-text').trim();
@@ -1090,14 +1112,20 @@
     const cwd = val('nw-cwd').trim();
     const via = !!(document.getElementById('nw-router') || {}).checked && !!(state.route && state.route.injected);
     const skipPerms = !!(document.getElementById('nw-skip') || {}).checked;
+    const termWin = !!(document.getElementById('nw-term') || {}).checked;
     const btn = document.getElementById('nw-create');
     if (btn) { btn.disabled = true; btn.textContent = '创建中…'; }
     let res;
-    try { res = await postJson('/api/session/new', { text, model, cwd: cwd || undefined, via_router: via, skip_perms: skipPerms }); }
+    try {
+      res = termWin
+        ? await postJson('/api/term/new', { text, model, cwd: cwd || undefined, via_router: via, skip_perms: skipPerms })
+        : await postJson('/api/session/new', { text, model, cwd: cwd || undefined, via_router: via, skip_perms: skipPerms });
+    }
     catch (e) { res = { ok: false, error: e.message }; }
     if (btn) { btn.disabled = false; btn.textContent = '创建窗口'; }
     if (!res.ok) { alert(res.error || '创建失败'); return; }
     closeNewWinModal();
+    if (termWin) { await openCreatedTermWindow(res.sessionId, res.pid); return; }
     await refreshAll();
     await waitAndOpen(res.sessionId);
   }
@@ -2554,7 +2582,120 @@
     return bits.join('');
   }
 
+  /* ---------- 原生终端窗口（实验 2026-12-21）：xterm.js + PTY 真 claude ---------- */
+  let _term = null;   // { sid, term, fit, es, ro }
+
+  function _isTermWin(w) { return !!(w && w.term); }
+
+  function _termB64Decode(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function _termUtf8ToB64(s) {
+    const bytes = new TextEncoder().encode(s);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+    return btoa(bin);
+  }
+  function _termTheme() {
+    const cs = getComputedStyle(document.body);
+    const g = (k, d) => (cs.getPropertyValue(k) || '').trim() || d;
+    const bg = g('--term-bg', '#ffffff'), fg = g('--term-text', '#1b2130');
+    const accent = g('--term-accent', '#c86a3d'), dim = g('--term-dim', '#8a93a6');
+    const isDark = document.body.getAttribute('data-theme') === 'dark';
+    if (isDark) {
+      return { background: bg, foreground: fg, cursor: accent, cursorAccent: bg, selectionBackground: '#3a4150',
+        black: '#1e1e1e', red: '#ff6b6b', green: '#7ee787', yellow: '#e3b341', blue: '#79b8ff', magenta: '#d2a8ff', cyan: '#56d4dd', white: '#e4e4e4',
+        brightBlack: '#6e7681', brightRed: '#ff9492', brightGreen: '#9be9a8', brightYellow: '#f0c674', brightBlue: '#a5d6ff', brightMagenta: '#e2c5ff', brightCyan: '#7be3ea', brightWhite: '#ffffff' };
+    }
+    return { background: bg, foreground: fg, cursor: accent, cursorAccent: bg, selectionBackground: '#cbd4ff',
+      black: '#28251f', red: '#b3261e', green: '#2e7d32', yellow: '#8a6d00', blue: '#1f5fbf', magenta: '#7b3fa0', cyan: '#0e7c86', white: '#5f574a',
+      brightBlack: dim, brightRed: '#d33a2c', brightGreen: '#3a9d5d', brightYellow: '#a07a00', brightBlue: '#3b7ddd', brightMagenta: '#9a5cc4', brightCyan: '#1a99a3', brightWhite: fg };
+  }
+
+  function _termDetach() {
+    if (!_term) return;
+    try { _term.es.close(); } catch (e) {}
+    try { if (_term.ro) _term.ro.disconnect(); } catch (e) {}
+    try { _term.term.dispose(); } catch (e) {}
+    _term = null;
+    try { els.termHost.innerHTML = ''; } catch (e) {}
+  }
+
+  function _termHide() {
+    _termDetach();
+    if (els.viewChat) els.viewChat.classList.remove('term-mode');
+    if (els.termWrap) els.termWrap.classList.add('hidden');
+  }
+
+  function _termFit() {
+    if (!_term) return;
+    try { _term.fit.fit(); } catch (e) {}
+  }
+
+  function _termAttach(w) {
+    if (!window.Terminal) {
+      els.termHost.innerHTML = '<div class="term-fallback">xterm.js 未加载（static/vendor/xterm/）</div>';
+      return;
+    }
+    const sid = String(w.sessionId || '');
+    if (!sid) return;
+    if (_term && _term.sid === sid) { requestAnimationFrame(_termFit); return; }
+    _termDetach();
+    const term = new window.Terminal({
+      fontFamily: '"SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
+      fontSize: state.chatFont,
+      lineHeight: 1.2,
+      cursorBlink: true,
+      allowProposedApi: true,
+      scrollback: 5000,
+      theme: _termTheme(),
+    });
+    const fit = new window.FitAddon.FitAddon();
+    term.loadAddon(fit);
+    term.open(els.termHost);
+    try { fit.fit(); } catch (e) {}
+    term.onData((d) => {
+      const b = _termUtf8ToB64(d);
+      fetch('/api/term/input', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ sid, data: b }) }).catch(() => {});
+    });
+    term.onResize((sz) => {
+      postJson('/api/term/resize', { sid, cols: sz.cols, rows: sz.rows }).catch(() => {});
+    });
+    const es = new EventSource('/api/term/stream?sid=' + encodeURIComponent(sid));
+    es.onmessage = (ev) => { try { term.write(_termB64Decode(ev.data)); } catch (e) {} };
+    es.addEventListener('exit', () => { try { es.close(); } catch (e) {} });
+    let ro = null;
+    if (window.ResizeObserver) {
+      ro = new ResizeObserver(() => _termFit());
+      ro.observe(els.termHost);
+    }
+    _term = { sid, term, fit, es, ro };
+    requestAnimationFrame(() => {
+      try { fit.fit(); } catch (e) {}
+      try { term.focus(); } catch (e) {}
+      postJson('/api/term/resize', { sid, cols: term.cols, rows: term.rows }).catch(() => {});
+    });
+    setTimeout(_termFit, 300);
+  }
+
+  function renderTermWindow(w) {
+    state.chatKey = '';
+    state.viewingSub = null;
+    els.viewChat.classList.add('term-mode');
+    els.termWrap.classList.remove('hidden');
+    els.artifacts.classList.add('hidden');
+    els.winbar.classList.add('hidden');
+    els.events.innerHTML = '';
+    els.title.textContent = w.label || '原生终端';
+    setBaseTitle((w.label || '原生终端') + ' · Claude Helm');
+    _termAttach(w);
+  }
+
   function renderDetail(d) {
+    _termHide();
     const s = d.session || {};
     const newKey = 's:' + (s.id || '');
     const keyChanged = state.chatKey !== newKey;
@@ -2587,6 +2728,7 @@
   }
 
   function renderSubagentView(d) {
+    _termHide();
     const s = d.session || {};
     const sub = d.subagent || {};
     if (state.viewingSub) {
@@ -2608,6 +2750,7 @@
   }
 
   function renderChatPlaceholder() {
+    _termHide();
     state.chatKey = '';
     els.winbar.classList.add('hidden'); els.winbar.innerHTML = '';
     els.artifacts.classList.add('hidden'); els.artifacts.innerHTML = '';
@@ -2620,6 +2763,7 @@
   }
 
   function renderNoSessionWindow(w) {
+    _termHide();
     const m = sm(w);
     state.chatKey = '';
     els.composer.classList.remove('hidden');
@@ -2644,6 +2788,7 @@
   }
 
   function renderDetailError(msg) {
+    _termHide();
     state.chatKey = '';
     state.chatHasContent = true;
     els.composer.classList.add('hidden');
@@ -2679,6 +2824,14 @@
     if (!w) return;
     state.viewingSub = null; state.subDetail = null; state.subParent = null;
     state.selectedWinKey = key;
+    if (w.term) {
+      state.selected = null; state.detail = null; state.detailMtime = null; state.chatHasContent = true;
+      if (!opts.fromHash) { try { history.replaceState(null, '', '#/w/' + enc(key)); } catch (e) {} }
+      renderWindows(); renderSidebar();
+      setTab('chat');
+      renderTermWindow(w);
+      return;
+    }
     if (w.project_key && w.file_id) { selectSession(w.project_key, w.file_id, { ...opts, windowKey: key }); return; }
     state.selected = null; state.detail = null; state.detailMtime = null; state.chatHasContent = true;
     if (!opts.fromHash) { try { history.replaceState(null, '', '#/w/' + enc(key)); } catch (e) {} }
@@ -2895,7 +3048,7 @@
     if (state.selectedWinKey && state.selectedWinKey.includes(sid)) state.selectedWinKey = null;
     state.winSig = '';
     await refreshAll();
-    if (state.tab === 'chat' && !state.selected && !state.selectedWinKey) renderChatPlaceholder();
+    if (!state.selected && !state.selectedWinKey) renderChatPlaceholder();
   }
 
   async function runTask(id, btn) {
@@ -2987,6 +3140,7 @@
       if (now && now.mtime !== state.detailMtime) await loadDetail(state.selected.project, state.selected.id);
     } else if (state.selectedWinKey && state.tab === 'chat') {
       const w = state.windows.find((x) => winKey(x) === state.selectedWinKey);
+      if (w && w.term) return;   // 原生终端窗口：由 xterm 展示，不走会话详情渲染
       if (w && w.file_id && w.project_key) {
         state.selected = { project: w.project_key, id: w.file_id };
         try { history.replaceState(null, '', '#/' + enc(w.project_key) + '/' + enc(w.file_id)); } catch (e) {}
@@ -3354,6 +3508,10 @@
       if (!state.chatHasContent) renderChatPlaceholder();
       updateComposerUi();
       try { requestAnimationFrame(() => renderChatRuler()); } catch (e) {}
+      try {
+        const t = _term;
+        if (t) requestAnimationFrame(() => { try { t.fit.fit(); t.term.focus(); } catch (e) {} });
+      } catch (e) {}
     } else if (tab === 'route') { if (state.route || state.providers) renderRoute(); fetchRoute(); fetchProviders(); }
     else if (tab === 'tasks') { if (state.tasks) renderTasks(); fetchTasks(); }
     else if (tab === 'mech') { if (state.mech) renderMech(); fetchMech(); }
@@ -3602,6 +3760,16 @@
           if (mkey) state.openWinMenus.delete(mkey);
           renderWindows();
           if (key) openWindow(key);
+        } else if (act === 'term-resume') {
+          if (mkey) state.openWinMenus.delete(mkey);
+          renderWindows();
+          const tw = state.windows.find((x) => x.sessionId === sid && (!pid || String(x.pid) === String(pid))) || {};
+          if (!confirm(`原生终端接续（实验）\n将结束当前窗口「${tw.label || sid.slice(0, 8)}」的进程（会话转录保留），再用真终端（claude --resume）在 Helm 里打开同一会话。继续？`)) return;
+          postJson('/api/term/resume', { sessionId: sid, pid: pid || undefined }).then(async (r) => {
+            if (!r.ok) { alert(r.error || '打开原生终端失败'); return; }
+            await refreshAll();
+            await openCreatedTermWindow(sid, r.pid);
+          });
         } else if (act === 'cont-new') {
           if (mkey) state.openWinMenus.delete(mkey);
           renderWindows();
@@ -3793,6 +3961,7 @@
     document.body.setAttribute('data-theme', t);
     try { localStorage.setItem('helm_theme', t); } catch (e) {}
     $$('#theme-switch button[data-theme]').forEach((b) => b.classList.toggle('active', b.dataset.theme === t));
+    if (_term) { try { _term.term.options.theme = _termTheme(); } catch (e) {} }
   }
 
   function applySidebarCollapsed(v, save) {

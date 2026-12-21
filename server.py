@@ -6,14 +6,20 @@
 用法: python3 -I server.py [--port 8765]
 """
 import argparse
+import base64
+import errno
+import fcntl
 import hashlib
 import json
 import os
 import platform
 import plistlib
+import pty
 import re
+import struct
 import sys
 import tempfile
+import termios
 import time
 import threading
 import subprocess
@@ -1090,6 +1096,7 @@ def list_windows():
                 'file_id': sf.stem if sf else None,
                 'mtime': mtime, 'size': size, 'activity_ts': activity_ts,
                 'managed': bool(minfo),
+                'term': bool(minfo.get('term')) if minfo else False,
                 'via_router': bool(minfo.get('via_router')) if minfo else False,
                 'model': model, 'context_used': used, 'context_limit': limit, 'context_pct': pct,
                 'hooks': dict(hooks_check),
@@ -1870,12 +1877,253 @@ def _clean_images(images):
     return out
 
 
+# ---- 原生终端窗口（实验，2026-12-21）：在 PTY 里跑真 claude 交互式 CLI，前端 xterm.js 原样渲染 ----
+# 与 headless 托管窗口（-p stream-json）并存：MANAGED 里多记 term=True + term_obj；会话转录照常写 ~/.claude。
+TERM_RING_MAX = 1024 * 1024      # 输出回放缓冲上限（字节）
+TERMS = {}                        # sid -> TermSession
+TERMS_LOCK = threading.Lock()
+
+
+class TermSession:
+    """一个 PTY 终端窗口的会话状态：输出环形缓冲 + 条件变量通知 SSE 订阅者。"""
+
+    def __init__(self, sid, proc, master_fd, cwd='', model='', name=''):
+        self.sid = sid
+        self.proc = proc
+        self.pid = getattr(proc, 'pid', None)
+        self.master_fd = master_fd
+        self.cwd = cwd
+        self.model = model or ''
+        self.name = name or ''
+        self.started = time.time()
+        self.buf = bytearray()
+        self.base = 0                 # buf[0] 的绝对偏移
+        self.end = 0                  # 累计收到字节数
+        self.closed = False
+        self.exit_code = None
+        self.cond = threading.Condition()
+
+    def append(self, data):
+        with self.cond:
+            self.buf.extend(data)
+            self.end += len(data)
+            if len(self.buf) > TERM_RING_MAX:
+                cut = len(self.buf) - TERM_RING_MAX
+                del self.buf[:cut]
+                self.base += cut
+            self.cond.notify_all()
+
+    def write(self, data):
+        if self.closed:
+            return False
+        try:
+            os.write(self.master_fd, data)
+            return True
+        except OSError:
+            return False
+
+
+def _term_reader(ts):
+    """读线程：把 PTY 输出塞进环形缓冲并唤醒订阅者；进程退出后收尾。"""
+    fd = ts.master_fd
+    try:
+        while True:
+            try:
+                data = os.read(fd, 65536)
+            except OSError as e:
+                if e.errno == errno.EINTR:
+                    continue
+                break
+            if not data:
+                break
+            ts.append(data)
+    except Exception as e:
+        _log_err('term reader', e)
+    finally:
+        code = None
+        try:
+            code = ts.proc.wait(timeout=2)
+        except Exception:
+            pass
+        with ts.cond:
+            ts.closed = True
+            ts.exit_code = code
+            ts.cond.notify_all()
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+
+
+def _term_get(sid):
+    with TERMS_LOCK:
+        return TERMS.get(sid)
+
+
+def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None):
+    """在 PTY 里起真 claude（交互式）：新会话用 --session-id，接续用 --resume。"""
+    if text is not None and not isinstance(text, str):
+        return {'ok': False, 'error': '任务文本类型不合法'}
+    if model is not None and not isinstance(model, str):
+        return {'ok': False, 'error': '模型参数类型不合法'}
+    if name is not None and not isinstance(name, str):
+        return {'ok': False, 'error': '窗口名称类型不合法'}
+    if not (sys.platform == 'darwin' or sys.platform.startswith('linux')):
+        return {'ok': False, 'error': '原生终端窗口暂只支持 macOS / Linux（Windows 需另做 ConPTY）'}
+    resume_sid = str(resume_sid or '').strip() or None
+    if resume_sid and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,80}', resume_sid):
+        return {'ok': False, 'error': '会话 ID 不合法'}
+    sid = resume_sid or str(uuid.uuid4())
+    cwd = str(cwd) if cwd else str(HOME)
+    if not os.path.isdir(cwd):
+        cwd = str(HOME)
+    pre = _spawn_preflight(cwd, via_router)
+    if pre:
+        return {'ok': False, 'error': pre}
+    cmd = [CLAUDE_BIN]
+    if resume_sid:
+        cmd += ['--resume', resume_sid]
+    else:
+        cmd += ['--session-id', sid]
+    if skip_perms is None:
+        skip_perms = _default_skip_perms()
+    if skip_perms:
+        cmd += ['--dangerously-skip-permissions']
+    if model:
+        cmd += ['--model', str(model)]
+    if name:
+        cmd += ['-n', str(name)]
+    if text and text.strip():
+        cmd.append(text.strip())
+    env = os.environ.copy()
+    cli_env = _active_provider_env()
+    if via_router:
+        if not _proxy_ok():
+            return {'ok': False, 'error': f'路由代理不可用：{PROXY_STATE.get("error") or "8787 未就绪"}，无法创建经双层路由的窗口'}
+        cli_env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
+        env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
+    if cli_env:
+        cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
+    env['TERM'] = 'xterm-256color'
+    env['COLORTERM'] = 'truecolor'
+    env.setdefault('LANG', 'en_US.UTF-8')
+    try:
+        master_fd, slave_fd = pty.openpty()
+    except Exception as e:
+        return {'ok': False, 'error': f'创建 PTY 失败: {e}'}
+    try:
+        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
+    except Exception:
+        pass
+
+    def _preexec():
+        try:
+            os.setsid()
+        except Exception:
+            pass
+        try:
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+        except Exception:
+            pass
+
+    try:
+        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                                close_fds=True, preexec_fn=_preexec)
+    except Exception as e:
+        for fd in (master_fd, slave_fd):
+            try:
+                os.close(fd)
+            except Exception:
+                pass
+        return {'ok': False, 'error': f'启动终端 CLI 失败: {e}'}
+    try:
+        os.close(slave_fd)
+    except Exception:
+        pass
+    ts = TermSession(sid, proc, master_fd, cwd=cwd, model=model, name=name or '')
+    info = {'sid': sid, 'proc': proc, 'pid': proc.pid, 'cwd': cwd, 'model': model or '', 'name': name or '',
+            'via_router': bool(via_router), 'skip_perms': bool(skip_perms), 'started': time.time(),
+            'out_tail': [], 'err_tail': [], 'term': True, 'term_obj': ts}
+    with MANAGED_LOCK:
+        MANAGED[sid] = info
+    with TERMS_LOCK:
+        TERMS[sid] = ts
+    threading.Thread(target=_term_reader, args=(ts,), daemon=True).start()
+    return {'ok': True, 'sessionId': sid, 'pid': proc.pid, 'cwd': cwd, 'term': True}
+
+
+def _term_resume(sid, pid=None):
+    """把现有会话接续到原生终端窗口：先结束当前窗口进程（若有），再 claude --resume 起 PTY。"""
+    sid = str(sid or '').strip()
+    if not sid:
+        return {'ok': False, 'error': '缺少会话 ID'}
+    pid_s = '' if pid in (None, '') else str(pid)
+    rec = _session_record_for(sid, pid_s or None)
+    cwd = (rec or {}).get('cwd') or ''
+    live = [w for w in (list_windows().get('windows') or [])
+            if w.get('sessionId') == sid and w.get('kind') != 'background' and (not pid_s or str(w.get('pid')) == pid_s)]
+    if live:
+        w = live[0]
+        cwd = cwd or w.get('cwd') or ''
+        r = close_session(sid, w.get('pid') if w.get('pid') is not None else None)
+        if not r.get('ok'):
+            return {'ok': False, 'error': '结束原窗口失败：' + str(r.get('error') or r.get('code'))}
+    if not cwd:
+        cwd = str(HOME)
+    res = _term_spawn(resume_sid=sid, cwd=cwd)
+    if res.get('ok'):
+        res['resumed'] = sid
+    return res
+
+
+def _term_input(sid, data_b64):
+    ts = _term_get(str(sid or ''))
+    if ts is None:
+        return {'ok': False, 'code': 'not_found', 'error': '终端窗口不存在'}
+    if ts.closed:
+        return {'ok': False, 'code': 'not_running', 'error': '终端进程已退出'}
+    try:
+        raw = base64.b64decode(str(data_b64 or ''), validate=True)
+    except Exception:
+        return {'ok': False, 'error': '输入编码不合法'}
+    if not raw or len(raw) > 262144:
+        return {'ok': False, 'error': '输入为空或过大'}
+    if not ts.write(raw):
+        return {'ok': False, 'code': 'not_running', 'error': '写入终端失败'}
+    return {'ok': True}
+
+
+def _term_resize(sid, cols, rows):
+    ts = _term_get(str(sid or ''))
+    if ts is None:
+        return {'ok': False, 'code': 'not_found', 'error': '终端窗口不存在'}
+    try:
+        cols = max(20, min(400, int(cols)))
+        rows = max(5, min(200, int(rows)))
+    except Exception:
+        return {'ok': False, 'error': '终端尺寸不合法'}
+    if ts.closed:
+        return {'ok': True, 'closed': True}
+    try:
+        fcntl.ioctl(ts.master_fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
+    except Exception as e:
+        return {'ok': False, 'error': f'设置终端尺寸失败: {e}'}
+    return {'ok': True, 'cols': cols, 'rows': rows}
+
+
 def _managed_send(sid, text, images=None, msg_uuid=None):
     if not isinstance(text, str):
         return {'ok': False, 'error': '消息文本类型不合法'}
     info = _managed_lookup(sid)
     if not info:
         return {'ok': False, 'code': 'not_running', 'error': '窗口进程不在运行'}
+    if info.get('term'):
+        if images:
+            return {'ok': False, 'code': 'images_text_only', 'error': '原生终端窗口暂不支持图片消息'}
+        ts = info.get('term_obj')
+        if ts is None or ts.closed or not ts.write((text + '\r').encode('utf-8')):
+            return {'ok': False, 'code': 'not_running', 'error': '终端窗口已退出'}
+        return {'ok': True, 'via': 'pty', 'message_uuid': str(msg_uuid) if msg_uuid else ''}
     blocks = []
     if text.strip():
         blocks.append({'type': 'text', 'text': text})
@@ -2431,6 +2679,14 @@ def _close_external(sid, pid=None):
 def close_session(sid, pid=None):
     info = _managed_lookup(sid)
     if not info:
+        ts = _term_get(str(sid or ''))
+        if ts is not None:
+            if pid not in (None, '') and str(ts.pid) != str(pid):
+                return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
+            if ts.closed:
+                with MANAGED_LOCK:
+                    MANAGED.pop(sid, None)
+                return {'ok': True, 'term': True}
         return _close_external(sid, pid)
     if pid not in (None, '') and str(info.get('pid')) != str(pid):
         return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
@@ -2452,6 +2708,11 @@ def interrupt_session(sid, pid=None):
     if info is not None:
         if pid_s and str(info.get('pid')) != pid_s:
             return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
+        if info.get('term'):
+            ts = info.get('term_obj')
+            if ts is not None and ts.write(b'\x03'):
+                return {'ok': True, 'via': 'pty-ctrl-c'}
+            return {'ok': False, 'code': 'interrupt_failed', 'error': '发送 Ctrl+C 失败'}
         proc = info.get('proc')
         try:
             req_id = 'int-' + uuid.uuid4().hex[:12]
@@ -7313,10 +7574,72 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _term_sse(self, sid, since):
+        """原生终端输出流（SSE）：先回放环形缓冲，再实时推送；进程退出发 event: exit。"""
+        ts = _term_get(sid)
+        if ts is None:
+            self._send(404, {'error': 'term window not found'})
+            return
+        try:
+            cur = max(0, int(str(since).strip()))
+        except Exception:
+            cur = 0
+        self.protocol_version = 'HTTP/1.1'
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.send_header('Transfer-Encoding', 'chunked')
+            self.end_headers()
+        except Exception:
+            return
+
+        def _chunk(payload):
+            if not payload:
+                return
+            self.wfile.write(('%x\r\n' % len(payload)).encode('ascii') + payload + b'\r\n')
+            self.wfile.flush()
+
+        try:
+            while True:
+                with ts.cond:
+                    if cur < ts.base:
+                        cur = ts.base
+                    if cur < ts.end:
+                        chunk = bytes(ts.buf[cur - ts.base:])
+                        cur = ts.end
+                    else:
+                        chunk = None
+                    closed = ts.closed
+                    code = ts.exit_code
+                if chunk:
+                    _chunk(('id: %d\ndata: %s\n\n' % (cur, base64.b64encode(chunk).decode('ascii'))).encode('ascii'))
+                    continue
+                if closed:
+                    break
+                with ts.cond:
+                    if ts.end <= cur and not ts.closed:
+                        ts.cond.wait(15)
+                    more = ts.end > cur or ts.closed
+                if not more:
+                    _chunk(b': ping\n\n')
+            _chunk(('event: exit\ndata: %s\n\n' % (code if code is not None else '')).encode('ascii'))
+            self.wfile.write(b'0\r\n\r\n')
+            self.wfile.flush()
+        except Exception:
+            pass
+
     def do_GET(self):
         try:
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
+            if path == '/api/term/stream':
+                qs = parse_qs(parsed.query)
+                since = (qs.get('since') or [''])[0] or (self.headers.get('Last-Event-ID') or '')
+                self._term_sse((qs.get('sid') or [''])[0], since)
+                return
             if path == '/api/sessions':
                 self._send(200, {'sessions': list_sessions(), 'ts': time.time()})
                 return
@@ -7479,6 +7802,22 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, _spawn_managed(text=d.get('text'), cwd=d.get('cwd'), model=d.get('model'),
                                                 name=d.get('name'), via_router=bool(d.get('via_router')),
                                                 skip_perms=(bool(_sp) if _sp is not None else None)))
+                return
+            if path == '/api/term/new':
+                _sp = d.get('skip_perms')
+                self._send(200, _term_spawn(text=d.get('text'), cwd=d.get('cwd'), model=d.get('model'),
+                                            name=d.get('name'), via_router=bool(d.get('via_router')),
+                                            skip_perms=(bool(_sp) if _sp is not None else None),
+                                            resume_sid=d.get('resume')))
+                return
+            if path == '/api/term/resume':
+                self._send(200, _term_resume(d.get('sessionId') or '', d.get('pid')))
+                return
+            if path == '/api/term/input':
+                self._send(200, _term_input(d.get('sid') or '', d.get('data') or ''))
+                return
+            if path == '/api/term/resize':
+                self._send(200, _term_resize(d.get('sid') or '', d.get('cols'), d.get('rows')))
                 return
             if path == '/api/session/send':
                 self._send(200, send_to_session(d.get('sessionId') or '', d.get('text') or '', pid=d.get('pid'),
