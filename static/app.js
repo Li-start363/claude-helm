@@ -5,7 +5,7 @@
 
   const STATE_META = {
     running: { label: '运行中', icon: '●' },
-    scheduled: { label: '执行定时任务', icon: '⏱' },
+    scheduled: { label: '定时任务', icon: '⏱' },
     needs_user: { label: '需要你操作', icon: '◆' },
     waiting: { label: '等待', icon: '◌' },
     done: { label: '已完成', icon: '✓' },
@@ -1395,10 +1395,18 @@
     }).join('') || '<div class="ov-empty">没有定时任务</div>';
     const hookChips = (data.hooks || []).map((h) => `<span class="hook-chip ${h.exists ? '' : 'missing'}">${esc(h.name)}</span>`).join('');
     const nAll = (data.tasks || []).length + (data.custom || []).length;
+    const archived = data.archived || [];
+    const archivedHtml = archived.length ? `<details class="task-archive"><summary>已归档的一次性任务 <b>${archived.length}</b> 条 · 归档 24 小时后自动删除</summary>
+        <div class="task-archive-list">${archived.map((a) => `<div class="task-arch-item">
+          <span class="state-chip scheduled inline">已归档</span>
+          <b>${esc(a.title || a.id || '未命名任务')}</b><span class="task-id">#${esc(a.id || '')}</span>
+          <span class="muted">· ${a.source === 'native' ? '原生任务' : '本视图任务'} · 执行于 ${esc(a.firedAt ? fmtTime(a.firedAt) : '—')} · 归档于 ${esc(a.archivedAt ? fmtTime(a.archivedAt) : '—')} · ${esc(a.deleteAt ? fmtTime(a.deleteAt) : '—')} 自动删除</span>
+        </div>`).join('')}</div></details>` : '';
     el.innerHTML = `<div class="ov-head"><div class="ov-title-row"><h2>定时任务 <span class="ov-count">${nAll}</span></h2>
         <div class="ov-chips">${hookChips}<button class="btn-ghost" id="task-new-daily" title="新建每天固定时间触发的任务">＋ 每日任务</button><button class="btn-ghost" id="task-new-weekly" title="新建每周固定星期与时间触发的任务">＋ 每周任务</button><button class="btn-primary" id="task-new" title="新建一次性定时任务：选开始～结束时间，窗口内触发一次">＋ 新增定时任务</button></div></div></div>
       ${custom ? `<div class="ov-grid task-grid">${custom}</div>` : ''}
       <div class="ov-grid task-grid">${tasks}</div>
+      ${archivedHtml}
       <div class="task-state-row">每日上次运行 <b>${esc(ts.daily_last_run || '—')}</b> · 周评上次运行 <b>${esc(ts.weekly_last_run || '—')}</b></div>`;
   }
 

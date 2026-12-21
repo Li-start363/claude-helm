@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.2.0（2026-12-21）
+
+- 新增：**左侧窗口状态新增蓝色「定时任务」**——窗口正在执行定时任务（原生 Claude 定时任务唤醒 / 本视图自定义定时任务投递）时，侧栏、总览窗口卡与会话头显示蓝色「定时任务」状态（蓝点 + 蓝底徽标 + 蓝色边框）与任务短名；此前原生定时任务的唤醒消息是 `isMeta + wakeupSource=schedule_wakeup`，解析时被当作普通 meta 跳过，窗口只显示「运行中」，现在从转录正确识别（唤醒消息滑出 256KB 尾部窗口的长回合会向后回溯最多 8MB 并缓存本轮来源），真人发新消息或回合结束后自动恢复常规状态。
+- 新增：**一次性定时任务执行后自动归档、24 小时后自动删除**——本视图一次性任务经调度器成功触发后自动从活动任务列表移除；原生 Claude 一次性任务（`recurring: false`）已触发后从 `~/.claude/scheduled_tasks.json` 移除（写前自动快照）。两者都写入 `~/.config/claude-local-view/task_archive.json`，在「定时任务」页显示「已归档的一次性任务」（标题、来源、执行/归档/自动删除时间），归档超过 24 小时自动清除；每日 / 每周任务、未触发的一次性任务与手动「立即执行」不受影响。原生一次性任务在任务卡上标记为「一次性任务」。
+- 新增：`tests/test_pending_and_task_window.py` 新增 4 项回归（定时任务唤醒 meta 识别及长回合尾部回溯、一次性任务归档与 24 小时自动清除、原生一次性任务归档与快照、手动执行不消耗/不归档），全套 123 项通过。
+
 ## v1.1.0（2026-12-20）
 
 - 新增：**Contact me 页：Claude Helm 应用版本检测与自动更新**——读取 GitHub 最新 Release，显示当前/最新版本；发现新版本时 Contact me 页签出现红点，可「立即更新」：只接受白名单 GitHub 域名并逐跳校验重定向 → 下载到 `~/.config/claude-local-view/updates/` → 用内置公钥验证 `SHA256SUMS.txt.sig` 与 `SHA256SUMS.txt` → 挂载 DMG、校验版本/应用标识/`codesign --verify --deep --strict` → 暂存；确认后独立更新器等待旧 App 退出，把新 App 预复制到同卷并再次校验签名/版本/标识，独立备份旧包（含 `updates/restore_backup.sh`），用随包 `helm-swap` 的 `renamex_np(RENAME_SWAP)` 原子换位、以精确 PID 启动，核对 `/api/diagnostics` 的 `app_version` 与 `app_pid` 才判成功；失败自动换回旧版（`rollback=ok/failed` 如实上报）。不支持原子交换、缺少签名/校验值或校验失败时拒绝更新。只替换 `.app`，配置、会话与 WebView localStorage 不变；源码运行模式提示手动下载 / `git pull`。

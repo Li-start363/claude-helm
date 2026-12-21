@@ -316,11 +316,88 @@ class ScheduledLabelTests(unittest.TestCase):
         finally:
             server._native_scheduled_tasks = orig
 
+    def test_schedule_wakeup_meta_marks_window_as_scheduled(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 's.jsonl'
+            rows = [
+                {'type': 'user', 'timestamp': '2026-12-20T00:00:00Z', 'uuid': 'u1',
+                 'message': {'role': 'user', 'content': [{'type': 'text', 'text': '普通聊天消息'}]}},
+                {'type': 'assistant', 'timestamp': '2026-12-20T00:00:05Z',
+                 'message': {'role': 'assistant', 'model': 'm', 'content': [{'type': 'text', 'text': '好的'}]}},
+                {'type': 'user', 'timestamp': '2026-12-20T00:10:00Z', 'uuid': 'u2',
+                 'isMeta': True, 'wakeupSource': 'schedule_wakeup', 'promptSource': 'system',
+                 'message': {'role': 'user', 'content': '【夜班定时任务】先读状态文件再推进一步'}},
+                {'type': 'assistant', 'timestamp': '2026-12-20T00:10:05Z',
+                 'message': {'role': 'assistant', 'model': 'm', 'content': [{'type': 'text', 'text': '正在推进'}]}},
+            ]
+            p.write_text('\n'.join(json.dumps(x, ensure_ascii=False) for x in rows) + '\n', encoding='utf-8')
+            with server._SCHED_TURN_LOCK:
+                server._TURN_ORIGIN_CACHE.pop(str(p), None)
+            act = server._transcript_activity(p)
+            self.assertIn('夜班定时任务', act.get('sched_text') or '')
+            self.assertIn('普通聊天消息', act.get('last_user_text') or '')
+            self.assertIs(act.get('turn_ended'), False)
+            lbl = server._scheduled_active_label('SX', 1, act, 'running')
+            self.assertTrue(lbl, '定时任务唤醒期间窗口应标为定时任务')
+            self.assertEqual(server._scheduled_active_label('SX', 1, act, 'waiting'), '')
+            # 真人随后发消息 → 不再是定时任务
+            with open(p, 'a', encoding='utf-8') as f:
+                f.write(json.dumps({'type': 'user', 'timestamp': '2026-12-20T00:11:00Z', 'uuid': 'u3',
+                                    'message': {'role': 'user', 'content': [{'type': 'text', 'text': '我发的新消息'}]}},
+                                   ensure_ascii=False) + '\n')
+            act2 = server._transcript_activity(p)
+            self.assertEqual(act2.get('sched_text') or '', '')
+            self.assertEqual(server._scheduled_active_label('SX', 1, act2, 'running'), '')
+            # 回合结束 → 空闲窗口不标定时任务
+            with open(p, 'a', encoding='utf-8') as f:
+                f.write(json.dumps({'type': 'system', 'subtype': 'stop_hook_summary',
+                                    'timestamp': '2026-12-20T00:11:05Z'}) + '\n')
+            act3 = server._transcript_activity(p)
+            self.assertIs(act3.get('turn_ended'), True)
+            self.assertEqual(server._scheduled_active_label('SX', 1, act3, 'waiting'), '')
+
+    def test_schedule_wakeup_found_beyond_tail_window(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / 'long.jsonl'
+            rows = [
+                {'type': 'user', 'timestamp': '2026-12-20T00:00:00Z', 'uuid': 'u1',
+                 'message': {'role': 'user', 'content': [{'type': 'text', 'text': '开始夜班'}]}},
+                {'type': 'assistant', 'timestamp': '2026-12-20T00:00:05Z',
+                 'message': {'role': 'assistant', 'model': 'm', 'content': [{'type': 'text', 'text': '收到'}]}},
+                {'type': 'user', 'timestamp': '2026-12-20T00:10:00Z', 'uuid': 'u2',
+                 'isMeta': True, 'wakeupSource': 'schedule_wakeup', 'promptSource': 'system',
+                 'message': {'role': 'user', 'content': '【夜班定时任务】先读状态文件再推进一步'}},
+                {'type': 'assistant', 'timestamp': '2026-12-20T00:10:05Z',
+                 'message': {'role': 'assistant', 'model': 'm', 'content': [{'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {}}]}},
+            ]
+            with open(p, 'w', encoding='utf-8') as f:
+                for x in rows:
+                    f.write(json.dumps(x, ensure_ascii=False) + '\n')
+                for i in range(220):   # 约 550KB 工具结果，把唤醒消息挤出 256KB 尾部窗口
+                    f.write(json.dumps({'type': 'user', 'timestamp': '2026-12-20T00:11:00Z',
+                                        'message': {'role': 'user', 'content': [
+                                            {'type': 'tool_result', 'tool_use_id': 't1',
+                                             'content': 'x' * 2500}]}}, ensure_ascii=False) + '\n')
+            self.assertGreater(p.stat().st_size, 262144 * 2)
+            with server._SCHED_TURN_LOCK:
+                server._TURN_ORIGIN_CACHE.pop(str(p), None)
+            act = server._transcript_activity(p)
+            self.assertEqual(act.get('last_user_text'), '')
+            self.assertIn('夜班定时任务', act.get('sched_text') or '')
+            self.assertTrue(server._scheduled_active_label('SX', 1, act, 'running'))
+            self.assertEqual(server._scheduled_active_label('SX', 1, act, 'waiting'), '')
+
 
 class CustomTaskKindTests(unittest.TestCase):
     def setUp(self):
         self._orig = (server.list_windows, server._custom_tasks_load, server._custom_tasks_save,
-                      server.send_to_session, server._task_mechanism_text)
+                      server.send_to_session, server._task_mechanism_text,
+                      server.HOME, server.CUSTOM_TASKS, server.TASK_TITLES_CFG)
+        self._tmp = tempfile.TemporaryDirectory()
+        td = Path(self._tmp.name)
+        server.HOME = td
+        server.CUSTOM_TASKS = td / 'custom_tasks.json'
+        server.TASK_TITLES_CFG = td / 'task_titles.json'
         self.store = []
         wins = [{'sessionId': 'S1', 'pid': 555, 'label': 'w'}]
         server.list_windows = lambda: {'windows': wins}
@@ -334,8 +411,10 @@ class CustomTaskKindTests(unittest.TestCase):
 
     def tearDown(self):
         (server.list_windows, server._custom_tasks_load, server._custom_tasks_save,
-         server.send_to_session, server._task_mechanism_text) = self._orig
+         server.send_to_session, server._task_mechanism_text,
+         server.HOME, server.CUSTOM_TASKS, server.TASK_TITLES_CFG) = self._orig
         server._SCHED_FIRED_MEMO.clear()
+        self._tmp.cleanup()
 
     def _base(self, **kw):
         d = {'description': '做点事', 'windowSessionId': 'S1', 'windowPid': 555}
@@ -372,16 +451,22 @@ class CustomTaskKindTests(unittest.TestCase):
         server._custom_task_create(self._base(kind='once', startAt=ms - 60000, endAt=ms + 3600000))
         server._custom_scheduler_tick(now)
         self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.store, [], '一次性任务触发成功后自动移出活动列表')
+        arch = server._task_archive_load()
+        self.assertEqual(len(arch), 1)
+        self.assertEqual((arch[0]['source'], arch[0]['kind']), ('custom', 'once'))
+        self.assertTrue(arch[0]['task'].get('onceFired'))
         server._custom_scheduler_tick(now + datetime.timedelta(minutes=1))
         self.assertEqual(len(self.sent), 1, '一次性任务不得重复触发')
-        self.assertEqual(self.store[-1]['lastResult'], 'ok')
         # 窗口之外不触发
-        self.store.clear()
+        self.store.clear(); self.sent.clear()
         server._custom_task_create(self._base(kind='once', startAt=ms + 600000, endAt=ms + 1200000))
         server._custom_scheduler_tick(now)
-        self.assertEqual(len(self.sent), 1)
-        # 单次失败可在窗口内重试
+        self.assertEqual(len(self.sent), 0)
+        self.assertEqual(len(self.store), 1, '未到窗口的一次性任务保留在活动列表')
+        # 单次失败可在窗口内重试；成功后归档
         self.store.clear(); self.sent.clear()
+        arch_before = len(server._task_archive_load())
         msgs = iter([{'ok': False, 'error': '窗口已不在运行'}, {'ok': True}])
         orig_send = server.send_to_session
         server.send_to_session = lambda sid, text, pid=None: (self.sent.append(text) or next(msgs))
@@ -390,13 +475,27 @@ class CustomTaskKindTests(unittest.TestCase):
             server._custom_scheduler_tick(now)
             self.assertEqual(len(self.sent), 1)
             self.assertEqual(self.store[-1]['lastResult'], 'error')
+            self.assertEqual(len(server._task_archive_load()), arch_before, '失败不归档')
             server._custom_scheduler_tick(now + datetime.timedelta(minutes=1))
             self.assertEqual(len(self.sent), 2)
-            self.assertEqual(self.store[-1]['lastResult'], 'ok')
+            self.assertEqual(self.store, [])
+            self.assertEqual(len(server._task_archive_load()), arch_before + 1)
             server._custom_scheduler_tick(now + datetime.timedelta(minutes=2))
             self.assertEqual(len(self.sent), 2)
         finally:
             server.send_to_session = orig_send
+
+    def test_archive_auto_deleted_after_24h(self):
+        now = datetime.datetime(2026, 12, 20, 10, 30, 0)
+        ms = int(now.timestamp() * 1000)
+        server._custom_task_create(self._base(kind='once', startAt=ms - 60000, endAt=ms + 3600000))
+        server._custom_scheduler_tick(now)
+        arch = server._task_archive_load()
+        self.assertEqual(len(arch), 1)
+        at = float(arch[0]['archivedAt'])
+        self.assertEqual(len(server._task_archive_purge(now=at + 23 * 3600)), 1)
+        self.assertEqual(server._task_archive_purge(now=at + server.TASK_ARCHIVE_TTL + 1), [])
+        self.assertEqual(server._task_archive_load(), [])
 
     def test_manual_run_does_not_consume_once_window(self):
         now = datetime.datetime(2026, 12, 20, 10, 30, 0)
@@ -406,8 +505,10 @@ class CustomTaskKindTests(unittest.TestCase):
         r = server._custom_task_run(tid)
         self.assertTrue(r.get('ok'), r)
         self.assertEqual(len(self.sent), 1)
+        self.assertEqual(len(self.store), 1, '手动立即执行不消耗一次性调度')
         server._custom_scheduler_tick(now)
         self.assertEqual(len(self.sent), 2, '手动立即执行不消耗一次性调度')
+        self.assertEqual(self.store, [], '调度器触发后才归档')
         server._custom_scheduler_tick(now + datetime.timedelta(minutes=1))
         self.assertEqual(len(self.sent), 2)
 
@@ -502,6 +603,41 @@ class TaskEditDeleteTests(unittest.TestCase):
         self.assertEqual([x['id'] for x in d2['tasks']], ['n2'])
         self.assertNotIn('n1', server._load_task_titles())
         self.assertFalse(server._native_task_delete({'id': 'n1'}).get('ok'))
+
+    def test_native_one_shot_archived_then_purged_after_24h(self):
+        now = time.time()
+        p = server.HOME / '.claude' / 'scheduled_tasks.json'
+        p.write_text(json.dumps({'tasks': [
+            {'id': 'n-once', 'cron': '0 9 21 12 *', 'prompt': '一次性任务内容',
+             'recurring': False, 'lastFiredAt': int((now - 60) * 1000)},
+            {'id': 'n-pend', 'cron': '0 9 22 12 *', 'prompt': '尚未触发的一次性', 'recurring': False},
+            {'id': 'n-daily', 'cron': '37 8 * * *', 'prompt': '每日任务', 'recurring': True,
+             'lastFiredAt': int((now - 60) * 1000)},
+            {'id': 'n-weekly', 'cron': '7 18 * * 5', 'prompt': '每周任务', 'recurring': True},
+        ]}, ensure_ascii=False), encoding='utf-8')
+        kept = server._one_shot_archive_sweep(now=now)
+        d = json.loads(p.read_text(encoding='utf-8'))
+        self.assertEqual([x['id'] for x in d['tasks']], ['n-pend', 'n-daily', 'n-weekly'])
+        self.assertEqual([a['id'] for a in kept], ['n-once'])
+        self.assertEqual((kept[0]['source'], kept[0]['kind'], kept[0]['title']), ('native', 'once', '一次性任务内容'))
+        arch_file = server._task_archive_path()
+        self.assertTrue(arch_file.is_file(), '原生一次性任务应写入归档文件')
+        # 尚未触发的一次性任务保留且标记为一次性任务；每日/每周照常
+        orig_lw, orig_dc = server.list_windows, server._desktop_cached
+        server.list_windows = lambda: {'windows': []}
+        server._desktop_cached = lambda *a, **k: None
+        try:
+            lst = server._tasks_list()
+        finally:
+            server.list_windows, server._desktop_cached = orig_lw, orig_dc
+        self.assertEqual([x['id'] for x in lst['archived']], ['n-once'])
+        self.assertAlmostEqual(lst['archived'][0]['deleteAt'], lst['archived'][0]['archivedAt'] + 86400, places=1)
+        by_id = {x['id']: x for x in lst['tasks']}
+        self.assertEqual((by_id['n-pend']['kind'], by_id['n-pend']['kind_label']), ('once', '一次性任务'))
+        self.assertEqual((by_id['n-daily']['kind'], by_id['n-daily']['kind_label']), ('daily', '每日任务'))
+        # 归档超过 24 小时自动删除
+        self.assertEqual(server._one_shot_archive_sweep(now=now + server.TASK_ARCHIVE_TTL + 5), [])
+        self.assertEqual(server._task_archive_load(), [])
 
     def test_native_task_kind_and_title_helpers(self):
         self.assertEqual(server._native_task_kind('37 8 * * *'), ('daily', '每日任务'))

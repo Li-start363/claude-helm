@@ -101,10 +101,12 @@ PROXY_STATE = {'ok': False, 'error': '未启动', 'port': SWITCHKIT_PORT, 'prove
 META_CACHE = {}
 DETAIL_CACHE = {}
 ACTIVITY_CACHE = {}
+_TURN_ORIGIN_CACHE = {}     # 转录路径 -> {'kind': 'sched'|'human', 'text', 'ts', 'size'}；长回合唤醒/真人消息滑出尾部窗口时沿用
+_SCHED_TURN_LOCK = threading.Lock()
 LOCK = threading.Lock()
 INTERACTIVE_TOOLS = {'AskUserQuestion', 'ExitPlanMode'}   # 卡住等用户操作的交互工具
 STATE_LABELS = {'running': '运行中', 'waiting': '静默等待', 'needs_user': '需要你操作',
-                'scheduled': '执行定时任务', 'done': '已完成', 'unknown': '未知'}
+                'scheduled': '定时任务', 'done': '已完成', 'unknown': '未知'}
 STATE_PRIORITY = {'needs_user': 0, 'scheduled': 1, 'running': 2, 'waiting': 3, 'done': 4, 'unknown': 5}
 MAX_TEXT = 30000
 MAX_THINK = 24000
@@ -425,6 +427,53 @@ def _find_session_file(sid):
     return None
 
 
+def _event_user_text(content):
+    """从 user 消息 content（字符串或块列表）取纯文本；tool_result 不算。"""
+    if isinstance(content, str):
+        return content.strip()
+    if not isinstance(content, list):
+        return ''
+    texts = []
+    for b in content:
+        if isinstance(b, dict) and b.get('type') == 'text':
+            t = b.get('text')
+            if isinstance(t, str) and t.strip():
+                texts.append(t)
+    return ' '.join(texts).strip()
+
+
+def _find_last_turn_origin(path, size, max_bytes=8 * 1024 * 1024):
+    """尾部窗口看不到本回合起点时，向上回溯找最近一条真人消息 / 定时任务唤醒（有上限）。"""
+    try:
+        read_from = max(0, size - max_bytes)
+        with open(path, 'rb') as f:
+            f.seek(read_from)
+            data = f.read()
+        lines = data.decode('utf-8', 'ignore').splitlines()
+        if read_from > 0 and lines:
+            lines = lines[1:]
+        for raw in reversed(lines):
+            try:
+                o = json.loads(raw)
+            except Exception:
+                continue
+            if o.get('type') != 'user':
+                continue
+            content = (o.get('message') or {}).get('content')
+            if o.get('isMeta'):
+                if o.get('wakeupSource') == 'schedule_wakeup':
+                    txt = _event_user_text(content)
+                    if txt:
+                        return {'kind': 'sched', 'text': txt[:2000], 'ts': o.get('timestamp')}
+                continue
+            txt = _event_user_text(content)
+            if txt:
+                return {'kind': 'human', 'text': txt[:2000], 'ts': o.get('timestamp')}
+    except Exception:
+        pass
+    return None
+
+
 def _tail_chunk(path, max_bytes=262144):
     """读取文件尾部并按行拆开；若截断则丢掉第一行（可能不完整）。"""
     st = path.stat()
@@ -462,6 +511,8 @@ def _transcript_activity(path):
     turn_ended = None            # 尾段最后一条事件是否为回合结束标记
     last_user_text = ''
     last_user_ts = None
+    sched_text = ''              # 最近一次定时任务唤醒（meta schedule_wakeup）的 prompt
+    sched_ts = None
     api_error_ts = None
     api_error_text = ''
     for raw in _tail_chunk(path):
@@ -510,6 +561,13 @@ def _transcript_activity(path):
                 user_text_after = False
         else:
             if o.get('isMeta'):
+                # Claude Code 定时任务唤醒是 isMeta + wakeupSource=schedule_wakeup；普通 meta 仍忽略
+                if o.get('wakeupSource') == 'schedule_wakeup':
+                    wtxts = [str(b.get('text') or '') for b in content
+                             if isinstance(b, dict) and b.get('type') == 'text' and str(b.get('text') or '').strip()]
+                    if wtxts:
+                        sched_text = ' '.join(wtxts)[:2000]
+                        sched_ts = o.get('timestamp')
                 continue
             api_error_ts = None
             api_error_text = ''
@@ -528,6 +586,37 @@ def _transcript_activity(path):
             if texts:
                 last_user_text = ' '.join(texts)[:2000]
                 last_user_ts = o.get('timestamp')
+                sched_text = ''      # 真人发了新消息 → 本轮不再算定时任务
+                sched_ts = None
+    tail_origin = 'sched' if sched_text else ('human' if last_user_text else '')
+    ckey = str(path)
+    with _SCHED_TURN_LOCK:
+        cached = _TURN_ORIGIN_CACHE.get(ckey)
+        if isinstance(cached, dict) and isinstance(cached.get('size'), int) and st.st_size < cached['size']:
+            _TURN_ORIGIN_CACHE.pop(ckey, None)   # 文件被截断/替换 → 旧缓存作废
+            cached = None
+        if tail_origin:
+            _TURN_ORIGIN_CACHE[ckey] = {
+                'kind': tail_origin,
+                'text': sched_text if tail_origin == 'sched' else last_user_text,
+                'ts': sched_ts if tail_origin == 'sched' else last_user_ts,
+                'size': st.st_size,
+            }
+            if len(_TURN_ORIGIN_CACHE) > 200:
+                for k in list(_TURN_ORIGIN_CACHE)[:80]:
+                    _TURN_ORIGIN_CACHE.pop(k, None)
+        elif cached:
+            cached['size'] = st.st_size
+            if cached.get('kind') == 'sched':
+                sched_text = cached.get('text') or ''
+                sched_ts = cached.get('ts')
+        else:
+            origin = _find_last_turn_origin(path, st.st_size)
+            if origin:
+                _TURN_ORIGIN_CACHE[ckey] = dict(origin, size=st.st_size)
+                if origin.get('kind') == 'sched':
+                    sched_text = origin.get('text') or ''
+                    sched_ts = origin.get('ts')
     pending = []
     if last_tool_uses and not user_text_after:
         pending = [name for tid, name in last_tool_uses if tid not in results]
@@ -543,6 +632,8 @@ def _transcript_activity(path):
         'api_error_text': api_error_text,
         'last_user_text': last_user_text,
         'last_user_ts': last_user_ts,
+        'sched_text': sched_text,
+        'sched_ts': sched_ts,
     }
     with LOCK:
         ACTIVITY_CACHE[path] = (key, info)
@@ -605,7 +696,14 @@ _SCHED_TASKS_CACHE = {'key': None, 'tasks': []}
 
 def _task_short_label(text):
     s = re.sub(r'\s+', ' ', str(text or '')).strip()
-    s = re.sub(r'^【[^】]*】\s*', '', s)
+    if not s:
+        return ''
+    m = re.match(r'^【([^】]{1,40})】(.*)$', s)
+    if m:
+        head = m.group(1).strip()
+        rest = m.group(2).strip()
+        # 自定义任务首行是「【定时任务】标题」这类通用头 → 取后面；定时任务自带标题（如【夜班定时任务…】）→ 用括号内标题
+        s = rest if (not head or head in ('定时任务', '任务描述', '可用资源', '可用资源 / 环境')) else head
     if not s:
         return ''
     return s[:24] + ('…' if len(s) > 24 else '')
@@ -676,9 +774,11 @@ def _scheduled_active_label(sid, pid, act, st):
         return label
     if not active or not act:
         return ''
+    sched = re.sub(r'\s+', ' ', str(act.get('sched_text') or '')).strip()
     lut = re.sub(r'\s+', ' ', str(act.get('last_user_text') or '')).strip()
-    if not lut:
+    if not sched and not lut:
         return ''
+    sched_ts = _epoch_any(act.get('sched_ts'))
     lut_ts = _epoch_any(act.get('last_user_ts'))
     try:
         for t in _native_scheduled_tasks():
@@ -692,13 +792,20 @@ def _scheduled_active_label(sid, pid, act, st):
             prompt = re.sub(r'\s+', ' ', str(t.get('prompt') or '')).strip()
             if not prompt:
                 continue
-            if not lut.startswith(prompt[:40]):
-                continue
-            if lut_ts is not None and fired is not None and lut_ts < fired - 180:
-                continue
-            return _task_short_label(prompt or t.get('id') or '定时任务')
+            matched = False
+            if sched and sched.startswith(prompt[:40]):
+                if sched_ts is None or fired is None or sched_ts >= fired - 180:
+                    matched = True
+            if not matched and lut and lut.startswith(prompt[:40]):
+                if lut_ts is None or fired is None or lut_ts >= fired - 180:
+                    matched = True
+            if matched:
+                return _task_short_label(prompt or t.get('id') or '定时任务')
     except Exception as e:
         _log_err('scheduled label', e)
+    if sched:
+        # 唤醒消息本身就是最可靠证据（含 session-only / 一次性原生任务，未必在 scheduled_tasks.json 里）
+        return _task_short_label(sched) or '定时任务'
     return ''
 
 
@@ -5099,6 +5206,54 @@ def _memory_optimize_apply(d):
 
 # ---- 本视图定时任务（发给指定窗口）----
 CTASK_LOCK = threading.Lock()
+TASK_ARCHIVE_TTL = 24 * 3600          # 一次性任务归档保留 24 小时，超时自动删除
+ARCHIVE_LOCK = threading.Lock()
+
+
+def _task_archive_path():
+    return CUSTOM_TASKS.parent / 'task_archive.json'
+
+
+def _task_archive_load():
+    try:
+        p = _task_archive_path()
+        if not p.is_file():
+            return []
+        d = json.loads(p.read_text(encoding='utf-8'))
+        items = d.get('archive') if isinstance(d, dict) else d
+        return [x for x in (items or []) if isinstance(x, dict)]
+    except Exception:
+        return []
+
+
+def _task_archive_save(items):
+    try:
+        p = _task_archive_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(p.name + '.tmp')
+        tmp.write_text(json.dumps({'archive': items}, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(tmp, p)
+    except Exception as e:
+        _log_err('task archive save', e)
+
+
+def _task_archive_add(record, now=None):
+    now = time.time() if now is None else float(now)
+    with ARCHIVE_LOCK:
+        items = _task_archive_load()
+        items.append(record)
+        items = [x for x in items if now - float(x.get('archivedAt') or 0) < TASK_ARCHIVE_TTL]
+        _task_archive_save(items)
+
+
+def _task_archive_purge(now=None):
+    now = time.time() if now is None else float(now)
+    with ARCHIVE_LOCK:
+        items = _task_archive_load()
+        kept = [x for x in items if now - float(x.get('archivedAt') or 0) < TASK_ARCHIVE_TTL]
+        if len(kept) != len(items):
+            _task_archive_save(kept)
+        return kept
 
 
 def _custom_tasks_load():
@@ -5654,6 +5809,97 @@ def _custom_task_finish(tid, key, res):
         _custom_tasks_save(tasks)
 
 
+def _archive_custom_once(tid, now=None):
+    """把已由调度器成功触发的一次性自定义任务从活动列表移入归档（归档保留 24 小时）。"""
+    now = time.time() if now is None else float(now)
+    removed = None
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        idx = next((i for i, x in enumerate(tasks)
+                    if isinstance(x, dict) and str(x.get('id')) == str(tid)), -1)
+        if idx < 0:
+            return False
+        t = tasks[idx]
+        if (t.get('kind') or '') != 'once' or not t.get('onceFired'):
+            return False
+        removed = tasks.pop(idx)
+        _custom_tasks_save(tasks)
+    if removed is None:
+        return False
+    _task_archive_add({
+        'source': 'custom', 'id': removed.get('id'), 'title': removed.get('title') or '',
+        'kind': 'once', 'firedAt': removed.get('lastFiredAt'), 'archivedAt': now,
+        'task': removed,
+    }, now=now)
+    return True
+
+
+def _archive_native_oneshots(now=None):
+    """原生 Claude 一次性任务（recurring=false）已触发过的：从 scheduled_tasks.json 移除并归档。"""
+    now = time.time() if now is None else float(now)
+    p = _native_tasks_path()
+    try:
+        data = json.loads(p.read_text(encoding='utf-8'))
+    except Exception:
+        return 0
+    tasks = data.get('tasks') if isinstance(data, dict) else None
+    if not isinstance(tasks, list):
+        return 0
+    done = [t for t in tasks if isinstance(t, dict) and t.get('recurring') is False
+            and t.get('lastFiredAt') not in (None, '')]
+    if not done:
+        return 0
+    backup = _snapshot_task_file(p, 'task-archive')
+    done_ids = {id(t) for t in done}
+    kept = [t for t in tasks if id(t) not in done_ids]
+    try:
+        tmp = p.with_name(p.name + '.tmp')
+        data['tasks'] = kept
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+        os.replace(tmp, p)
+    except Exception as e:
+        _log_err('native one-shot archive write', e)
+        return 0
+    titles = _load_task_titles()
+    titles_changed = False
+    for t in done:
+        tid = str(t.get('id') or '')
+        title = titles.get(tid) or _native_task_title(t.get('prompt') or '')
+        _task_archive_add({
+            'source': 'native', 'id': tid, 'title': title, 'kind': 'once',
+            'firedAt': _epoch_any(t.get('lastFiredAt')), 'archivedAt': now,
+            'backup': backup, 'task': t,
+        }, now=now)
+        if tid and tid in titles:
+            titles.pop(tid, None)
+            titles_changed = True
+    if titles_changed:
+        _save_task_titles(titles)
+    return len(done)
+
+
+def _one_shot_archive_sweep(now=None):
+    """一次性任务归档清扫：已触发的一次性任务移入归档；归档超过 24 小时自动删除。"""
+    now = time.time() if now is None else float(now)
+    try:
+        with CTASK_LOCK:
+            done_custom = [x.get('id') for x in _custom_tasks_load()
+                           if isinstance(x, dict) and (x.get('kind') or '') == 'once' and x.get('onceFired')]
+        for tid in done_custom:
+            _archive_custom_once(tid, now=now)
+    except Exception as e:
+        _log_err('archive custom sweep', e)
+    try:
+        _archive_native_oneshots(now=now)
+    except Exception as e:
+        _log_err('archive native sweep', e)
+    try:
+        return _task_archive_purge(now=now)
+    except Exception as e:
+        _log_err('archive purge', e)
+        return []
+
+
 def _custom_scheduler_tick(now=None):
     """跑一轮调度：逐任务异常隔离、先占用后投递、只回写本轮实际执行的任务。"""
     now = now or datetime.now()
@@ -5690,6 +5936,10 @@ def _custom_scheduler_tick(now=None):
         except Exception as e:
             _log_err(f'custom_scheduler task={tid}', e)
             continue
+    try:
+        _one_shot_archive_sweep()
+    except Exception as e:
+        _log_err('custom_scheduler archive sweep', e)
     if len(_SCHED_FIRED_MEMO) > 500:
         for k in list(_SCHED_FIRED_MEMO)[:200]:
             _SCHED_FIRED_MEMO.pop(k, None)
@@ -5701,6 +5951,10 @@ def _start_custom_scheduler():
         if _SCHED_STARTED:
             return
         _SCHED_STARTED = True
+        try:
+            _one_shot_archive_sweep()
+        except Exception as e:
+            _log_err('start archive sweep', e)
 
     def loop():
         while True:
@@ -5712,9 +5966,10 @@ def _start_custom_scheduler():
     threading.Thread(target=loop, daemon=True).start()
 
 def _tasks_list():
+    archived = _one_shot_archive_sweep()
     tasks = []
     try:
-        d = json.loads((HOME / '.claude' / 'scheduled_tasks.json').read_text(encoding='utf-8'))
+        d = json.loads(_native_tasks_path().read_text(encoding='utf-8'))
         tasks = d.get('tasks') or []
     except Exception:
         tasks = []
@@ -5727,7 +5982,10 @@ def _tasks_list():
     titles = _load_task_titles()
     for t in tasks:
         prompt = t.get('prompt') or ''
-        k_kind, k_label = _native_task_kind(t.get('cron'))
+        if t.get('recurring') is False:
+            k_kind, k_label = 'once', '一次性任务'
+        else:
+            k_kind, k_label = _native_task_kind(t.get('cron'))
         out.append({
             'id': t.get('id'), 'cron': t.get('cron'), 'recurring': bool(t.get('recurring')),
             'kind': k_kind, 'kind_label': k_label,
@@ -5744,7 +6002,19 @@ def _tasks_list():
         it['composed'] = _compose_task_text(t)
         it['window_alive'] = bool(t.get('windowSessionId') in live_sids or t.get('windowSessionId') in MANAGED)
         custom.append(it)
-    return {'tasks': out, 'custom': custom, 'task_state': state, 'hooks': hooks,
+    arch = []
+    for a in archived:
+        try:
+            at = float(a.get('archivedAt') or 0)
+        except Exception:
+            at = 0.0
+        arch.append({
+            'source': a.get('source') or 'custom', 'id': a.get('id') or '',
+            'title': a.get('title') or '', 'kind': a.get('kind') or 'once',
+            'firedAt': a.get('firedAt'), 'archivedAt': at,
+            'deleteAt': at + TASK_ARCHIVE_TTL,
+        })
+    return {'tasks': out, 'custom': custom, 'archived': arch, 'task_state': state, 'hooks': hooks,
             'mechanism_text': _task_mechanism_text(), 'ts': time.time()}
 
 
