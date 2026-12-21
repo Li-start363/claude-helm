@@ -5,6 +5,7 @@
 - 新增：**原生终端窗口（实验）**——新建窗口弹窗新增「原生终端窗口（实验）」勾选：在 Helm 会话页整块嵌一个真终端（后端用 Python 标准库 `pty` 起真 `claude` 交互式 TUI，前端 xterm.js 原样渲染终端字节流；画面/输入框/权限弹窗/斜杠菜单/spinner 都是 CLI 自己画的，不是「CLI 复刻」重绘）。支持新会话（`--session-id`）与 `claude --resume` 接续（窗口功能菜单「原生终端接续（实验）」：先结束原窗进程，再用真终端打开同一会话）；沿用供应商 / 模型 / 双层路由 / 跳过权限设置。
 - 新增：**终端窗口的 I/O 端点与回放**——输出走 SSE `GET /api/term/stream`（HTTP/1.1 chunked，1 MB 环形缓冲先回放后实时推送，`Last-Event-ID` 续传，刷新页面可重放当前画面）；输入走 `POST /api/term/input`（base64 字节）、尺寸走 `POST /api/term/resize`（`TIOCSWINSZ` 跟随窗口缩放）；新建 `POST /api/term/new`、接续 `POST /api/term/resume`；关闭沿用既有 `/api/session/close`（进程回收）。xterm.js + addon-fit（MIT）vendor 于 `static/vendor/xterm/`，无 CDN 依赖。
 - 新增：**窗口列表/总览标记「原生终端」**；终端窗口的「发送/中断」走终端语义（文本 + 回车写入 PTY，停止发 Ctrl+C）；窗口菜单支持对此类窗口直接关闭/收回。
+- 新增：**新建窗口的「原生终端窗口（实验）」默认选项**——该勾选旁加「默认开启」勾选（存 `helm_nw_term_default`，与「经双层路由 / 跳过权限确认」默认项同一交互）：未设置过时默认开（打开新建窗口弹窗即自动勾选原生终端），取消「默认开启」即记住关闭。
 - 边界：原生终端窗口仅支持 macOS / Linux（Windows 需另做 ConPTY）；暂不支持图片消息；终端窗口内字号随全局对话字号，不单独可调。
 - 新增 `tests/test_term_window.py`（17 项离线回归：输入/尺寸端点校验、SSE 头/回放/退出事件与 404、终端窗口发送/图片拒绝/Ctrl+C 中断、spawn 参数与平台校验），全套 140 项通过。
 

@@ -1010,7 +1010,7 @@
       renderNewWinModelStatus();
     }
   }
-  const NW_DEF_KEYS = { router: 'helm_nw_router_default', skip: 'helm_nw_skip_default' };
+  const NW_DEF_KEYS = { router: 'helm_nw_router_default', skip: 'helm_nw_skip_default', term: 'helm_nw_term_default' };
   function readNwDefault(kind) {
     try { const v = localStorage.getItem(NW_DEF_KEYS[kind]); return v === '1' ? true : (v === '0' ? false : null); } catch (e) { return null; }
   }
@@ -1032,6 +1032,10 @@
     const skipDef = skipRaw === null ? (state.skipPerms !== false) : skipRaw;
     const sk = document.getElementById('nw-skip'); if (sk) sk.checked = skipDef;
     const sd = document.getElementById('nw-skip-def'); if (sd) sd.checked = skipDef;
+    const termRaw = readNwDefault('term');
+    const termDef = termRaw === null ? true : termRaw;   // 默认开启（未设置过时勾上）
+    const tm = document.getElementById('nw-term'); if (tm) tm.checked = termDef;
+    const td = document.getElementById('nw-term-def'); if (td) td.checked = termDef;
     renderNewWinModelStatus();
     m.classList.remove('hidden');
     fetchNewWinModels();
@@ -4022,6 +4026,11 @@
     if (nwSkipDef) nwSkipDef.addEventListener('change', () => {
       writeNwDefault('skip', nwSkipDef.checked);
       const sk = document.getElementById('nw-skip'); if (sk) sk.checked = nwSkipDef.checked;
+    });
+    const nwTermDef = document.getElementById('nw-term-def');
+    if (nwTermDef) nwTermDef.addEventListener('change', () => {
+      writeNwDefault('term', nwTermDef.checked);
+      const tm = document.getElementById('nw-term'); if (tm) tm.checked = nwTermDef.checked;
     });
     applyChatFont(state.chatFont, false);
     applySidebarCollapsed(state.sidebarCollapsed, false);
