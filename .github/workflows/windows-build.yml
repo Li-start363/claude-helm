@@ -25,10 +25,11 @@ jobs:
       - name: Build ccview-server.exe
         shell: pwsh
         run: |
+          $root = (Get-Location).Path
           python -m PyInstaller --noconfirm --clean --onefile --name ccview-server `
-            --distpath build\windows\pyi-dist --workpath build\windows\pyi-work --specpath build\windows `
-            --add-data "static;static" --add-data "vendor;vendor" --add-data "VERSION;." --add-data "RELEASE_PUBKEY.pem;." `
-            --hidden-import certifi --collect-data certifi server.py
+            --distpath "$root\build\windows\pyi-dist" --workpath "$root\build\windows\pyi-work" --specpath "$root\build\windows" `
+            --add-data "$root\static;static" --add-data "$root\vendor;vendor" --add-data "$root\VERSION;." --add-data "$root\RELEASE_PUBKEY.pem;." `
+            --hidden-import certifi --collect-data certifi "$root\server.py"
 
       - uses: actions/setup-dotnet@v4
         with:
