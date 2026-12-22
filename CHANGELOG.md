@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.3.2 补丁（2026-12-22 · 更新检查在系统代理限流下自动直连重试）
+
+- 修复：**应用内检查更新报「GitHub API 访问受限（可能限流）」**——系统 HTTP 代理的出口 IP 被多用户共享，GitHub API 匿名额度（60 次/小时/IP）用尽时返回 403；同一 API 本机直连正常。现在 `_app_http_get` 在收到 HTTP 403/429 时自动绕过系统代理直连重试一次（`_app_open_url` 新增 `direct` 选项，使用 `ProxyHandler({})`）；其他错误不重试。本机实测更新接口可正常取到 Release 数据（3 个资产）。
+- 测试：`tests/test_app_update.py` 新增 3 项（403 限流重试直连、404 不重试、direct 禁用代理），该文件 44 项通过。
+
 ## v1.3.1 补丁（2026-12-22 · 自动接续携带原生定时任务状态）
 
 - 修复：**原生 Claude Code 定时任务的窗口归属**——此前只按 `createdBySessionId/createdByPid` 匹配；创建者会话退出后（两个真实任务由 12-14 会话 06f2d3fa / pid 3552 创建，12-22 10:25 实际在新会话 6879ba18 触发），绑定恒为空，「原生任务不自动接续」和「接续携带任务上下文」对真实任务都不生效。现在 `_native_tasks_for_window` 同时按 `createdInProject` 与窗口 `cwd` 匹配项目内任务；`_sched_busy_fresh` 的刚触发 10s 宽限与 `_auto_scheduled_context` 均按项目口径识别。

@@ -21,7 +21,7 @@ Claude Helm runs on your own Mac (`http://127.0.0.1:8765`; native macOS app wind
 3. **Tasks / memory / Skills / MCP, visualised**: one-off, daily and weekly tasks with date-time pickers and auto-generated cron, delivered to a chosen window, optionally with the autonomous-task rules injected; one-click MCP recommended catalog; browse memory and Skills, plus a one-click **compact & optimize** (writes only after confirmation, with a full snapshot first).
 4. **A real input box — click anywhere to edit**: click any character to place the caret, drag/double-click to select, paste images with the message; Enter sends, Shift+Enter newline, ↑/↓ history, Esc cancels.
 
-Current version: **v1.3.1** — see [CHANGELOG.md](CHANGELOG.md).
+Current version: **v1.3.2** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Screenshots
 
@@ -41,7 +41,7 @@ Demo data (`demo-*`), no real user information. The top two show the overview an
 
 ## Download (macOS Apple Silicon)
 
-1. Grab `Claude-Helm-1.3.1-arm64.dmg` from [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.3.1) and drag **Claude Helm.app** into `Applications`.
+1. Grab `Claude-Helm-1.3.2-arm64.dmg` from [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.3.2) and drag **Claude Helm.app** into `Applications`.
 2. If macOS warns about an unidentified developer, right-click the app → **Open** (or allow it in System Settings → Privacy & Security). Ad-hoc signed, not notarized.
 3. Double-click the app: it starts the embedded server and opens a native window (Python is bundled; Claude Code CLI must be installed and signed in).
 
