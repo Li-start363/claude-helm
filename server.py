@@ -2138,7 +2138,39 @@ def _term_supported():
     return (sys.platform == 'darwin' or sys.platform.startswith('linux')) and pty is not None and termios is not None and fcntl is not None
 
 
-def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None):
+def _term_plain_tail(ts, limit=131072):
+    """取终端环形缓冲尾部，粗去 ANSI 控制序列并压缩空白，用于终端页面特征匹配。"""
+    try:
+        with ts.cond:
+            raw = bytes(ts.buf[-limit:])
+    except Exception:
+        return ''
+    txt = raw.decode('utf-8', 'ignore')
+    txt = re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]', '', txt)
+    return re.sub(r'\s+', '', txt)
+
+
+def _term_auto_trust_watcher(ts, timeout=90.0):
+    """替换/自动接续起的原生终端窗口：若 CLI 停在“信任此文件夹”安全确认页（无人按键会一直卡住），
+    自动选“Yes, I trust this folder”并回车（等价用户手动确认；不写持久信任配置）。
+    只认同时出现 “Quick safety check” 与 “trust this folder” 的页面，其他输出不按键。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if getattr(ts, 'closed', False):
+            return
+        low = _term_plain_tail(ts).lower()
+        if 'quicksafetycheck' in low and 'trustthisfolder' in low:
+            try:
+                # 确认页默认高亮第一个选项 “No, exit”：下移一项到 “Yes, I trust this folder” 再回车
+                ts.write(b'\x1b[B\r')
+            except Exception as e:
+                _log_err('term auto trust', e)
+            return
+        time.sleep(0.25)
+
+
+def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None,
+                auto_trust=False):
     """在 PTY 里起真 claude（交互式）：新会话用 --session-id，接续用 --resume。"""
     if text is not None and not isinstance(text, str):
         return {'ok': False, 'error': '任务文本类型不合法'}
@@ -2231,6 +2263,11 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
     with TERMS_LOCK:
         TERMS[sid] = ts
     threading.Thread(target=_term_reader, args=(ts,), daemon=True).start()
+    if auto_trust:
+        # 自动接续替换出的原生终端窗口无人值守：CLI 的“信任此文件夹”安全确认页（家目录每次启动都会出现）
+        # 会卡住到交付确认超时，这里自动确认（只对同时出现 Quick safety check 与 trust this folder 的页面）。
+        threading.Thread(target=_term_auto_trust_watcher, args=(ts,), daemon=True,
+                         name='helm-term-auto-trust').start()
     return {'ok': True, 'sessionId': sid, 'pid': proc.pid, 'cwd': cwd, 'term': True}
 
 
@@ -7908,7 +7945,8 @@ AUTO_MIN_THRESHOLD = 60
 AUTO_MAX_THRESHOLD = 90
 AUTO_DEFAULT_THRESHOLD = 80
 AUTO_QUIET_SECONDS = 10.0          # 回合结束后再等这么久（含 PTY 输入后稳定期）
-AUTO_DELIVERY_TIMEOUT = 10.0       # 等待新会话转录出现本次用户消息的最长时间
+AUTO_DELIVERY_TIMEOUT = 180.0      # 等待新会话转录出现本次用户消息的最长时间（实测快路径 1–3s；留余量防误判交付未知）
+AUTO_SPAWN_GRACE_SECONDS = 300.0   # 新建受管窗口从登记到写出 sessions 文件的最长等待（期间 MANAGED 存活即保留登记）
 AUTO_MAX_FAILS = 3                 # 连续失败上限（之后需手动重试 / 重开开关）
 AUTO_MAX_EVENTS = 50
 AUTO_RATE_WINDOW = 1800.0          # 同一 slot 自动接续频率保护窗口（秒）
@@ -7929,7 +7967,7 @@ DRAFT_LOCK = threading.Lock()
 #     等待超时则本次让行（报 auto_continuation_in_flight），绝不并发重复执行。
 SCHED_AUTO_GATE_LOCK = threading.Lock()
 SCHED_AUTO_GATE = {}               # sid -> {'owner':'sched','tokens':{tok:mono_ts},...} | {'owner':'auto','token':tok,'since':mono_ts}
-SCHED_AUTO_CLAIM_TTL = 600.0       # auto 权最长保留（auto 事务 ≤ ~20s；超时视为失权，事务提交前须复核所有权）
+SCHED_AUTO_CLAIM_TTL = 600.0       # auto 权最长保留（含交付确认等待 AUTO_DELIVERY_TIMEOUT≤180s；超时视为失权，事务提交前须复核所有权）
 SCHED_SCHED_TOKEN_TTL = 86400.0    # sched 权单 token 最长保留（后台队列可能长时间等待）
 SCHED_AUTO_CLAIM_WAIT = 20.0       # 定时任务遇到自动接续派发事务时的让行等待上限（秒）
 SCHED_DELIVERY_GEN = {}            # sid -> 投递代次（每次定时任务取得执行权/投递自增，用于关闭 auto 复核竞态）
@@ -8694,7 +8732,7 @@ def _auto_eval_window(w, rec, cfg, now, live_by_sid):
     if not cfg.get('enabled') or not cfg.get('epoch'):
         return False, 'disabled', '自动接续未开启'
     if not isinstance(rec, dict):
-        return False, 'not_enrolled', '未纳入自动接续（开关开启前创建 / 非本次开启批次）'
+        return False, 'not_enrolled', '当前窗口未纳入自动接续（可能尚未完成登记，或不属于本次开启批次；旧窗口可在行内点「纳入自动接续」）'
     if str(rec.get('epoch') or '') != str(cfg.get('epoch') or ''):
         return False, 'not_enrolled', '不属于本次开启批次'
     if str(rec.get('pid')) != str(w.get('pid')):
@@ -9428,7 +9466,7 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
         if spawn_prompt.startswith('-'):
             spawn_prompt = '接续任务：\n' + spawn_prompt
         res = _term_spawn(text=spawn_prompt, cwd=cwd, model=model, name=name,
-                          via_router=via, skip_perms=skip)
+                          via_router=via, skip_perms=skip, auto_trust=True)
         if not res.get('ok'):
             return res
     else:
@@ -9631,6 +9669,34 @@ def _auto_continue_tick(now=None):
             matches = [w for w in (live.get(sid) or []) if str(w.get('pid')) == str(rec.get('pid'))
                        and w.get('managed')]
             if not matches:
+                # 刚 spawn 的受管窗口（/api/term/new、/api/session/new、自动替换后的新窗）：
+                # Claude CLI 启动并写出 ~/.claude/sessions/<pid>.json 实测可能需数十秒（真机 ~68s），
+                # 期间 list_windows() 还看不到它——只要 MANAGED 里的进程仍存活、PID 一致，
+                # 就在有界宽限内保留登记，等窗口出现在列表后再正常参与判定（2026-12-23 修复误清理竞态）。
+                try:
+                    minfo = _managed_lookup(sid)
+                    lookup_err = False
+                except Exception as e:
+                    _log_err('auto continue prune lookup', e)
+                    minfo, lookup_err = None, True
+                if lookup_err:
+                    continue    # 查询临时异常不能当作“窗口消失”：保留登记，下个周期再判
+                if isinstance(minfo, dict) and str(minfo.get('pid')) == str(rec.get('pid')):
+                    try:
+                        enrolled_at = float(rec.get('enrolled_at') or 0.0)
+                    except Exception:
+                        enrolled_at = 0.0
+                    if enrolled_at and (now - enrolled_at) > AUTO_SPAWN_GRACE_SECONDS:
+                        # 超过宽限仍不在窗口列表：不静默删除登记，保留可诊断的暂停状态（可点「重试」/重建窗口）
+                        if not rec.get('paused_reason'):
+                            rec['paused_reason'] = 'startup_unseen'
+                            rec['last_error'] = ('窗口启动后超过 %d 秒仍未出现在窗口列表（会话注册文件未生成），已暂停自动接续'
+                                                 % int(AUTO_SPAWN_GRACE_SECONDS))
+                            _auto_add_event_locked(cfg, 'failed', rec['last_error'], old_sid=sid,
+                                                   old_pid=rec.get('pid'), slot_id=rec.get('slot_id'),
+                                                   generation=rec.get('generation'))
+                            changed = True
+                    continue
                 cfg['windows'].pop(sid, None)
                 changed = True
                 continue

@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -703,6 +704,82 @@ class TickAndWorkerTests(AutoTestBase):
         evs = server._auto_cfg_read()['events']
         self.assertEqual(evs[-1]['status'], 'conflict')
 
+    def test_tick_keeps_fresh_enrollment_before_sessions_file_written(self):
+        # 2026-12-23 真机竞态：刚 spawn 的窗口（原生终端/视图）~/.claude/sessions/<pid>.json 要数十秒后才出现，
+        # 期间 list_windows() 看不到它；只要 MANAGED 里的进程仍存活且 PID 一致，登记不得被 tick 误清。
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': []}), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: {'pid': 100, 'proc': FakeProc(100), 'term': True}):
+            r = server._auto_continue_tick()
+        self.assertTrue(r.get('ok'))
+        self.assertIn('s1', server._auto_cfg_read()['windows'])
+
+    def test_tick_prunes_enrollment_when_managed_process_gone(self):
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': []}), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: None):
+            server._auto_continue_tick()
+        self.assertNotIn('s1', server._auto_cfg_read()['windows'])
+
+    def test_delivery_timeout_covers_real_cli_cold_start(self):
+        # 真机冷启动实测 ~70s 才写出转录；原 10s 会把已交付误判为 delivery_unknown
+        self.assertGreaterEqual(server.AUTO_DELIVERY_TIMEOUT, 120.0)
+        self.assertGreaterEqual(server.AUTO_SPAWN_GRACE_SECONDS, 180.0)
+
+    def test_tick_spawn_grace_keeps_enrollment_at_68s(self):
+        # 模拟真机 68 秒冷启动窗口：sessions 文件尚未出现但进程存活 → 保留登记、不暂停
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['windows']['s1']['enrolled_at'] = time.time() - 68.0
+            server._auto_cfg_write_locked(cfg)
+        alive = {'pid': 100, 'proc': FakeProc(100), 'term': True}
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': []}), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: alive):
+            server._auto_continue_tick()
+        rec = server._auto_cfg_read()['windows'].get('s1')
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec.get('paused_reason') or '', '')
+
+    def test_tick_pauses_enrollment_after_spawn_grace(self):
+        # 超过宽限仍不在窗口列表：不静默删除，保留可诊断暂停态；重复 tick 不重复写事件
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['windows']['s1']['enrolled_at'] = time.time() - (server.AUTO_SPAWN_GRACE_SECONDS + 5)
+            server._auto_cfg_write_locked(cfg)
+        alive = {'pid': 100, 'proc': FakeProc(100), 'term': True}
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': []}), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: alive):
+            server._auto_continue_tick()
+            ev_n1 = len(server._auto_cfg_read()['events'])
+            server._auto_continue_tick()
+            ev_n2 = len(server._auto_cfg_read()['events'])
+        rec = server._auto_cfg_read()['windows'].get('s1')
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec.get('paused_reason'), 'startup_unseen')
+        self.assertIn('超过', rec.get('last_error') or '')
+        self.assertEqual(ev_n1, 1)
+        self.assertEqual(ev_n2, ev_n1)
+
+    def test_tick_lookup_exception_keeps_enrollment(self):
+        # 查询临时异常不得当作“窗口消失”而删登记
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+
+        def boom(sid):
+            raise RuntimeError('lookup boom')
+
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': []}), \
+             mock.patch.object(server, '_managed_lookup', boom), \
+             mock.patch.object(server, '_log_err', lambda *a, **k: None):
+            server._auto_continue_tick()
+        self.assertIn('s1', server._auto_cfg_read()['windows'])
+
     def _worker_common_patches(self, *, cont=None, verify=(True, ''), replace=None):
         cont = cont or {'ok': True, 'source': 'model', 'prompt': '请接续测试任务'}
         replace = replace or {'ok': True, 'sessionId': 'new-s1', 'pid': 201, 'term': False}
@@ -789,6 +866,29 @@ class TickAndWorkerTests(AutoTestBase):
              mock.patch.object(server, '_find_session_file', lambda sid: f):
             ok2, why2, _ = server._auto_confirm_delivery('new-s1', 201, '完全不同的提示词内容', timeout=0.1)
         self.assertFalse(ok2)
+
+    def test_delivery_confirmation_waits_for_late_transcript(self):
+        # 交付确认必须能等到转录稍后出现（模拟 CLI 冷启动后再写入）
+        prompt = '请接续测试任务：延迟出现'
+        f = self.tdir / 'late.jsonl'
+        info = {'pid': 201, 'proc': FakeProc(201)}
+
+        def writer():
+            time.sleep(0.4)
+            f.write_text(json.dumps({'type': 'user', 'timestamp': '2026-12-22T00:00:00.000Z',
+                                     'message': {'role': 'user', 'content': [
+                {'type': 'text', 'text': prompt}]}}, ensure_ascii=False) + '\n', encoding='utf-8')
+
+        th = threading.Thread(target=writer)
+        th.start()
+        try:
+            with mock.patch.object(server, '_managed_lookup', lambda sid: info), \
+                 mock.patch.object(server, '_find_session_file', lambda sid: f):
+                ok, why, uts = server._auto_confirm_delivery('new-s1', 201, prompt, timeout=3.0)
+        finally:
+            th.join()
+        self.assertTrue(ok, why)
+        self.assertGreater(uts, 0)
 
     def test_delivery_confirmation_process_exited(self):
         with mock.patch.object(server, '_managed_lookup', lambda sid: None):
@@ -1458,6 +1558,35 @@ class ScheduledContextTests(AutoTestBase):
         finally:
             server.send_to_session = orig_send
             server._one_shot_archive_sweep = orig_sweep
+
+
+class TermAutoTrustTests(unittest.TestCase):
+    def _ts(self, initial=b''):
+        class TS:
+            def __init__(self):
+                self.cond = threading.Condition()
+                self.buf = bytearray(initial)
+                self.closed = False
+                self.writes = []
+            def write(self, data):
+                self.writes.append(bytes(data)); return True
+        return TS()
+
+    def test_watcher_selects_yes_on_trust_dialog(self):
+        # 真机捕获的确认页文案（去 ANSI 后）：默认高亮 No, exit；应下移一项到 Yes 再回车
+        dialog = ('\x1b[1mQuick safety check: Is this a project you created or one you trust? '
+                  'If not, take a moment to review what\'s in this folder first.\x1b[0m\n'
+                  '\x1b[36m❯ No, exit\x1b[0m\n'
+                  '  Yes, I trust this folder\n'
+                  '\nEnter to confirm · Esc to cancel\n').encode('utf-8')
+        ts = self._ts(dialog)
+        server._term_auto_trust_watcher(ts, timeout=1.0)
+        self.assertEqual(ts.writes, [b'\x1b[B\r'])
+
+    def test_watcher_does_not_press_on_normal_output(self):
+        ts = self._ts('Cultivating… 正在思考中\n'.encode('utf-8'))
+        server._term_auto_trust_watcher(ts, timeout=0.6)
+        self.assertEqual(ts.writes, [])
 
 
 if __name__ == '__main__':

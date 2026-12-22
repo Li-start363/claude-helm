@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.3.4（2026-12-23 · 原生终端自动接续修复 + 定时任务常驻标记移除）
+
+- 修复：**新建窗口（尤其原生终端）刚登记就被自动接续轮询误清**——`_auto_continue_tick` 对 `cfg['windows']` 里在 `list_windows()` 找不到对应窗口的登记直接 pop；但 `list_windows()` 只读 `~/.claude/sessions/*.json`，而原生终端窗口启动时若停在「Quick safety check … trust this folder」确认页（家目录的信任只限当次会话、不落盘），在用户确认前不会写该文件（真机实测 68 秒后才确认）；3 秒轮询的 tick 随即把 `/api/term/new`（以及 `/api/session/new`、自动替换新窗）刚写入的登记清掉 → 窗口永久 `enrolled=false`，该窗口无法进入自动接续。现改为：`list_windows()` 暂未列出、但 `MANAGED` 中仍有 PID 一致的存活受管进程（`_managed_lookup`）时在 `AUTO_SPAWN_GRACE_SECONDS=300` 内保留登记，到点仍不可见则标 `paused_reason='startup_unseen'` 暂停（不静默删登记）；`_managed_lookup` 临时异常也不删登记；受管进程确认退出才清。
+- 修复：**自动接续替换原生终端窗口卡在「信任此文件夹」确认页（无人按键）**——替换时 `_term_spawn(text=提示词)` 起的 CLI 在家目录启动会停在信任确认页（默认高亮 `No, exit`），无人按键就永远不会写转录 → 交付确认等到超时 → `delivery_unknown`。新增 `_term_auto_trust_watcher`：只对自动替换起的原生终端窗口、且只在页面同时出现 `Quick safety check` 与 `trust this folder` 时，自动下移一项选「Yes, I trust this folder」并回车（等价用户手动确认，不写持久信任配置）。
+- 修复：**自动接续交付确认超时预算不足**——`AUTO_DELIVERY_TIMEOUT` 由 10 秒提高到 180 秒（实测快路径：原生终端 ~1.1 秒、视图窗口 ~2.5 秒出转录；留足长尾余量防止误判 `delivery_unknown`）。窗口形态保持不变：原生终端窗口替换走 `_term_spawn`（新窗仍为原生终端窗口），内部视图窗口走 `_spawn_managed` + `_managed_send`（新窗仍为视图窗口）。
+- 移除：**窗口常驻「⏱ 定时任务·已绑定 N·同项目 M」标记**（v1.3.3 新增）——同项目的每日/每周任务按 cwd 匹配所有窗口（`direct=false`），导致刚打开的普通会话也显示定时任务标记。现恢复为：只有窗口真正执行定时任务期间，状态 chip（`state=scheduled`，含用户手打任务文本与原生 `schedule_wakeup` 两种识别来源）才显示「定时任务」，任务结束自动消失；`list_windows().sched_tasks` 字段保留在 API（当前无 UI 消费）。自动接续页未纳入文案改为「当前窗口未纳入自动接续（可能尚未完成登记，或不属于本次开启批次…）」。
+- 测试：`tests/test_auto_continue.py` 新增 9 项（登记宽限/超宽限暂停/lookup 异常不删、延迟转录交付确认、信任确认页自动确认/普通输出不按键、交付超时下限等）；全量 13 个测试文件 261 项通过。
+
 ## v1.3.3（2026-12-22 · 定时任务常驻标记 + 自动接续纳入 + 接续提示词截断修复 + GPT 评审加固）
 
 - 新增：**窗口常驻定时任务标记**——`list_windows()` 新增 `sched_tasks`（`_bound_scheduled_tasks`：原生任务按创建者 sid/pid 或项目 cwd 匹配、自定义任务按 windowSessionId/Pid 匹配，带 `direct` 直接/项目内区分）；左侧窗口项与总览窗口卡显示 `⏱ 定时任务` 常驻标签（hover 列出任务短名/类型/cron；有直接绑定显示直接任务数）——此前只有**正在执行**定时任务时状态 chip 才变蓝，空闲等待时看不到，用户无法确认该窗口已被识别为定时任务窗口。执行中的蓝色「定时任务」状态 chip 仍保留。

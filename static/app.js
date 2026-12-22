@@ -651,7 +651,7 @@
 
   /* ---------- 自动接续（Auto-Continue，2026-12-21） ---------- */
   const AUTO_REASON = {
-    ready: '达到阈值，准备自动接续', below: '低于阈值', not_enrolled: '未纳入自动接续（开关开启前创建或旧批次）',
+    ready: '达到阈值，准备自动接续', below: '低于阈值', not_enrolled: '当前窗口未纳入自动接续（可能尚未完成登记或不在本次批次）',
     disabled: '自动接续未开启', scheduled: '正在执行定时任务，暂不接续', state: '当前非空闲等待状态',
     raw_status: 'CLI 原始状态不是 idle', needs_user: '等待你操作', pending: '仍有未完成工具调用',
     api_error: 'API 请求失败状态', draft: '输入框里有未发送草稿', pending_queue: '仍有待发送消息',
@@ -1069,7 +1069,7 @@
           <span class="state-chip ${esc(w.state)}">${esc(smLabel(w))}</span>
         </div>
         <div class="witem-resp">${esc(isBg && String(w.status || '') === 'stopped' ? 'Claude Code 后台任务记录（已停止）' : title)}</div>
-        <div class="witem-meta">${model ? `<span class="w-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}${w.kind === 'background' ? '' : (w.term ? '<span class="tag-managed tag-term">原生终端</span>' : (w.managed ? `<span class="tag-managed">${w.via_router ? '视图·路由' : '视图·直连'}</span>` : '<span class="tag-ext">外部</span>'))}${schedBoundHtml(w)}${link}</div>
+        <div class="witem-meta">${model ? `<span class="w-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}${w.kind === 'background' ? '' : (w.term ? '<span class="tag-managed tag-term">原生终端</span>' : (w.managed ? `<span class="tag-managed">${w.via_router ? '视图·路由' : '视图·直连'}</span>` : '<span class="tag-ext">外部</span>'))}${link}</div>
         ${hookBadgeHtml(w)}
         ${subBlockHtml(w, 'side:' + key, false)}
         ${menuHtml}
@@ -1128,20 +1128,9 @@
   }
 
   /* ---------- overview ---------- */
-  function schedBoundHtml(w) {
-    const ts = Array.isArray(w && w.sched_tasks) ? w.sched_tasks : [];
-    if (!ts.length) return '';
-    const direct = ts.filter((t) => t.direct);
-    const proj = ts.filter((t) => !t.direct);
-    const fmt = (t) => `${t.label || t.id || '定时任务'}${t.kind_label ? '（' + t.kind_label + '）' : ''}${t.cron ? ' · ' + t.cron : ''}`;
-    const groups = [];
-    if (direct.length) groups.push('直接绑定：\n' + direct.map((t) => '★ ' + fmt(t)).join('\n'));
-    if (proj.length) groups.push('同项目关联（非本窗口专属）：\n' + proj.map((t) => '· ' + fmt(t)).join('\n'));
-    const bits = [];
-    if (direct.length) bits.push('已绑定 ' + direct.length);
-    if (proj.length) bits.push('同项目 ' + proj.length);
-    return `<span class="tag-sched-bound" title="${esc('定时任务\n' + groups.join('\n'))}">⏱ 定时任务·${esc(bits.join('·'))}</span>`;
-  }
+  // 窗口是否“定时任务”只在真正执行定时任务时由状态 chip（state=scheduled）临时显示，
+  // 任务结束即自动消失；不再渲染常驻绑定标签（用户 2026-12-23 令：同项目的每日/每周任务
+  // 不应把刚打开的普通会话也标成定时任务）。
   function windowCardHtml(w) {
     const key = winKey(w);
     const m = sm(w);
@@ -1163,7 +1152,7 @@
         <span class="state-dot big ${esc(w.state)}"></span>
         <div class="wc-titles">
           <div class="wc-label">${esc(w.label)}${shell}</div>
-          <div class="wc-kind">${kind}${idShort ? ' · #' + esc(idShort) : ''}${when ? ' · ' + esc(when) : ''}${schedBoundHtml(w) ? ' ' + schedBoundHtml(w) : ''}</div>
+          <div class="wc-kind">${kind}${idShort ? ' · #' + esc(idShort) : ''}${when ? ' · ' + esc(when) : ''}</div>
         </div>
         <span class="state-chip ${esc(w.state)}">${esc(smLabel(w))}</span>
       </div>

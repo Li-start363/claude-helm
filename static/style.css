@@ -1754,7 +1754,4 @@ body[data-theme="paper"] {
 }
 
 
-/* 窗口绑定的定时任务常驻标记（与执行中的蓝色状态 chip 区分） */
-.tag-sched-bound { display: inline-block; font-size: 9.5px; background: var(--scheduled-soft); color: var(--scheduled-ink); border: 1px dashed var(--scheduled-ink); border-radius: 4px; padding: 0 4px; white-space: nowrap; }
-.witem-meta .tag-sched-bound { margin-left: 0; }
-.wc-kind .tag-sched-bound { margin-left: 4px; vertical-align: 1px; }
+/* 定时任务只在执行中由 .state-chip.scheduled 显示（常驻绑定标记已于 2026-12-23 移除） */
