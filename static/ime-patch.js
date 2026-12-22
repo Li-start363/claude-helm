@@ -9,6 +9,13 @@
  * handling to xterm, ignores a compositionend that arrives after blur,
  * bounds preedit width AND height with internal scroll, exposes dispose()
  * and only marks installed after validation succeeds.
+ *
+ * v3 (2026-12-22, WKWebView real-capture fix): WebKit fires compositionend
+ * with data === '' when Enter commits the raw composition, then delivers the
+ * committed text via a following input(insertText) event. v2 treated '' as
+ * cancel and xterm then dropped the insertText (keyDownSeen while Enter is
+ * still held). v3 arms a short-lived pendingCommit on empty compositionend
+ * and sends the next insertText itself (same element that user typed).
  */
 (function () {
   'use strict';
@@ -51,6 +58,8 @@
     var ignoreNextEnd = false;  // blurred mid-composition: drop that compositionend
     var disposed = false;
     var ECHO_MS = 250;
+    var pendingCommit = null;   // { at } armed by empty compositionend (WebKit)
+    var COMMIT_MS = 350;
 
     // Capture-phase listener on the .xterm ancestor runs before xterm's
     // textarea listeners (which call compositionend() without the event).
@@ -69,6 +78,7 @@
         endSeen: false,
       };
       pendingEcho = null;
+      pendingCommit = null;
     };
     var onCapUpdate = function (e) {
       if (e.target !== ta || !tx) return;
@@ -91,6 +101,7 @@
       tx = null;
       ignoreNextEnd = true;
       pendingEcho = null;
+      pendingCommit = null;
       try { ch._isComposing = false; ch._isSendingComposition = false; } catch (e) {}
       if (view) {
         view.classList.remove('active');
@@ -161,6 +172,7 @@
 
     ch.compositionstart = function () {
       if (disposed) return origStart.call(this);
+      pendingCommit = null;
       if (!tx) { composing = true; tx = { id: ++txSeq, initialValue: String(ta.value || ''), selStart: ta.selectionStart, selEnd: ta.selectionEnd, preedit: '', updateData: '', endData: null, endSeen: false }; }
       this._isComposing = true;
       this._isSendingComposition = false;
@@ -184,6 +196,7 @@
       var t = tx;
       tx = null;
       composing = false;
+      pendingCommit = null;
       this._isComposing = false;
       this._isSendingComposition = false;
       this._dataAlreadySent = '';
@@ -194,8 +207,13 @@
       if (!t) return;   // blur-discarded or duplicate end: never send stale preedit
       var committed = '';
       if (t.endSeen && t.endData != null) {
-        // Non-empty data is the committed composition text. An explicit empty
-        // string is treated as cancellation (never resend the last preedit).
+        if (t.endData === '') {
+          // WebKit: Enter commits with compositionend.data === '' and the
+          // committed text comes in the next input(insertText). Cancel paths
+          // leave pendingCommit to expire without sending anything.
+          pendingCommit = { at: Date.now() };
+          return;
+        }
         committed = t.endData;
       } else {
         // Engine without end data: submit only the textarea increment relative
@@ -236,6 +254,15 @@
     core._inputEvent = function (e) {
       if (disposed) return origInputBound(e);
       try {
+        if (pendingCommit && e && e.inputType === 'insertText' && e.data != null &&
+            String(e.data) !== '' && Date.now() - pendingCommit.at < COMMIT_MS &&
+            !(composing || ch._isComposing)) {
+          var pcText = String(e.data);
+          pendingCommit = null;
+          try { coreSvc.triggerDataEvent(pcText, true); } catch (err2) {}
+          try { if (ta) ta.value = ''; } catch (err3) {}
+          return false;
+        }
         if (composing || ch._isComposing) return false;
         if (pendingEcho && e && e.inputType === 'insertText' && e.data != null &&
             Date.now() - pendingEcho.at < ECHO_MS && String(e.data) === pendingEcho.text) {
@@ -263,7 +290,7 @@
     var dispose = function () {
       if (disposed) return;
       disposed = true;
-      composing = false; tx = null; pendingEcho = null;
+      composing = false; tx = null; pendingEcho = null; pendingCommit = null;
       try { box.removeEventListener('compositionstart', onCapStart, true); } catch (e) {}
       try { box.removeEventListener('compositionupdate', onCapUpdate, true); } catch (e) {}
       try { box.removeEventListener('compositionend', onCapEnd, true); } catch (e) {}

@@ -118,6 +118,64 @@ class TermSpawnValidationTests(unittest.TestCase):
         self.assertFalse(server._term_resume('').get('ok'))
 
 
+    def test_spawn_env_mimics_terminal_app_for_mascot(self):
+        """Clawd 吉祥物按 TERM_PROGRAM 选画法：Helm 原生终端模拟 Terminal.app，避免全块黑底显得发黑。"""
+        seen = {}
+
+        class Proc:
+            pid = 4242
+            stdin = stdout = stderr = None
+            def poll(self):
+                return None
+            def wait(self, timeout=None):
+                return 0
+            def terminate(self):
+                pass
+
+        class TS:
+            pass
+
+        class Th:
+            def __init__(self, *a, **k):
+                pass
+            def start(self):
+                pass
+
+        def fake_popen(cmd, **kw):
+            seen['env'] = kw.get('env') or {}
+            return Proc()
+
+        sid_holder = {}
+
+        def fake_ts(sid, *a, **k):
+            sid_holder['sid'] = sid
+            return TS()
+
+        with mock.patch.object(server.sys, 'platform', 'darwin'), \
+             mock.patch.object(server, '_spawn_preflight', lambda c, v: ''), \
+             mock.patch.object(server, '_active_provider_env', lambda: {}), \
+             mock.patch.object(server, '_default_skip_perms', lambda: False), \
+             mock.patch.object(server.pty, 'openpty', lambda: (10, 11)), \
+             mock.patch.object(server.fcntl, 'ioctl', lambda *a: None), \
+             mock.patch.object(server.os, 'close', lambda fd: None), \
+             mock.patch.object(server.subprocess, 'Popen', fake_popen), \
+             mock.patch.object(server, 'TermSession', fake_ts), \
+             mock.patch.object(server.threading, 'Thread', Th):
+            r = server._term_spawn(cwd='/tmp')
+        try:
+            self.assertTrue(r.get('ok'), r)
+            env = seen.get('env') or {}
+            self.assertEqual(env.get('TERM_PROGRAM'), 'Apple_Terminal')
+            self.assertEqual(env.get('COLORTERM'), 'truecolor')
+            self.assertEqual(env.get('TERM'), 'xterm-256color')
+        finally:
+            sid = sid_holder.get('sid')
+            with server.MANAGED_LOCK:
+                server.MANAGED.pop(sid, None)
+            with server.TERMS_LOCK:
+                server.TERMS.pop(sid, None)
+
+
 class TermManagedRoutingTests(unittest.TestCase):
     def _info(self, ts):
         return {'sid': 'sid1', 'pid': 4242, 'term': True, 'term_obj': ts, 'proc': mock.Mock()}

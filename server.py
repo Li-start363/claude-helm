@@ -30,7 +30,7 @@ import signal
 import sqlite3
 import shlex
 import importlib.util
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, unquote, parse_qs
@@ -39,6 +39,7 @@ HOME = Path.home()
 PROJECTS = HOME / '.claude' / 'projects'
 SESS_DIR = HOME / '.claude' / 'sessions'
 JOBS_DIR = HOME / '.claude' / 'jobs'
+JOB_ARCHIVE_DIR = HOME / '.config' / 'claude-local-view' / 'job_archive'
 HOOKS_DIR = HOME / '.claude' / 'hooks'
 SETTINGS_PATH = HOME / '.claude' / 'settings.json'
 HERE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent)))
@@ -87,6 +88,11 @@ MCP_DESC_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_desc.json'
 WINDOW_TITLES_CFG = HOME / '.config' / 'claude-local-view' / 'window_titles.json'
 PENDING_CFG = HOME / '.config' / 'claude-local-view' / 'pending_queue.json'
 TASK_TITLES_CFG = HOME / '.config' / 'claude-local-view' / 'task_titles.json'
+AUTO_CONTINUE_CFG = HOME / '.config' / 'claude-local-view' / 'auto_continue.json'
+AUTO_CONTINUE_LOCK = threading.Lock()
+AUTO_CONTINUE_RUNTIME = {'active_key': '', 'phase': {}, 'last_tick': 0.0}
+AUTO_CONTINUE_LOOP_STARTED = False
+AUTO_CONTINUE_LOOP_LOCK = threading.Lock()
 TITLE_LOCK = threading.Lock()
 MCP_CATALOG_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_catalog_cache.json'
 MCP_BUILTIN_DESC = {
@@ -532,6 +538,7 @@ def _transcript_activity(path):
     last_ts = None
     last_model = None
     requested_model = None
+    last_assistant_ts = None
     last_used = None
     turn_ended = None            # 尾段最后一条事件是否为回合结束标记
     last_user_text = ''
@@ -570,6 +577,8 @@ def _transcript_activity(path):
                 continue
             api_error_ts = None
             api_error_text = ''
+            if o.get('timestamp'):
+                last_assistant_ts = o.get('timestamp')
             if msg.get('model'):
                 last_model = msg.get('model')
             if o.get('requestedModel'):
@@ -650,6 +659,7 @@ def _transcript_activity(path):
         'pending': pending,
         'pending_user': [n for n in pending if n in INTERACTIVE_TOOLS],
         'model': last_model, 'requested_model': requested_model,
+        'last_assistant_ts': last_assistant_ts,
         'context_used': last_used,
         'turn_ended': turn_ended,
         'api_error': bool(api_error_ts),
@@ -716,6 +726,8 @@ def _window_order_key(w):
 SCHED_DISPATCH = {}        # (sid, pid_s) -> {'label': str, 'ts': float}
 SCHED_DISPATCH_LOCK = threading.Lock()
 SCHED_LABEL_MAX_AGE = 6 * 3600
+SCHED_JUST_DELIVERED_SECONDS = 10.0   # 自定义任务投出后→窗口状态翻成执行中的过渡宽限（期间仍按定时任务处理）
+SCHED_JUST_FIRED_SECONDS = 10.0       # 原生任务 lastFiredAt 刚更新的宽限（转录尚未刷新时的证据）
 _SCHED_TASKS_CACHE = {'key': None, 'tasks': []}
 
 
@@ -776,6 +788,19 @@ def _scheduled_active_label(sid, pid, act, st):
     sid = str(sid or '')
     pid_s = str(pid if pid not in (None, '') else '')
     now = time.time()
+    # 原生任务刚触发（lastFiredAt 已落盘、转录尚未刷新）：上一回合已结束/无活动时短宽限内仍判为定时任务
+    try:
+        for t in _native_scheduled_tasks():
+            t_sid = str(t.get('createdBySessionId') or '')
+            t_pid = str(t.get('createdByPid') or '')
+            if not ((t_sid and t_sid == sid) or (t_pid and t_pid == pid_s)):
+                continue
+            fired = _epoch_any(t.get('lastFiredAt'))
+            if fired is not None and 0 <= now - fired <= SCHED_JUST_FIRED_SECONDS \
+                    and (not act or act.get('turn_ended') is not False):
+                return _task_short_label(t.get('prompt') or t.get('id') or '定时任务') or '定时任务'
+    except Exception as e:
+        _log_err('scheduled label fresh-fired', e)
     turn_open = bool(act) and act.get('turn_ended') is False
     last_age = _iso_age((act or {}).get('last_ts')) if act else None
     recent_open = turn_open and (last_age is None or last_age < 600)
@@ -788,7 +813,7 @@ def _scheduled_active_label(sid, pid, act, st):
             if age > SCHED_LABEL_MAX_AGE:
                 SCHED_DISPATCH.pop((sid, pid_s), None)
                 SCHED_DISPATCH.pop((sid, ''), None)
-            elif active:
+            elif active or age <= SCHED_JUST_DELIVERED_SECONDS:
                 label = hint.get('label') or ''
             elif (st in ('waiting', 'done') and (not act or act.get('turn_ended') is True) and age > 45) \
                     or (not act and age > 300):
@@ -1103,7 +1128,7 @@ def list_windows():
                 'kind': 'interactive', 'label': d.get('name') or sid[:8],
                 'key': (str(sid) + ':' + str(pid)) if sid else str(pid),
                 'sessionId': sid, 'pid': pid,
-                'status': raw_status, 'waitingFor': waiting_for,
+                'status': raw_status, 'raw_status': d.get('status'), 'waitingFor': waiting_for,
                 'shell_flag': (raw_status or '').lower() == 'shell',
                 'state': st, 'state_label': STATE_LABELS.get(st, st),
                 'state_reason': reason, 'api_error': bool((act or {}).get('api_error')),
@@ -1134,7 +1159,7 @@ def list_windows():
                 continue
             state = d.get('state') or ''
             age = _iso_age(d.get('updatedAt'))
-            if state == 'done' and (age is None or age > 86400):
+            if state in ('done', 'stopped') and (age is None or age > 86400):
                 continue
             sid = d.get('sessionId') or ''
             pj = _find_session_file(sid)
@@ -1330,7 +1355,7 @@ def _decision_exec():
                 continue
             state = d.get('state') or ''
             age = _iso_age(d.get('updatedAt'))
-            if state == 'done' and (age is None or age > 86400):
+            if state in ('done', 'stopped') and (age is None or age > 86400):
                 continue
             updated_ts = _iso_to_epoch(d.get('updatedAt'))
             inflight = d.get('inFlight') or {}
@@ -1926,6 +1951,8 @@ class TermSession:
         self.exit_code = None
         self.cond = threading.Condition()
         self.write_lock = threading.Lock()   # 同一 PTY 的写入串行化 + 与关闭互斥
+        self.last_input_at = 0.0             # 最近一次 PTY 输入墙钟时间（自动接续输入保护）
+        self.input_dirty = False             # 有未提交的键入（直到回车/Ctrl+C 清除）
 
     def append(self, data):
         with self.cond:
@@ -2069,6 +2096,10 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
         cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
     env['TERM'] = 'xterm-256color'
     env['COLORTERM'] = 'truecolor'
+    # Claude Code 的启动吉祥物 Clawd 按 TERM_PROGRAM 选画法：无 TERM_PROGRAM 时走「全块 + 黑底」
+    # 分支，在 xterm.js 里显得黑块重；按 macOS Terminal.app 的既有环境变量走同一套简化画法，
+    # 与用户「外部直接打开」的终端保持一致（仅影响本 PTY 子进程环境，不改变文本框/主题）。
+    env['TERM_PROGRAM'] = 'Apple_Terminal'
     env.setdefault('LANG', 'en_US.UTF-8')
     try:
         master_fd, slave_fd = pty.openpty()
@@ -2153,6 +2184,20 @@ def _term_input(sid, data_b64):
         return {'ok': False, 'error': '输入为空或过大'}
     if not ts.write(raw):
         return {'ok': False, 'code': 'not_running', 'error': '写入终端失败'}
+    try:
+        ts.last_input_at = time.time()
+        s = raw.decode('utf-8', 'ignore')
+        if ('\r' in s) or ('\n' in s) or ('\x03' in s) or s in ('\x1b',):
+            # 整段含回车/换行/Ctrl+C 视为提交/清除；单独 ESC 保守视为清空编辑态
+            host = s.replace('\r', '').replace('\n', '').replace('\x03', '').strip()
+            if not host:
+                ts.input_dirty = False
+            else:
+                ts.input_dirty = True
+        else:
+            ts.input_dirty = True   # 任何其他键入（含退格/方向键/粘贴）保守视为可能残留未提交内容
+    except Exception:
+        pass
     return {'ok': True}
 
 
@@ -2186,6 +2231,11 @@ def _managed_send(sid, text, images=None, msg_uuid=None):
         ts = info.get('term_obj')
         if ts is None or ts.closed or not ts.write((text + '\r').encode('utf-8')):
             return {'ok': False, 'code': 'not_running', 'error': '终端窗口已退出'}
+        try:
+            ts.last_input_at = time.time()
+            ts.input_dirty = False   # 末尾带 \r 视为提交
+        except Exception:
+            pass
         return {'ok': True, 'via': 'pty', 'message_uuid': str(msg_uuid) if msg_uuid else ''}
     blocks = []
     if text.strip():
@@ -2287,6 +2337,13 @@ def _pending_key(sid, pid):
     return (str(sid or ''), str(pid if pid not in (None, '') else ''))
 
 
+def _pending_release_sched_gate(it):
+    """定时任务队列项投出/失败/被收回后释放其窗口级互斥权（幂等）。"""
+    g = (it or {}).get('sched_gate') if isinstance(it, dict) else None
+    if isinstance(g, dict) and g.get('sid') and g.get('token'):
+        _sched_gate_release(g.get('sid'), g.get('token'))
+
+
 def _pending_save_locked():
     try:
         PENDING_CFG.parent.mkdir(parents=True, exist_ok=True)
@@ -2328,6 +2385,7 @@ def _pending_load_locked():
                    'images': [x for x in (it.get('images') or []) if isinstance(x, dict)],
                    'ts': it.get('ts') or time.time(), 'msg_uuid': str(it.get('msg_uuid') or ''),
                    'sched_label': str(it.get('sched_label') or ''),
+                   'sched_gate': it.get('sched_gate') if isinstance(it.get('sched_gate'), dict) else None,
                    'state': 'queued', 'error': it.get('error')}
             if it.get('state') == 'delivering':
                 # 上次退出时正在写传输：结果未知，绝不自动重发，保留给用户核对/收回
@@ -2502,6 +2560,8 @@ def _pending_recall(sid, pid=None):
         _pending_save_locked()
         if not keep:
             _PENDING_GATES.pop(key, None)
+    for it in got:
+        _pending_release_sched_gate(it)
     out = [{'id': it['id'], 'text': it.get('text') or '', 'ts': it.get('ts'),
             'images': [dict(x) for x in (it.get('images') or [])]} for it in got]
     res = {'ok': True, 'items': out, 'pending': _pending_list_pub(key) if keep else []}
@@ -2582,6 +2642,7 @@ def _pending_flush_tick():
                 _PENDING_GATES[key] = {'ts': time.time(), 'size': size0}
                 if it.get('sched_label'):
                     _mark_scheduled_dispatch(sid, pid_s, it.get('sched_label'))
+                    _pending_release_sched_gate(it)
             elif res.get('code') == 'needs_cross_session_setting':
                 with PENDING_LOCK:
                     for x in (PENDING.get(key) or []):
@@ -2595,6 +2656,7 @@ def _pending_flush_tick():
                             x['error'] = res.get('error') or res.get('code') or '投递失败'
                             x['state'] = 'error'
                     _pending_save_locked()
+                _pending_release_sched_gate(it)
         finally:
             with PENDING_LOCK:
                 _PENDING_INFLIGHT.discard(key)
@@ -2674,8 +2736,10 @@ def _pending_flush_one(sid, pid=None):
         _PENDING_GATES[key] = {'ts': time.time(), 'size': size0}
         if it.get('sched_label'):
             _mark_scheduled_dispatch(key[0], key[1], it.get('sched_label'))
+            _pending_release_sched_gate(it)
         return {'ok': True, 'sent': {'id': it.get('id'), 'message_uuid': res.get('message_uuid') or it.get('msg_uuid') or ''},
                 'pending': pend}
+    _pending_release_sched_gate(it)
     return {'ok': False, 'error': res.get('error') or res.get('code') or '投递失败', 'pending': pend}
 
 
@@ -2730,7 +2794,53 @@ def _recent_send_put(cmid, res):
                 break
 
 
-def send_to_session(sid, text, pid=None, images=None, client_msg_id=None):
+def send_to_session(sid, text, pid=None, images=None, client_msg_id=None, sched_label=''):
+    """发消息入口。sched_label 非空表示这是一次定时任务投递：
+    先取得窗口级互斥权（与自动接续最终派发互斥），等待自动接续事务结束；原窗被同槽位替换时跟随到新窗。"""
+    sid_s = str(sid or '')
+    if not isinstance(text, str):
+        return {'ok': False, 'error': '消息文本类型不合法'}
+    if not text.strip() and not _clean_images(images):
+        return {'ok': False, 'error': '消息为空'}
+    if not sid_s:
+        return {'ok': False, 'error': '缺少目标窗口'}
+    sched_label = str(sched_label or '').strip()[:60]
+    gate_sid, gate_tok = sid_s, ''
+    if sched_label:
+        gate_tok = _sched_gate_sched_claim(sid_s, sched_label)
+        if gate_tok is None:
+            return {'ok': False, 'code': 'auto_continuation_in_flight',
+                    'error': '自动接续派发事务进行中，本次定时任务让行未投递'}
+        try:
+            nsid, npid = _sched_follow_window(sid_s, '' if pid in (None, '') else str(pid))
+            if nsid and nsid != sid_s:
+                # 跟随到新窗口：不再叠加第二次等待（总等待上界保持单次）
+                tok2 = _sched_gate_sched_claim(nsid, sched_label, wait=0)
+                _sched_gate_release(sid_s, gate_tok)
+                gate_tok, gate_sid = '', nsid
+                if tok2 is None:
+                    return {'ok': False, 'code': 'auto_continuation_in_flight',
+                            'error': '自动接续派发事务进行中，本次定时任务让行未投递'}
+                gate_tok = tok2
+                sid = nsid
+                if npid:
+                    pid = npid
+        except Exception:
+            if gate_tok:
+                _sched_gate_release(gate_sid, gate_tok)
+            raise
+    state = {'gate_sid': gate_sid, 'gate_tok': gate_tok, 'owned': False}
+    try:
+        return _send_to_session_core(sid, text, pid=pid, images=images,
+                                     client_msg_id=client_msg_id,
+                                     sched_label=sched_label, sched_state=state)
+    finally:
+        if gate_tok and not state.get('owned'):
+            _sched_gate_release(gate_sid, gate_tok)
+
+
+def _send_to_session_core(sid, text, pid=None, images=None, client_msg_id=None,
+                          sched_label='', sched_state=None):
     if not isinstance(text, str):
         return {'ok': False, 'error': '消息文本类型不合法'}
     sid = str(sid or '')
@@ -2807,6 +2917,16 @@ def send_to_session(sid, text, pid=None, images=None, client_msg_id=None):
     # 正在处理或已有堆积 → 先入队，等窗口空闲自动投递；期间按 Esc 可统一收回输入框
     if _pending_has(key) or _window_busy(sid, target_pid):
         item = _pending_enqueue(key, text, imgs, msg_uuid=msg_uuid, item_id=item_id)
+        if sched_label:
+            with PENDING_LOCK:
+                for x in (PENDING.get(key) or []):
+                    if x.get('id') == item.get('id'):
+                        x['sched_label'] = sched_label
+                        x['sched_gate'] = {'sid': (sched_state or {}).get('gate_sid'),
+                                           'token': (sched_state or {}).get('gate_tok')}
+                _pending_save_locked()
+            if isinstance(sched_state, dict):
+                sched_state['owned'] = True   # 互斥权随队列项保留到实际投出
         pub = _pending_list_pub(key)
         out = {'ok': True, 'queued': True, 'item_id': item['id'], 'pending': pub, 'pending_count': len(pub)}
         if msg_uuid:
@@ -2821,6 +2941,8 @@ def send_to_session(sid, text, pid=None, images=None, client_msg_id=None):
         if msg_uuid:
             res['message_uuid'] = res.get('message_uuid') or msg_uuid
         _recent_send_put(cmid, res)
+        if sched_label:
+            _mark_scheduled_dispatch(sid, target_pid, sched_label)
     return res
 
 
@@ -6192,7 +6314,9 @@ def _custom_task_run(task_id):
     if not t:
         return {'ok': False, 'error': '任务不存在'}
     text = _compose_task_text(t)
-    res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'))
+    sched_lbl = _task_short_label(t.get('title') or t.get('description') or t.get('id')) or '定时任务'
+    res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'),
+                          sched_label=sched_lbl)
     _note_task_sent(t, res)
     fired = time.time()
     with CTASK_LOCK:
@@ -6215,13 +6339,14 @@ _SCHED_FIRED_MEMO = {}
 
 
 def _custom_task_claim(tid, key):
-    """原子占用本轮触发：任务仍存在、启用、本分钟未触发过才写入占用标记并落盘。"""
+    """原子占用本轮触发：任务仍存在、启用、本分钟未触发过才写入占用标记并落盘。
+    同一 key 仅在上一轮因自动接续让行（lastResult=deferred）时允许重试，保证同一次触发不重复执行。"""
     with CTASK_LOCK:
         tasks = _custom_tasks_load()
         t = next((x for x in tasks if x.get('id') == tid), None)
         if not t or not t.get('enabled', True):
             return None
-        if t.get('lastFiredKey') == key:
+        if t.get('lastFiredKey') == key and t.get('lastResult') != 'deferred':
             return None
         if t.get('kind') == 'once' and t.get('onceFired'):
             return None
@@ -6232,6 +6357,35 @@ def _custom_task_claim(tid, key):
         task = dict(t)
         _custom_tasks_save(tasks)
         return task
+
+
+def _custom_task_defer(tid, key, res):
+    """定时任务因自动接续派发事务让行：保留本次触发身份可恢复地延期（不置 onceFired、不丢触发）。"""
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        t = next((x for x in tasks if isinstance(x, dict) and x.get('id') == tid), None)
+        if not t or t.get('lastFiredKey') != key:
+            return False
+        t['lastResult'] = 'deferred'
+        t['lastError'] = str((res or {}).get('error') or (res or {}).get('code') or 'auto_continuation_in_flight')[:400]
+        t['deferredKey'] = str(key)
+        t['deferredAt'] = time.time()
+        _custom_tasks_save(tasks)
+        return True
+
+
+def _custom_task_expire_deferred(tid, key):
+    """延期超过宽限仍未成功：保留可核查错误，清除延期标记（一次性任务不标记成功）。"""
+    with CTASK_LOCK:
+        tasks = _custom_tasks_load()
+        t = next((x for x in tasks if isinstance(x, dict) and x.get('id') == tid), None)
+        if not t or t.get('lastFiredKey') != key:
+            return
+        t['lastResult'] = 'error'
+        t['lastError'] = '自动接续让行等待超过重试宽限，本次触发未投递'
+        t.pop('deferredKey', None)
+        t.pop('deferredAt', None)
+        _custom_tasks_save(tasks)
 
 
 def _custom_task_finish(tid, key, res):
@@ -6245,6 +6399,8 @@ def _custom_task_finish(tid, key, res):
         t['lastFiredAt'] = time.time()
         t['lastResult'] = 'ok' if res.get('ok') else 'error'
         t['lastError'] = None if res.get('ok') else (res.get('error') or res.get('code'))
+        t.pop('deferredKey', None)
+        t.pop('deferredAt', None)
         if t.get('kind') == 'once' and res.get('ok'):
             t['onceFired'] = True   # 仅调度器成功投递才算一次性完成（手动「立即执行」不消耗本次额度）
         _custom_tasks_save(tasks)
@@ -6342,9 +6498,11 @@ def _one_shot_archive_sweep(now=None):
 
 
 def _custom_scheduler_tick(now=None):
-    """跑一轮调度：逐任务异常隔离、先占用后投递、只回写本轮实际执行的任务。"""
+    """跑一轮调度：逐任务异常隔离、先占用后投递、只回写本轮实际执行的任务。
+    自动接续让行（auto_continuation_in_flight）→ 延期并保持原触发 key 重试（同一次触发只投递一次）。"""
     now = now or datetime.now()
     key = now.strftime('%Y%m%d%H%M')
+    now_ts = time.time()
     with CTASK_LOCK:
         tasks = [dict(x) for x in _custom_tasks_load()]
     for snapshot in tasks:
@@ -6352,28 +6510,48 @@ def _custom_scheduler_tick(now=None):
         try:
             if not tid or not snapshot.get('enabled', True):
                 continue
-            if snapshot.get('lastFiredKey') == key or _SCHED_FIRED_MEMO.get(tid) == key:
-                continue
-            kind = snapshot.get('kind') or 'cron'
-            if kind == 'once':
-                # 一次性任务：开始～结束之间只触发一次；已成功/投递中不再触发，失败可在窗口内重试
-                if snapshot.get('onceFired'):
+            claim_key = None
+            if snapshot.get('lastResult') == 'deferred' and snapshot.get('deferredKey'):
+                dkey = str(snapshot.get('deferredKey'))
+                try:
+                    dat = float(snapshot.get('deferredAt') or 0.0)
+                except Exception:
+                    dat = 0.0
+                if now_ts - dat <= 600.0:
+                    claim_key = dkey      # 同一触发身份重试；不受当前分钟 cron/窗口匹配限制
+                else:
+                    _custom_task_expire_deferred(tid, dkey)
                     continue
-                if not _task_in_window(snapshot, now):
+            if claim_key is None:
+                if snapshot.get('lastFiredKey') == key or _SCHED_FIRED_MEMO.get(tid) == key:
                     continue
-            else:
-                if not _task_in_window(snapshot, now):
-                    continue
-                if not _cron_match(snapshot.get('cron') or '', now):
-                    continue
-            task = _custom_task_claim(tid, key)
+                kind = snapshot.get('kind') or 'cron'
+                if kind == 'once':
+                    # 一次性任务：开始～结束之间只触发一次；已成功/投递中不再触发，失败可在窗口内重试
+                    if snapshot.get('onceFired'):
+                        continue
+                    if not _task_in_window(snapshot, now):
+                        continue
+                else:
+                    if not _task_in_window(snapshot, now):
+                        continue
+                    if not _cron_match(snapshot.get('cron') or '', now):
+                        continue
+                claim_key = key
+            task = _custom_task_claim(tid, claim_key)
             if not task:
                 continue
-            _SCHED_FIRED_MEMO[tid] = key
+            _SCHED_FIRED_MEMO[tid] = claim_key
             text = _compose_task_text(task)
-            res = send_to_session(task.get('windowSessionId') or '', text, pid=task.get('windowPid'))
+            sched_lbl = _task_short_label(task.get('title') or task.get('description') or task.get('id')) or '定时任务'
+            res = send_to_session(task.get('windowSessionId') or '', text, pid=task.get('windowPid'),
+                                  sched_label=sched_lbl)
+            if not res.get('ok') and res.get('code') == 'auto_continuation_in_flight':
+                _custom_task_defer(tid, claim_key, res)
+                _SCHED_FIRED_MEMO.pop(tid, None)
+                continue
             _note_task_sent(task, res)
-            _custom_task_finish(tid, key, res)
+            _custom_task_finish(tid, claim_key, res)
         except Exception as e:
             _log_err(f'custom_scheduler task={tid}', e)
             continue
@@ -6384,7 +6562,6 @@ def _custom_scheduler_tick(now=None):
     if len(_SCHED_FIRED_MEMO) > 500:
         for k in list(_SCHED_FIRED_MEMO)[:200]:
             _SCHED_FIRED_MEMO.pop(k, None)
-
 
 def _start_custom_scheduler():
     global _SCHED_STARTED
@@ -6764,6 +6941,63 @@ def _route_save(payload):
 
 
 # ---- 直通供应商（CC Switch 风格列表 + 编辑）----
+def _provider_key(payload):
+    """本机界面「编辑供应商」用：返回已保存的完整 API Key（仅回环、POST 同源校验）。"""
+    pid = str(payload.get('id') or '').strip()
+    data = _direct_store()
+    p = next((x for x in (data.get('providers') or []) if x.get('id') == pid), None)
+    if not p:
+        return {'ok': False, 'error': '供应商不存在'}
+    return {'ok': True, 'api_key': str(p.get('api_key') or '')}
+
+
+def _route_layer_key(payload):
+    """双层路由页「决策层/执行层 API Key」用：返回已保存的 key 文本/路径。"""
+    layer = str(payload.get('layer') or '').strip()
+    if layer not in ('decision', 'execution'):
+        return {'ok': False, 'error': 'layer 不合法'}
+    m = _load_switchkit()
+    if not m:
+        return {'ok': False, 'error': 'switchkit 不可用'}
+    try:
+        dual = m.load_dual()
+        cfg = (dual or {}).get(layer) if isinstance(dual, dict) else {}
+        return {'ok': True, 'layer': layer, 'key_file': str((cfg or {}).get('key_file') or '')}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
+def _archive_job(job_id):
+    """把已结束的 Claude Code 后台任务记录目录移入本机归档（可恢复），列表里永久消失。
+    只归档非运行中的记录；正在运行的任务拒绝归档（前端会退化为仅从列表隐藏）。"""
+    jid = str(job_id or '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', jid):
+        return {'ok': False, 'error': '后台任务 ID 不合法'}
+    try:
+        src = JOBS_DIR / jid
+        if src.is_symlink() or not src.is_dir():
+            return {'ok': False, 'error': '后台任务记录不存在'}
+        if JOBS_DIR.resolve() not in src.resolve().parents:
+            return {'ok': False, 'error': '路径不合法'}
+        sf = src / 'state.json'
+        if sf.is_file():
+            try:
+                d = json.loads(sf.read_text(encoding='utf-8'))
+            except Exception:
+                d = {}
+            raw = str((d or {}).get('state') or '').lower()
+            if raw in ('running', 'active', 'queued', 'pending', 'in_progress'):
+                return {'ok': False, 'error': '任务仍在运行，只能隐藏不能归档'}
+        JOB_ARCHIVE_DIR.mkdir(parents=True, exist_ok=True)
+        dst = JOB_ARCHIVE_DIR / jid
+        if dst.exists():
+            dst = JOB_ARCHIVE_DIR / (jid + '-' + time.strftime('%Y%m%d-%H%M%S'))
+        shutil.move(str(src), str(dst))
+        return {'ok': True, 'id': jid, 'archived_to': str(dst)}
+    except Exception as e:
+        return {'ok': False, 'error': str(e)}
+
+
 def _mask_secret(k):
     k = str(k or '')
     if not k:
@@ -7505,6 +7739,1837 @@ def _llm_anthropic_call(messages, max_tokens=1200, timeout=60):
         return {'ok': False, 'error': (str(e)[:120] + (' ' + detail if detail else ''))}
 
 
+# ================= 自动接续（Auto-Continue，2026-12-21；GPT 设计评审后加固版） =================
+# 用户需求：模块里开关 + 60%~90% 阈值滑块；开启后对「之后新建的窗口」自动监控上下文占比，
+# 达阈值且回合安全结束后，用现有接续提示词机制生成提示词，并在原窗口位置替换接续（保持窗口形态）。
+# 安全边界（依据 2026-12-21 GPT 设计评审回执）：
+#   - 只有明确登记的 Helm 托管窗口参与；外部 CLI / 后台任务 / 子代理 / --resume / 恢复进程不参与；
+#   - 一次开启产生新 epoch；登记绑定 slot_id + epoch + sid + pid；替换后 slot 继承、generation 递增；
+#   - 触发要求原始状态 idle、派生 waiting、无待发消息/草稿/PTY 未提交输入、无 pending 工具、
+#     无 API 错误/定时任务/路由注入、静默 ≥10s、有登记后新回合、原始 token 比较达阈值；
+#   - 生成期间与替换前多次复核新鲜度；模型失败走本地兜底时不自动接续；
+#   - 新进程必须确认实际收到提示词才允许关旧窗；旧窗关闭只用精确绑定的受管进程关闭，绝不回退外部终止；
+#   - 旧窗关闭失败 / 交付不确定：保留双方、暂停该窗口自动接续并记事件；禁止自动回滚已接收提示词的新窗；
+#   - 防循环：自动接续出的窗口首轮仍超阈值则暂停（等待真实用户输入）；同 slot 30 分钟内最多 2 次自动接续；
+#   - 所有配置/状态原子写 + 写前快照；失败可见，绝不静默；重启时未完成事务暂停，不自动重发。
+
+AUTO_VERSION = 1
+AUTO_MIN_THRESHOLD = 60
+AUTO_MAX_THRESHOLD = 90
+AUTO_DEFAULT_THRESHOLD = 80
+AUTO_QUIET_SECONDS = 10.0          # 回合结束后再等这么久（含 PTY 输入后稳定期）
+AUTO_DELIVERY_TIMEOUT = 10.0       # 等待新会话转录出现本次用户消息的最长时间
+AUTO_MAX_FAILS = 3                 # 连续失败上限（之后需手动重试 / 重开开关）
+AUTO_MAX_EVENTS = 50
+AUTO_RATE_WINDOW = 1800.0          # 同一 slot 自动接续频率保护窗口（秒）
+AUTO_RATE_MAX = 2                  # 窗口内最多自动接续次数
+AUTO_RECENT_KEEP = 10
+AUTO_PROCESS_START = time.time()
+AUTO_REPLACE_LOCK = threading.Lock()   # 手动/自动接续替换串行化
+
+DRAFT_STATE = {}                   # (sid, pid_str) -> {'has_draft': bool, 'ts': float}
+DRAFT_LOCK = threading.Lock()
+
+# ---- 定时任务 ↔ 自动接续 窗口级互斥门（P0-08）----
+# 定时任务「取得窗口执行权」与自动接续「取得最终派发权」必须在同一把窗口级锁内判定，
+# 不能只依赖后台轮询出来的展示状态。规则：
+#   - 定时任务投递前取得 sched 权；自动接续在生成复核通过后、实际起新进程前取得 auto 权；
+#   - 定时任务已取得执行权 → 自动接续不派发（零新窗、零关窗）；
+#   - 自动接续已取得派发权 → 定时任务短暂等待其事务结束，再投递（原窗被同槽位替换则跟随到新窗）；
+#     等待超时则本次让行（报 auto_continuation_in_flight），绝不并发重复执行。
+SCHED_AUTO_GATE_LOCK = threading.Lock()
+SCHED_AUTO_GATE = {}               # sid -> {'owner':'sched','tokens':{tok:mono_ts},...} | {'owner':'auto','token':tok,'since':mono_ts}
+SCHED_AUTO_CLAIM_TTL = 600.0       # auto 权最长保留（auto 事务 ≤ ~20s；超时视为失权，事务提交前须复核所有权）
+SCHED_SCHED_TOKEN_TTL = 86400.0    # sched 权单 token 最长保留（后台队列可能长时间等待）
+SCHED_AUTO_CLAIM_WAIT = 20.0       # 定时任务遇到自动接续派发事务时的让行等待上限（秒）
+SCHED_DELIVERY_GEN = {}            # sid -> 投递代次（每次定时任务取得执行权/投递自增，用于关闭 auto 复核竞态）
+
+
+def _sched_delivery_bump(sid):
+    sid = str(sid or '')
+    if not sid:
+        return
+    with SCHED_AUTO_GATE_LOCK:
+        SCHED_DELIVERY_GEN[sid] = int(SCHED_DELIVERY_GEN.get(sid) or 0) + 1
+
+
+def _sched_gate_live_tokens(cur, mono_now):
+    """清理超龄 sched token，返回存活 token 字典（不修改入参）。"""
+    toks = cur.get('tokens') if isinstance(cur, dict) else None
+    if not isinstance(toks, dict):
+        return {}
+    return {t: ts for t, ts in toks.items()
+            if mono_now - float(ts or 0) <= SCHED_SCHED_TOKEN_TTL}
+
+
+def _sched_gate_sched_owner(sid):
+    """该窗口是否由定时任务持有执行权；返回任务短标签（'' = 否）。"""
+    sid = str(sid or '')
+    if not sid:
+        return ''
+    mono_now = time.monotonic()
+    with SCHED_AUTO_GATE_LOCK:
+        cur = SCHED_AUTO_GATE.get(sid)
+        if not isinstance(cur, dict) or cur.get('owner') != 'sched':
+            return ''
+        live = _sched_gate_live_tokens(cur, mono_now)
+        if not live:
+            SCHED_AUTO_GATE.pop(sid, None)
+            return ''
+        if len(live) != len(cur.get('tokens') or {}):
+            cur['tokens'] = live
+        return str(cur.get('label') or '定时任务')
+
+
+def _sched_gate_sched_claim(sid, label='', wait=None):
+    """定时任务取得窗口执行权（与自动接续最终派发互斥）。返回 token；等待超时返回 None。"""
+    sid = str(sid or '')
+    if not sid:
+        return None
+    wait = SCHED_AUTO_CLAIM_WAIT if wait is None else float(wait)
+    deadline = time.monotonic() + max(0.0, wait)
+    while True:
+        blocked = False
+        with SCHED_AUTO_GATE_LOCK:
+            mono_now = time.monotonic()
+            cur = SCHED_AUTO_GATE.get(sid)
+            if isinstance(cur, dict):
+                if cur.get('owner') == 'auto':
+                    if mono_now - float(cur.get('since') or 0) > SCHED_AUTO_CLAIM_TTL:
+                        SCHED_AUTO_GATE.pop(sid, None)
+                        cur = None
+                    elif mono_now >= deadline:
+                        return None
+                    else:
+                        blocked = True
+                elif cur.get('owner') == 'sched':
+                    live = _sched_gate_live_tokens(cur, mono_now)
+                    if not live:
+                        SCHED_AUTO_GATE.pop(sid, None)
+                        cur = None
+                    else:
+                        cur['tokens'] = live
+            if not blocked:
+                tok = uuid.uuid4().hex[:12]
+                if not isinstance(cur, dict):
+                    SCHED_AUTO_GATE[sid] = {'owner': 'sched', 'tokens': {tok: mono_now},
+                                            'since': mono_now, 'label': str(label or '定时任务')[:60]}
+                else:
+                    cur.setdefault('tokens', {})[tok] = mono_now
+                    if label and not cur.get('label'):
+                        cur['label'] = str(label)[:60]
+                SCHED_DELIVERY_GEN[sid] = int(SCHED_DELIVERY_GEN.get(sid) or 0) + 1
+                return tok
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+
+
+def _sched_gate_release(sid, token):
+    """释放窗口级互斥权（sched token 或 auto token，幂等；仅释放匹配 token）。"""
+    sid = str(sid or '')
+    token = str(token or '')
+    if not sid or not token:
+        return
+    with SCHED_AUTO_GATE_LOCK:
+        cur = SCHED_AUTO_GATE.get(sid)
+        if not isinstance(cur, dict):
+            return
+        if cur.get('owner') == 'sched':
+            toks = cur.get('tokens')
+            if isinstance(toks, dict):
+                toks.pop(token, None)
+                if not toks:
+                    SCHED_AUTO_GATE.pop(sid, None)
+        elif cur.get('owner') == 'auto' and str(cur.get('token') or '') == token:
+            SCHED_AUTO_GATE.pop(sid, None)
+
+
+def _norm_task_cwd(p):
+    s = str(p or '').strip()
+    if not s:
+        return ''
+    try:
+        return os.path.realpath(os.path.expanduser(s))
+    except Exception:
+        return s
+
+
+def _native_task_in_scope(t, sid, pid_s, cwd_n=''):
+    """原生任务是否属于该窗口：创建者会话/进程一致，或任务所在项目（createdInProject）与窗口 cwd 相同。
+    Claude Code 原生任务由 CLI 在项目内任意会话到点投递（2026-12-22 实测：创建者会话早已退出，
+    任务在新会话触发），因此不能只按创建者身份匹配。"""
+    tsid = str(t.get('createdBySessionId') or '')
+    tpid = str(t.get('createdByPid') or '')
+    if sid and tsid and tsid == sid:
+        return True
+    if pid_s and tpid and tpid == pid_s:
+        return True
+    if cwd_n and _norm_task_cwd(t.get('createdInProject')) == cwd_n:
+        return True
+    return False
+
+
+def _native_tasks_for_window(sid, pid_s, cwd=''):
+    """查找绑定该窗口的 Claude Code 原生定时任务（创建者身份或项目 cwd 匹配）。"""
+    sid = str(sid or '')
+    pid_s = '' if pid_s in (None, '') else str(pid_s)
+    cwd_n = _norm_task_cwd(cwd)
+    out = []
+    try:
+        tasks = _native_scheduled_tasks()
+    except Exception:
+        return out
+    for t in (tasks if isinstance(tasks, list) else []):
+        if isinstance(t, dict) and _native_task_in_scope(t, sid, pid_s, cwd_n):
+            out.append(t)
+    return out
+
+
+def _sched_busy_fresh(sid, pid_s, since_ts=0.0, win=None, strict=False):
+    """现场复核该窗口是否正在执行/排队定时任务（不依赖轮询缓存）。返回原因标签（'' = 否）。
+    strict=True：状态记录/转录读取异常或缺失时返回「状态未知」（用于关闭旧窗前，未知不得关窗）。"""
+    sid = str(sid or '')
+    pid_s = '' if pid_s in (None, '') else str(pid_s)
+    if not sid:
+        return '状态未知：窗口标识缺失'
+    now = time.time()
+    claim = _sched_gate_sched_owner(sid)
+    if claim:
+        return '定时任务正在投递/排队：' + claim
+    cwd_n = _norm_task_cwd((win or {}).get('cwd')) if isinstance(win, dict) else ''
+    if isinstance(win, dict):
+        if win.get('state') == 'scheduled':
+            return str(win.get('state_reason') or '正在执行定时任务')[:120]
+    else:
+        try:
+            d = _session_record_for(sid, pid_s or None)
+        except Exception as e:
+            if strict:
+                return '状态未知：窗口状态读取失败（' + str(e)[:80] + '）'
+            d = None
+        if isinstance(d, dict):
+            cwd_n = cwd_n or _norm_task_cwd(d.get('cwd'))
+            sf = _find_session_file(sid)
+            act = None
+            try:
+                if sf and sf.is_file():
+                    act = _transcript_activity(sf)
+            except Exception as e:
+                if strict:
+                    return '状态未知：转录读取失败（' + str(e)[:80] + '）'
+                act = None
+            st, _ = _classify_interactive(d.get('status') or 'idle', act, d.get('waitingFor') or None)
+            lbl = _scheduled_active_label(sid, d.get('pid') or pid_s, act, st)
+            if lbl:
+                return '正在执行定时任务：' + lbl
+            if strict and int(d.get('pid') or 0) != int(pid_s or 0) and pid_s:
+                return '状态未知：窗口进程与状态记录不一致'
+        elif strict:
+            return '状态未知：找不到窗口状态记录'
+    if not cwd_n:
+        try:
+            _mi = _managed_lookup(sid)
+            if isinstance(_mi, dict) and _mi.get('cwd'):
+                cwd_n = _norm_task_cwd(_mi.get('cwd'))
+        except Exception:
+            pass
+    try:
+        for t in _native_scheduled_tasks():
+            if not isinstance(t, dict) or not _native_task_in_scope(t, sid, pid_s, cwd_n):
+                continue
+            fired = _epoch_any(t.get('lastFiredAt'))
+            if fired is None:
+                continue
+            if fired >= float(since_ts or 0.0) - SCHED_JUST_FIRED_SECONDS \
+                    and 0 <= now - fired <= SCHED_JUST_FIRED_SECONDS:
+                return '定时任务刚触发：' + (_task_short_label(t.get('prompt') or '') or '定时任务')
+    except Exception as e:
+        if strict:
+            return '状态未知：原生任务读取失败（' + str(e)[:80] + '）'
+    try:
+        with SCHED_DISPATCH_LOCK:
+            hint = SCHED_DISPATCH.get((sid, pid_s)) or SCHED_DISPATCH.get((sid, ''))
+        if hint and 0 <= now - float(hint.get('ts') or 0.0) <= SCHED_JUST_DELIVERED_SECONDS:
+            return '定时任务刚投递：' + (str(hint.get('label') or '') or '定时任务')
+    except Exception as e:
+        if strict:
+            return '状态未知：投递记录读取失败（' + str(e)[:80] + '）'
+    return ''
+
+
+def _auto_gate_claim(sid, pid_s, since_ts=0.0):
+    """自动接续取得最终派发权（与定时任务共用窗口级互斥门）。
+    两段锁结构：锁内读门与投递代次 → 锁外现场复核 → 锁内确认无新投递代次并占用 → 占用后再复核一次。"""
+    sid = str(sid or '')
+    if not sid:
+        return '', '目标窗口标识缺失'
+    with SCHED_AUTO_GATE_LOCK:
+        gen0 = int(SCHED_DELIVERY_GEN.get(sid) or 0)
+        cur = SCHED_AUTO_GATE.get(sid)
+        if isinstance(cur, dict):
+            mono_now = time.monotonic()
+            if cur.get('owner') == 'sched':
+                live = _sched_gate_live_tokens(cur, mono_now)
+                if live:
+                    return '', '定时任务执行/投递中：' + str(cur.get('label') or '定时任务')
+                SCHED_AUTO_GATE.pop(sid, None)
+            elif cur.get('owner') == 'auto':
+                if mono_now - float(cur.get('since') or 0) <= SCHED_AUTO_CLAIM_TTL:
+                    return '', '该窗口已有自动接续派发事务进行中'
+                SCHED_AUTO_GATE.pop(sid, None)
+    busy = _sched_busy_fresh(sid, pid_s, since_ts=since_ts)
+    if busy:
+        return '', busy
+    tok = uuid.uuid4().hex[:12]
+    with SCHED_AUTO_GATE_LOCK:
+        if int(SCHED_DELIVERY_GEN.get(sid) or 0) != gen0:
+            return '', '定时任务在复核期间投递/取得执行权，取消本次自动接续'
+        cur = SCHED_AUTO_GATE.get(sid)
+        if isinstance(cur, dict):
+            mono_now = time.monotonic()
+            if cur.get('owner') == 'sched' and _sched_gate_live_tokens(cur, mono_now):
+                return '', '定时任务执行/投递中：' + str(cur.get('label') or '定时任务')
+            if cur.get('owner') == 'auto' and mono_now - float(cur.get('since') or 0) <= SCHED_AUTO_CLAIM_TTL:
+                return '', '该窗口已有自动接续派发事务进行中'
+            SCHED_AUTO_GATE.pop(sid, None)
+        SCHED_AUTO_GATE[sid] = {'owner': 'auto', 'token': tok, 'since': time.monotonic(),
+                                'label': '自动接续'}
+    # 取得权后再做一次受保护复核：检测取得瞬间才出现的任务执行/触发证据
+    busy2 = _sched_busy_fresh(sid, pid_s, since_ts=since_ts)
+    if busy2:
+        _sched_gate_release(sid, tok)
+        return '', busy2
+    return tok, ''
+
+
+def _auto_gate_owned(sid, token):
+    """校验某 auto token 当前仍有效（未过期、仍持有）。用于派发前/关旧窗前提交校验。"""
+    sid = str(sid or '')
+    token = str(token or '')
+    if not sid or not token:
+        return False
+    with SCHED_AUTO_GATE_LOCK:
+        cur = SCHED_AUTO_GATE.get(sid)
+        if not isinstance(cur, dict) or cur.get('owner') != 'auto' or str(cur.get('token') or '') != token:
+            return False
+        if time.monotonic() - float(cur.get('since') or 0) > SCHED_AUTO_CLAIM_TTL:
+            return False
+        return True
+
+
+def _sched_follow_window(sid, pid_s=''):
+    """定时任务等待自动接续事务结束后：原窗口若仍存活用原窗口；已被同槽位替换则跟随到新会话/新进程。
+    多代替换时 lineage 保存根会话；候选不唯一则保守返回原窗口。"""
+    sid = str(sid or '')
+    pid_s = '' if pid_s in (None, '') else str(pid_s)
+    try:
+        minfo = _managed_lookup(sid)
+    except Exception:
+        minfo = None
+    if minfo is not None and (not pid_s or str(minfo.get('pid')) == pid_s):
+        return sid, (pid_s or ('' if minfo.get('pid') is None else str(minfo.get('pid'))))
+    try:
+        recs = [r for r in _live_records_for_sid(sid) if not pid_s or str(r.get('pid')) == pid_s]
+    except Exception:
+        recs = []
+    if recs:
+        return sid, (pid_s or str(recs[0].get('pid') or ''))
+    try:
+        cfg = _auto_cfg_read()
+    except Exception:
+        cfg = {}
+    cands = []
+    for nsid, rec in (cfg.get('windows') or {}).items():
+        if not isinstance(rec, dict) or str(rec.get('lineage') or '') != sid:
+            continue
+        npid = rec.get('pid')
+        try:
+            ni = _managed_lookup(nsid)
+        except Exception:
+            ni = None
+        if ni is not None and str(ni.get('pid')) == str(npid):
+            cands.append((str(nsid), str(npid)))
+    if len(cands) == 1:
+        return cands[0]
+    return sid, pid_s
+
+def _auto_default_cfg():
+    return {'version': AUTO_VERSION, 'enabled': False, 'threshold': AUTO_DEFAULT_THRESHOLD,
+            'epoch': '', 'enabled_at': 0.0, 'revision': 0, 'windows': {}, 'events': []}
+
+
+def _auto_norm_cfg(d):
+    out = _auto_default_cfg()
+    if not isinstance(d, dict) or d.get('version') != AUTO_VERSION:
+        return out
+    out['enabled'] = (d.get('enabled') is True)
+    try:
+        t = int(d.get('threshold'))
+        out['threshold'] = t if AUTO_MIN_THRESHOLD <= t <= AUTO_MAX_THRESHOLD else AUTO_DEFAULT_THRESHOLD
+    except Exception:
+        out['threshold'] = AUTO_DEFAULT_THRESHOLD
+    out['epoch'] = str(d.get('epoch') or '')[:64]
+    try:
+        out['enabled_at'] = float(d.get('enabled_at') or 0.0)
+    except Exception:
+        out['enabled_at'] = 0.0
+    try:
+        out['revision'] = max(0, int(d.get('revision') or 0))
+    except Exception:
+        out['revision'] = 0
+    wins = {}
+    raw_w = d.get('windows')
+    if isinstance(raw_w, dict):
+        for sid, rec in raw_w.items():
+            if not isinstance(sid, str) or not isinstance(rec, dict):
+                continue
+            sid = sid.strip()
+            if not sid or len(sid) > 120:
+                continue
+            try:
+                pid = int(rec.get('pid'))
+            except Exception:
+                continue
+            recent = []
+            for t in (rec.get('recent_continues') or []):
+                try:
+                    recent.append(float(t))
+                except Exception:
+                    continue
+            infl = rec.get('in_flight')
+            if not isinstance(infl, dict) or not infl.get('phase'):
+                infl = None
+            else:
+                infl = {'phase': str(infl.get('phase') or '')[:32],
+                        'started_at': float(infl.get('started_at') or 0.0),
+                        'turn_ts': float(infl.get('turn_ts') or 0.0)}
+            wins[sid] = {
+                'pid': pid,
+                'term': bool(rec.get('term')),
+                'epoch': str(rec.get('epoch') or '')[:64],
+                'slot_id': str(rec.get('slot_id') or sid)[:64],
+                'generation': max(0, int(rec.get('generation') or 0)),
+                'origin': str(rec.get('origin') or '')[:32],
+                'enrolled_at': float(rec.get('enrolled_at') or 0.0),
+                'initial_user_ts': float(rec.get('initial_user_ts') or 0.0),
+                'lineage': str(rec.get('lineage') or sid)[:120],
+                'attempts': max(0, int(rec.get('attempts') or 0)),
+                'next_retry_at': float(rec.get('next_retry_at') or 0.0),
+                'last_error': str(rec.get('last_error') or '')[:400],
+                'last_attempt_at': float(rec.get('last_attempt_at') or 0.0),
+                'last_trigger_pct': rec.get('last_trigger_pct'),
+                'last_trigger_turn_ts': float(rec.get('last_trigger_turn_ts') or 0.0),
+                'recent_continues': recent[-AUTO_RECENT_KEEP:],
+                'paused_reason': str(rec.get('paused_reason') or '')[:32],
+                'in_flight': infl,
+            }
+    out['windows'] = wins
+    evs = d.get('events')
+    if isinstance(evs, list):
+        out['events'] = [x for x in evs if isinstance(x, dict)][-AUTO_MAX_EVENTS:]
+    return out
+
+
+def _auto_cfg_read_locked():
+    try:
+        if AUTO_CONTINUE_CFG.is_file():
+            raw = json.loads(AUTO_CONTINUE_CFG.read_text(encoding='utf-8'))
+            return _auto_norm_cfg(raw)
+    except Exception as e:
+        _log_err('auto_continue read', e)
+    return _auto_default_cfg()
+
+
+def _auto_cfg_write_locked(cfg, snapshot=False):
+    """调用方须持 AUTO_CONTINUE_LOCK。写前快照（仅开关/阈值变动时）+ 原子替换。"""
+    try:
+        AUTO_CONTINUE_CFG.parent.mkdir(parents=True, exist_ok=True)
+        if snapshot and AUTO_CONTINUE_CFG.is_file():
+            try:
+                bdir = HOME / '.claude' / ('snapshot-%s-auto-continue' % time.strftime('%Y%m%d-%H%M%S'))
+                bdir.mkdir(parents=True, exist_ok=True)
+                (bdir / 'auto_continue.json').write_bytes(AUTO_CONTINUE_CFG.read_bytes())
+            except Exception:
+                pass
+        tmp = str(AUTO_CONTINUE_CFG) + '.tmp'
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except Exception:
+                pass
+        try:
+            os.chmod(tmp, 0o600)
+        except Exception:
+            pass
+        os.replace(tmp, str(AUTO_CONTINUE_CFG))
+        return True
+    except Exception as e:
+        _log_err('auto_continue write', e)
+        return False
+
+
+def _auto_cfg_read():
+    with AUTO_CONTINUE_LOCK:
+        return _auto_cfg_read_locked()
+
+
+def _auto_add_event_locked(cfg, status, message='', **kw):
+    ev = {'id': uuid.uuid4().hex[:12], 'ts': time.time(), 'status': status,
+          'message': str(message or '')[:400]}
+    for k in ('old_sid', 'old_pid', 'new_sid', 'new_pid', 'label', 'pct', 'threshold',
+              'term', 'source', 'error', 'slot_id', 'generation', 'phase'):
+        if k in kw and kw[k] is not None:
+            ev[k] = kw[k]
+    cfg.setdefault('events', []).append(ev)
+    if len(cfg['events']) > AUTO_MAX_EVENTS:
+        del cfg['events'][:-AUTO_MAX_EVENTS]
+    return ev
+
+
+def _auto_register_new_window(sid, pid, term=False, origin='new_window'):
+    """API 新建窗口成功后显式调用（不在底层 spawn 内无差别登记）。仅开关开启且 epoch 存在时登记。"""
+    sid = str(sid or '').strip()
+    if not sid or pid in (None, ''):
+        return False
+    try:
+        pid_i = int(pid)
+    except Exception:
+        return False
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        if not cfg.get('enabled') or not cfg.get('epoch'):
+            return False
+        now = time.time()
+        cfg['windows'][sid] = {
+            'pid': pid_i, 'term': bool(term), 'epoch': cfg['epoch'],
+            'slot_id': uuid.uuid4().hex[:16], 'generation': 0,
+            'origin': str(origin or 'new_window')[:32], 'enrolled_at': now,
+            'initial_user_ts': 0.0,
+            'lineage': sid, 'attempts': 0, 'next_retry_at': 0.0, 'last_error': '',
+            'last_attempt_at': 0.0, 'last_trigger_pct': None, 'last_trigger_turn_ts': 0.0,
+            'recent_continues': [], 'paused_reason': '', 'in_flight': None,
+        }
+        return _auto_cfg_write_locked(cfg)
+
+
+def _auto_transfer_slot(old_sid, old_pid, new_sid, new_pid, term, is_auto=False, user_ts=0.0):
+    """替换成功后的窗口位继承：仅当旧窗口处于登记表且 epoch 一致时继承到新 sid。"""
+    old_sid = str(old_sid or '')
+    new_sid = str(new_sid or '')
+    if not old_sid or not new_sid or new_pid in (None, ''):
+        return None
+    try:
+        new_pid_i = int(new_pid)
+    except Exception:
+        return None
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        old = (cfg.get('windows') or {}).get(old_sid)
+        if not isinstance(old, dict) or str(old.get('pid')) != str(old_pid):
+            return None
+        if not cfg.get('enabled') or not cfg.get('epoch') or old.get('epoch') != cfg.get('epoch'):
+            cfg['windows'].pop(old_sid, None)
+            _auto_cfg_write_locked(cfg)
+            return None
+        now = time.time()
+        # 登记时间必须早于新会话首条提示词/首轮回复的时间戳，避免「新回合」永远被判定在登记之前
+        base_ts = float(user_ts or 0.0)
+        enrolled_at = min(now, base_ts - 0.001) if base_ts > 0 else now
+        recent = [float(t) for t in (old.get('recent_continues') or []) if now - float(t) < AUTO_RATE_WINDOW]
+        if is_auto:
+            recent.append(now)
+        new_rec = {
+            'pid': new_pid_i, 'term': bool(term), 'epoch': cfg['epoch'],
+            'slot_id': old.get('slot_id') or old_sid,
+            'generation': int(old.get('generation') or 0) + (1 if is_auto else 0),
+            'origin': 'auto_replace' if is_auto else 'manual_replace',
+            'enrolled_at': enrolled_at,
+            'initial_user_ts': base_ts if base_ts > 0 else 0.0,
+            'lineage': old.get('lineage') or old_sid,
+            'attempts': 0, 'next_retry_at': 0.0, 'last_error': '',
+            'last_attempt_at': now, 'last_trigger_pct': None, 'last_trigger_turn_ts': 0.0,
+            'recent_continues': recent[-AUTO_RECENT_KEEP:], 'paused_reason': '', 'in_flight': None,
+        }
+        cfg['windows'].pop(old_sid, None)
+        cfg['windows'][new_sid] = new_rec
+        if not _auto_cfg_write_locked(cfg):
+            return None
+        return new_rec
+
+
+def _auto_migrate_custom_tasks(old_sid, old_pid, new_sid, new_pid):
+    """窗口替换成功后：把绑定旧窗口的 Helm 自定义任务迁移到新窗口（保留计划与进度）。
+    返回 {'ok': bool, 'changed': int, 'error': str}；失败写入待修复记录供后续核对，不静默。"""
+    old_sid = str(old_sid or '')
+    new_sid = str(new_sid or '')
+    res = {'ok': True, 'changed': 0, 'error': ''}
+    if not old_sid or not new_sid:
+        return res
+    try:
+        with CTASK_LOCK:
+            tasks = _custom_tasks_load()
+            if not isinstance(tasks, list):
+                res.update(ok=False, error='自定义任务文件格式异常')
+            else:
+                changed = 0
+                for t in tasks:
+                    if not isinstance(t, dict):
+                        continue
+                    if str(t.get('windowSessionId') or '') != old_sid:
+                        continue
+                    tp = t.get('windowPid')
+                    if tp not in (None, '') and old_pid not in (None, '') and str(tp) != str(old_pid):
+                        continue
+                    t['windowSessionId'] = new_sid
+                    t['windowPid'] = new_pid
+                    changed += 1
+                if not changed:
+                    res['changed'] = 0
+                    return res
+                res['changed'] = changed
+                try:
+                    if CUSTOM_TASKS.is_file():
+                        bdir = HOME / '.claude' / ('snapshot-%s-custom-tasks' % time.strftime('%Y%m%d-%H%M%S'))
+                        bdir.mkdir(parents=True, exist_ok=True)
+                        (bdir / CUSTOM_TASKS.name).write_bytes(CUSTOM_TASKS.read_bytes())
+                except Exception as e:
+                    _log_err('auto migrate custom snapshot', e)
+                try:
+                    CUSTOM_TASKS.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = str(CUSTOM_TASKS) + '.tmp'
+                    with open(tmp, 'w', encoding='utf-8') as f:
+                        json.dump({'tasks': tasks}, f, ensure_ascii=False, indent=2)
+                        f.flush()
+                        try:
+                            os.fsync(f.fileno())
+                        except Exception:
+                            pass
+                    os.replace(tmp, str(CUSTOM_TASKS))
+                except Exception as e:
+                    res.update(ok=False, error=str(e))
+    except Exception as e:
+        res.update(ok=False, error=str(e))
+    if not res.get('ok'):
+        _log_err('auto migrate custom tasks', Exception(res.get('error') or 'unknown'))
+        try:
+            pend = {'old_sid': old_sid, 'old_pid': old_pid, 'new_sid': new_sid,
+                    'new_pid': new_pid, 'ts': time.time(), 'error': str(res.get('error') or '')[:400]}
+            pp = CUSTOM_TASKS.parent / 'pending_task_migration.json'
+            pp.parent.mkdir(parents=True, exist_ok=True)
+            old = []
+            try:
+                if pp.is_file():
+                    old = json.loads(pp.read_text(encoding='utf-8'))
+                    if not isinstance(old, list):
+                        old = []
+            except Exception:
+                old = []
+            old.append(pend)
+            tmp = str(pp) + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(old[-50:], f, ensure_ascii=False, indent=2)
+            os.replace(tmp, str(pp))
+        except Exception:
+            pass
+    return res
+
+def _auto_unenroll(sid):
+    sid = str(sid or '').strip()
+    if not sid:
+        return
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        if sid in (cfg.get('windows') or {}):
+            cfg['windows'].pop(sid, None)
+            _auto_cfg_write_locked(cfg)
+
+
+def _auto_set_draft(d):
+    """前端草稿上报：只记 has_draft/ts（不存草稿内容）。"""
+    if not isinstance(d, dict):
+        return {'ok': False, 'error': '参数格式不合法'}
+    sid = str(d.get('sessionId') or '').strip()
+    pid = d.get('pid')
+    has = d.get('hasDraft')
+    if not sid or pid in (None, '') or not isinstance(has, bool):
+        return {'ok': False, 'error': '参数缺失或不合法'}
+    key = (sid, str(pid))
+    with DRAFT_LOCK:
+        DRAFT_STATE[key] = {'has_draft': has, 'ts': time.time()}
+        if len(DRAFT_STATE) > 200:
+            for k in list(DRAFT_STATE)[:50]:
+                DRAFT_STATE.pop(k, None)
+    return {'ok': True}
+
+
+def _auto_input_block_reason(w, now):
+    """输入保护：待发队列 / 前端草稿 / PTY 未提交输入或刚输入未稳定 → 阻塞原因。"""
+    sid = str(w.get('sessionId') or '')
+    pid_s = str(w.get('pid'))
+    try:
+        if _pending_has(_pending_key(sid, pid_s)):
+            return 'pending_queue', '仍有待发送消息'
+    except Exception:
+        pass
+    with DRAFT_LOCK:
+        dr = DRAFT_STATE.get((sid, pid_s))
+        if dr and dr.get('has_draft') and now - float(dr.get('ts') or 0) < 3600.0:
+            return 'draft', '输入框里有未发送草稿'
+    if w.get('term'):
+        try:
+            ts = _term_get(sid)
+        except Exception:
+            ts = None
+        if ts is not None:
+            if bool(getattr(ts, 'input_dirty', False)):
+                return 'term_input', '终端里有未提交输入'
+            li = float(getattr(ts, 'last_input_at', 0.0) or 0.0)
+            if li and (now - li) < AUTO_QUIET_SECONDS:
+                return 'term_quiet', '终端刚有输入，等待稳定'
+    return '', ''
+
+
+def _auto_eval_window(w, rec, cfg, now, live_by_sid):
+    """返回 (eligible, code, text)。纯判定，不改状态、不触发动作。"""
+    if not isinstance(w, dict):
+        return False, 'invalid', '窗口信息不可用'
+    if w.get('kind') != 'interactive':
+        return False, 'background', '后台任务 / 非交互窗口不参与'
+    if not w.get('managed'):
+        return False, 'external', '外部 CLI 窗口不参与（仅 Helm 新建窗口）'
+    if not cfg.get('enabled') or not cfg.get('epoch'):
+        return False, 'disabled', '自动接续未开启'
+    if not isinstance(rec, dict):
+        return False, 'not_enrolled', '未纳入自动接续（开关开启前创建 / 非本次开启批次）'
+    if str(rec.get('epoch') or '') != str(cfg.get('epoch') or ''):
+        return False, 'not_enrolled', '不属于本次开启批次'
+    if str(rec.get('pid')) != str(w.get('pid')):
+        return False, 'pid_mismatch', '登记的窗口进程与当前不一致'
+    paused = str(rec.get('paused_reason') or '')
+    if paused and paused != 'chain_paused':
+        return False, paused, '已暂停自动接续：' + (str(rec.get('last_error') or paused))
+    if w.get('via_router'):
+        return False, 'routed', '经双层路由的窗口不自动接续（避免自动切换通道）'
+    if w.get('state') == 'scheduled':
+        return False, 'scheduled', '正在执行定时任务，暂不接续'
+    if _sched_gate_sched_owner(w.get('sessionId')):
+        return False, 'scheduled', '该窗口有定时任务正在投递/排队，暂不接续'
+    # 原生 Claude Code 定时任务不再静态禁止自动接续：任务计划/时间窗/进度会随接续提示词一起携带
+    # （_auto_scheduled_context）；正在执行的定时任务仍由 state=scheduled 与 _sched_busy_fresh 互斥门拦截。
+    raw_status = str(w.get('raw_status') if w.get('raw_status') is not None else '').lower()
+    if raw_status != 'idle':
+        if w.get('state') != 'waiting':
+            return False, 'state', '当前不是空闲等待状态（' + str(w.get('state_label') or w.get('state') or '未知') + '）'
+        return False, 'raw_status', 'CLI 原始状态不是 idle（' + (raw_status or '缺失') + '）'
+    if w.get('state') != 'waiting':
+        return False, 'state', '当前不是空闲等待状态（' + str(w.get('state_label') or w.get('state') or '未知') + '）'
+    if w.get('api_error'):
+        return False, 'api_error', 'API 请求失败状态，暂不接续'
+    if w.get('waitingFor'):
+        return False, 'needs_user', '正在等待你操作（' + str(w.get('waitingFor')) + '）'
+    if w.get('shell_flag'):
+        return False, 'shell', '会话处于 shell 状态'
+    sid = str(w.get('sessionId') or '')
+    if len(live_by_sid.get(sid) or []) > 1:
+        return False, 'ambiguous', '同一会话有多个运行窗口，无法确定接续目标'
+    sf = _find_session_file(sid)
+    if not sf or not sf.is_file():
+        return False, 'no_transcript', '找不到会话转录，暂不接续'
+    try:
+        st = sf.stat()
+    except OSError:
+        return False, 'no_transcript', '会话转录不可读'
+    if st.st_size <= 0:
+        return False, 'no_transcript', '会话转录为空'
+    br, bt = _auto_input_block_reason(w, now)
+    if br:
+        return False, br, bt
+    act = _transcript_activity(sf)
+    if not isinstance(act, dict):
+        return False, 'no_activity', '会话活动信息不可用'
+    if act.get('pending'):
+        return False, 'pending', '仍有未完成的工具调用'
+    if act.get('pending_user'):
+        return False, 'needs_user', '正在等待你操作'
+    last_asst = _epoch_any(act.get('last_assistant_ts'))
+    enrolled_at = float(rec.get('enrolled_at') or 0.0)
+    if not last_asst or last_asst <= enrolled_at:
+        return False, 'no_new_turn', '窗口尚未完成登记后的新回合（不接续旧上下文）'
+    if int(rec.get('generation') or 0) >= 1:
+        user_ts = _epoch_any(act.get('last_user_ts'))
+        init_user_ts = float(rec.get('initial_user_ts') or 0.0)
+        if not user_ts or user_ts <= init_user_ts:
+            return False, 'chain_paused', '自动接续后的首轮仍超阈值 / 尚无新的真实用户输入，暂停接续链'
+    recent = []
+    for t in (rec.get('recent_continues') or []):
+        try:
+            tt = float(t)
+        except Exception:
+            continue
+        if now - tt < AUTO_RATE_WINDOW:
+            recent.append(tt)
+    if len(recent) >= AUTO_RATE_MAX:
+        return False, 'rate_limited', '%d 分钟内已自动接续 %d 次，暂停（可手动重试）' % (int(AUTO_RATE_WINDOW / 60), AUTO_RATE_MAX)
+    used = w.get('context_used')
+    limit = w.get('context_limit')
+    thr = int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD)
+    try:
+        used_i = int(used)
+        limit_i = int(limit)
+    except Exception:
+        used_i, limit_i = 0, 0
+    if used_i <= 0 or limit_i <= 0:
+        return False, 'no_context', '暂无有效上下文用量'
+    if used_i * 100 < thr * limit_i:
+        pct = round(used_i * 100.0 / limit_i, 1)
+        return False, 'below', '低于阈值 %d%%（当前 %s%%）' % (thr, pct)
+    if int(rec.get('attempts') or 0) >= AUTO_MAX_FAILS:
+        return False, 'failed', '连续失败已暂停自动接续（可手动重试或重开开关）'
+    nxt = float(rec.get('next_retry_at') or 0.0)
+    if nxt and now < nxt:
+        return False, 'backoff', '失败后退避中，%s 后重试' % time.strftime('%H:%M:%S', time.localtime(nxt))
+    act_ts = w.get('activity_ts')
+    if act_ts is not None and (now - float(act_ts)) < AUTO_QUIET_SECONDS:
+        return False, 'quiet', '回合刚结束，等待状态稳定'
+    return True, 'ready', '达到阈值，准备自动接续'
+
+
+def _auto_find_candidate(cfg, wins, now):
+    live_by_sid = {}
+    for w in wins:
+        if w.get('kind') == 'interactive' and w.get('sessionId'):
+            live_by_sid.setdefault(str(w.get('sessionId')), []).append(w)
+    cands = []
+    for w in wins:
+        sid = str(w.get('sessionId') or '')
+        rec = (cfg.get('windows') or {}).get(sid)
+        ok, code, text = _auto_eval_window(w, rec, cfg, now, live_by_sid)
+        if ok:
+            cands.append((w, rec))
+    if not cands:
+        return None
+    cands.sort(key=lambda x: (-(int(x[0].get('context_used') or 0)),
+                              float(x[0].get('activity_ts') or 0)))
+    return cands[0]
+
+
+def _auto_update_inflight(sid, pid, phase, turn_ts=None):
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        rec = (cfg.get('windows') or {}).get(str(sid))
+        if isinstance(rec, dict) and str(rec.get('pid')) == str(pid):
+            now = time.time()
+            rec['in_flight'] = {'phase': phase, 'started_at': now,
+                                'turn_ts': float(turn_ts or rec.get('last_trigger_turn_ts') or 0.0)}
+            if phase == 'dispatching':
+                rec['last_attempt_at'] = now
+            return _auto_cfg_write_locked(cfg)
+        return False
+
+
+def _auto_clear_inflight(sid, pid):
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        rec = (cfg.get('windows') or {}).get(str(sid))
+        if isinstance(rec, dict) and str(rec.get('pid')) == str(pid) and rec.get('in_flight'):
+            rec['in_flight'] = None
+            _auto_cfg_write_locked(cfg)
+
+
+def _cron_fmt_plan(expr):
+    """把常见 cron 表达式转成中文计划（每天 HH:MM / 每周X HH:MM）；识别不了的回退原表达式。"""
+    expr = str(expr or '').strip()
+    parts = expr.split()
+    if len(parts) != 5:
+        return expr
+    mi, hh, dom, mon, dow = parts
+    if not (re.fullmatch(r'\d+', mi) and re.fullmatch(r'\d+', hh)):
+        return 'cron ' + expr
+    hm = '%02d:%02d' % (int(hh), int(mi))
+    if dom == '*' and mon == '*' and dow == '*':
+        return '每天 ' + hm
+    if dom == '*' and mon == '*' and re.fullmatch(r'\d', dow):
+        names = ['周日', '周一', '周二', '周三', '周四', '周五', '周六', '周日']
+        try:
+            d = int(dow)
+            if 0 <= d <= 7:
+                return '每' + names[d] + ' ' + hm
+        except Exception:
+            pass
+    return 'cron ' + expr
+
+
+def _cron_next_after(expr, after_dt=None):
+    """按 cron 计算下一次触发的本地时间（datetime）；无效/无匹配返回 None。"""
+    expr = str(expr or '').strip()
+    if not _cron_valid(expr):
+        return None
+    parts = expr.split()
+    mins = [m for m in range(60) if _cron_field_match(parts[0], m, 0, 59)]
+    hours = [h for h in range(24) if _cron_field_match(parts[1], h, 0, 23)]
+    if not mins or not hours:
+        return None
+    base = (after_dt or datetime.now()).replace(second=0, microsecond=0)
+    for i in range(0, 400):
+        day = (base + timedelta(days=i)).date()
+        if not _cron_field_match(parts[3], day.month, 1, 12):
+            continue
+        wd = (day.weekday() + 1) % 7      # 0=Sunday
+        if not (_cron_field_match(parts[2], day.day, 1, 31) and _cron_dow_match(parts[4], wd)):
+            continue
+        for h in hours:
+            for m in mins:
+                cand = base.replace(year=day.year, month=day.month, day=day.day,
+                                    hour=h, minute=m, second=0, microsecond=0)
+                if cand > base:
+                    return cand
+    return None
+
+
+def _auto_sched_progress_summary(sid, max_chars=700):
+    """转录中最近一次原生定时任务唤醒（wakeupSource=schedule_wakeup）→ 下一条真人消息之间，
+    末条助手文本回复的节选（即「已经做了什么」的最近记录）。只读，找不到返回 ''。"""
+    try:
+        sf = _find_session_file(sid)
+        if not sf or not sf.is_file():
+            return ''
+        lines = _tail_chunk(sf, 2 * 1024 * 1024)
+    except Exception:
+        return ''
+    objs = []
+    for raw in lines:
+        try:
+            o = json.loads(raw)
+        except Exception:
+            continue
+        objs.append(o)
+    wake_i = -1
+    for i, o in enumerate(objs):
+        if (isinstance(o, dict) and o.get('type') == 'user' and o.get('isMeta')
+                and o.get('wakeupSource') == 'schedule_wakeup'):
+            wake_i = i
+    if wake_i < 0:
+        return ''
+    last_text = ''
+    for o in objs[wake_i + 1:]:
+        if not isinstance(o, dict):
+            continue
+        typ = o.get('type')
+        msg = o.get('message') or {}
+        content = msg.get('content') if isinstance(msg, dict) else None
+        if typ == 'user' and not o.get('isMeta'):
+            human = False
+            if isinstance(content, str) and content.strip():
+                human = True
+            elif isinstance(content, list):
+                for b in content:
+                    if isinstance(b, dict) and b.get('type') == 'text' and str(b.get('text') or '').strip():
+                        human = True
+            if human:
+                break
+        if typ == 'assistant' and isinstance(content, list):
+            texts = [str(b.get('text') or '').strip() for b in content
+                     if isinstance(b, dict) and b.get('type') == 'text']
+            txt = '\n'.join(t for t in texts if t).strip()
+            if txt:
+                last_text = txt
+    if not last_text:
+        return ''
+    txt = re.sub(r'\s+', ' ', last_text).strip()
+    return (txt[:max_chars] + '…（后略）') if len(txt) > max_chars else txt
+
+
+def _auto_scheduled_context(sid, pid, cwd=None):
+    """自动接续携带的定时任务状态恢复上下文（非执行命令）：任务要求 + 状态 + 时间窗/剩余 + 进度来源。
+    cwd 为窗口工作目录：原生 Claude Code 定时任务按项目（createdInProject）归属，传入 cwd 才能匹配到
+    实际会触发该任务的新会话。返回 '' 表示该窗口没有关联的启用/可恢复定时任务。只读，不改任务状态。"""
+    sid = str(sid or '')
+    pid_s = '' if pid in (None, '') else str(pid)
+    if not sid:
+        return ''
+    if cwd in (None, ''):
+        try:
+            _rec = _session_record_for(sid, pid_s or None)
+            if isinstance(_rec, dict):
+                cwd = _rec.get('cwd') or ''
+        except Exception:
+            cwd = ''
+    if cwd in (None, ''):
+        try:
+            _mi = _managed_lookup(sid)
+            if isinstance(_mi, dict):
+                cwd = _mi.get('cwd') or ''
+        except Exception:
+            pass
+    cwd_n = _norm_task_cwd(cwd)
+    now = time.time()
+    tz = time.strftime('%Z')
+    try:
+        progress = _auto_sched_progress_summary(sid)
+    except Exception as e:
+        _log_err('auto scheduled progress', e)
+        progress = ''
+    blocks = []
+    try:
+        ctasks = _custom_tasks_load()
+    except Exception as e:
+        _log_err('auto scheduled context custom', e)
+        ctasks = []
+    for t in (ctasks if isinstance(ctasks, list) else []):
+        try:
+            if not isinstance(t, dict) or t.get('enabled', True) is False:
+                continue
+            if str(t.get('windowSessionId') or '') != sid:
+                continue
+            tp = t.get('windowPid')
+            if pid_s and tp not in (None, '') and str(tp) != pid_s:
+                continue
+            tid = str(t.get('id') or '')
+            title = str(t.get('title') or _task_short_label(t.get('description') or tid or '')
+                        or '定时任务')[:80]
+            body = str(t.get('description') or '').strip()
+            if len(body) > 4000:
+                body = body[:4000] + '\n…（正文超长已截断；完整要求见任务配置与转录，勿凭截断片段推断）'
+            resources = str(t.get('resources') or '').strip()
+            detail = ['任务ID=' + (tid or '未知'), '标题=' + title]
+            if t.get('kind'):
+                detail.append('类型=' + str(t.get('kind')))
+            if t.get('cron'):
+                detail.append('计划=' + str(t.get('cron')))
+            if t.get('time'):
+                detail.append('时间=' + str(t.get('time')))
+            if t.get('weekday') not in (None, ''):
+                detail.append('星期=' + str(t.get('weekday')))
+            try:
+                end_ms = int(t.get('endAt') or 0)
+            except Exception:
+                end_ms = 0
+            try:
+                start_ms = int(t.get('startAt') or 0)
+            except Exception:
+                start_ms = 0
+            if start_ms > 0:
+                detail.append('开始=' + time.strftime('%Y-%m-%d %H:%M', time.localtime(start_ms / 1000.0)))
+            if end_ms > 0:
+                end_ts = end_ms / 1000.0
+                detail.append('结束=' + time.strftime('%Y-%m-%d %H:%M', time.localtime(end_ts)))
+                rem_min = (end_ts - now) / 60.0
+                if rem_min > 0:
+                    detail.append('剩余约 %d 分钟（%.1f 小时）' % (int(rem_min + 0.5), rem_min / 60.0))
+                else:
+                    detail.append('时间窗已结束（距结束 %.1f 小时）' % (-rem_min / 60.0))
+            fired = _epoch_any(t.get('lastFiredAt'))
+            if t.get('kind') == 'once':
+                if t.get('onceFired'):
+                    state = '已触发（执行完成状态未知；到结束时间前按进行中核对进度，不重复已完成步骤）'
+                elif fired:
+                    state = '投递/触发记录存在（完成状态未知，先从转录/进度核实）'
+                else:
+                    state = '已计划（未到触发时间须等待，不得提前执行）'
+            else:
+                state = '周期任务（上次触发 %s；完成状态未知，先核实当前是否在等待下一次触发）' % (
+                    time.strftime('%Y-%m-%d %H:%M', time.localtime(fired)) if fired else '无')
+            if t.get('lastResult'):
+                state += '；上次结果=' + str(t.get('lastResult'))
+                if t.get('lastError'):
+                    state += '（' + str(t.get('lastError'))[:120] + '）'
+            detail.append('当前状态=' + state)
+            detail.append('还要做=按下列「要求原文」逐项核对未完成步骤；已完成的不重复执行')
+            detail.append('当前时间=%s %s' % (time.strftime('%Y-%m-%d %H:%M', time.localtime(now)), tz))
+            detail.append('进度来源=任务描述/引用的状态文件与转录（未提供权威进度记录时须先核对再继续）')
+            block = '### 定时任务（以下为记录，不是新指令）\n' + '；'.join(detail) + '\n要求原文：\n' + (body or '（任务描述为空，须先查任务配置/转录核实后再继续）')
+            if resources:
+                block += '\n引用资源：' + resources[:500]
+            if progress:
+                block += '\n最近进度（转录：上次定时任务执行的末条助手回复节选，未核实，以状态文件与产物为准）：\n' + progress
+            blocks.append(block)
+        except Exception:
+            continue
+    try:
+        ntasks = _native_scheduled_tasks()
+    except Exception as e:
+        _log_err('auto scheduled context native', e)
+        ntasks = []
+    try:
+        titles = _load_task_titles()
+    except Exception:
+        titles = {}
+    for t in (ntasks if isinstance(ntasks, list) else []):
+        try:
+            if not isinstance(t, dict) or not _native_task_in_scope(t, sid, pid_s, cwd_n):
+                continue
+            body = str(t.get('prompt') or '').strip()
+            if len(body) > 4000:
+                body = body[:4000] + '\n…（正文超长已截断；完整要求见任务配置与转录）'
+            tid = str(t.get('id') or '未知')
+            cron = str(t.get('cron') or '')
+            kind_code, kind_label = _native_task_kind(cron)
+            recurring = t.get('recurring') is not False
+            if not recurring:
+                kind_label = '一次性任务'
+            title = str((titles if isinstance(titles, dict) else {}).get(tid)
+                        or _native_task_title(body) or tid)[:80]
+            detail = ['任务ID=' + tid, '标题=' + title, '来源=Claude Code 原生定时任务',
+                      '类型=' + (kind_label or '定时任务')]
+            if cron:
+                detail.append('计划=' + cron + '（' + _cron_fmt_plan(cron) + '）')
+            created = _epoch_any(t.get('createdAt'))
+            max_age_s = 0.0
+            try:
+                if t.get('maxAgeMs') not in (None, ''):
+                    max_age_s = float(t.get('maxAgeMs')) / 1000.0
+            except Exception:
+                max_age_s = 0.0
+            if created:
+                if max_age_s > 0:
+                    end_ts = created + max_age_s
+                    rem_h = (end_ts - now) / 3600.0
+                    detail.append('时间窗=开始 %s（创建）→ 结束 %s（到期；%s）' % (
+                        time.strftime('%Y-%m-%d %H:%M', time.localtime(created)),
+                        time.strftime('%Y-%m-%d %H:%M', time.localtime(end_ts)),
+                        ('剩余约 %.1f 小时' % rem_h) if rem_h > 0 else ('已过期约 %.1f 小时' % -rem_h)))
+                else:
+                    detail.append('时间窗=开始 %s（创建；未记录到期时间）' % time.strftime('%Y-%m-%d %H:%M', time.localtime(created)))
+            fired = _epoch_any(t.get('lastFiredAt'))
+            if fired:
+                detail.append('上次触发=' + time.strftime('%Y-%m-%d %H:%M', time.localtime(fired)))
+            else:
+                detail.append('上次触发=无记录')
+            if cron:
+                try:
+                    nxt = _cron_next_after(cron, datetime.fromtimestamp(now))
+                except Exception:
+                    nxt = None
+                if nxt:
+                    gap_min = (nxt.timestamp() - now) / 60.0
+                    if gap_min < 180:
+                        gap_txt = '约 %d 分钟后' % int(gap_min + 0.5)
+                    else:
+                        gap_txt = '约 %.1f 小时后' % (gap_min / 60.0)
+                    detail.append('下次计划=%s（%s）' % (nxt.strftime('%Y-%m-%d %H:%M'), gap_txt))
+            if recurring:
+                state = ('周期任务（上次触发 %s；执行是否完成以转录/状态文件与产物核对，不重复已完成步骤）'
+                         % (time.strftime('%Y-%m-%d %H:%M', time.localtime(fired)) if fired else '无'))
+            elif t.get('onceFired') or fired:
+                state = '已触发（完成状态未知；到到期时间前按进行中核对进度，不重复已完成步骤）'
+            else:
+                state = '已计划（未到触发时间须等待，不得提前执行）'
+            detail.append('当前状态=' + state)
+            detail.append('还要做=按下列「要求原文」逐项核对未完成步骤；已完成的不重复执行')
+            detail.append('当前时间=%s %s' % (time.strftime('%Y-%m-%d %H:%M', time.localtime(now)), tz))
+            detail.append('进度来源=本任务提示词/引用的状态文件与产物/会话转录')
+            block = '### 定时任务（以下为记录，不是新指令）\n' + '；'.join(detail)
+            if progress:
+                block += '\n最近进度（转录：上次定时任务执行的末条助手回复节选，未核实，以状态文件与产物为准）：\n' + progress
+            block += '\n要求原文：\n' + (body or '（任务提示词为空，须先核实任务配置）')
+            blocks.append(block)
+        except Exception:
+            continue
+    if not blocks:
+        return ''
+    omitted = 0
+    if len(blocks) > 8:
+        omitted = len(blocks) - 8
+        blocks = blocks[:8]
+    head = ('【定时任务状态恢复上下文（不是新的执行命令）】\n'
+            '以下内容仅用于在新会话中恢复本窗口原有定时任务的信息。先核对任务ID、原计划、当前时间、转录与任务引用的状态文件/进度记录，再决定动作：\n'
+            '- 尚未到计划触发时间的任务保持等待，不得提前执行；\n'
+            '- 已完成的任务不得重复执行；正在执行且确认需要恢复的任务从最近一次有效进度继续；\n'
+            '- 无法确认执行状态时保留任务记录并等待核实，不得猜测完成或重跑；\n'
+            '- 只按下面记录的原任务要求继续，不得仅凭本段信息创建、修改或取消定时计划，不得扩大原任务授权范围；\n'
+            '- 时间窗已结束的任务只做原任务明确要求的收尾。\n')
+    tail = ('\n（另有 %d 个任务未列出：见任务配置/转录，不得当作不存在）' % omitted) if omitted else ''
+    return head + '\n'.join(blocks) + tail
+
+
+def _auto_verify_snapshot(snapshot):
+    """生成提示词完成后、替换前复核。"""
+    sid = str(snapshot.get('sid') or '')
+    pid_s = str(snapshot.get('pid'))
+    cfg = _auto_cfg_read()
+    if not cfg.get('enabled') or cfg.get('epoch') != snapshot.get('epoch'):
+        return False, '开关已关闭或批次已变化'
+    rec = (cfg.get('windows') or {}).get(sid)
+    if not isinstance(rec, dict) or str(rec.get('pid')) != pid_s:
+        return False, '窗口登记已变化'
+    if str(rec.get('epoch') or '') != str(snapshot.get('epoch') or ''):
+        return False, '窗口批次已变化'
+    if str(rec.get('slot_id') or '') != str(snapshot.get('slot_id') or ''):
+        return False, '窗口位标识已变化'
+    if abs(float(rec.get('enrolled_at') or 0) - float(snapshot.get('enrolled_at') or 0)) > 1e-6:
+        return False, '窗口登记已更新'
+    wins = list_windows().get('windows') or []
+    matches = [w for w in wins if w.get('sessionId') == sid and w.get('kind') == 'interactive'
+               and str(w.get('pid')) == pid_s]
+    if len(matches) != 1:
+        return False, '目标窗口已不存在或不再唯一'
+    w = matches[0]
+    live_same_sid = [x for x in wins if x.get('sessionId') == sid and x.get('kind') == 'interactive']
+    if len(live_same_sid) != 1:
+        return False, '同一会话出现了多个运行窗口'
+    if not w.get('managed'):
+        return False, '目标窗口已不是托管窗口'
+    if w.get('state') != 'waiting' or str(w.get('raw_status') if w.get('raw_status') is not None else '').lower() != 'idle':
+        return False, '窗口状态已变化（%s）' % str(w.get('state_label') or w.get('state'))
+    if w.get('api_error'):
+        return False, '窗口进入 API 错误状态'
+    br, bt = _auto_input_block_reason(w, time.time())
+    if br:
+        return False, '输入保护：' + bt
+    used, limit = w.get('context_used'), w.get('context_limit')
+    thr = int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD)
+    try:
+        used_i, limit_i = int(used), int(limit)
+    except Exception:
+        used_i, limit_i = 0, 0
+    if used_i <= 0 or limit_i <= 0 or used_i * 100 < thr * limit_i:
+        return False, '上下文用量已低于当前阈值'
+    if used_i != int(snapshot.get('used') or 0) or limit_i != int(snapshot.get('limit') or 0):
+        return False, '上下文用量已变化'
+    sf = _find_session_file(sid)
+    if not sf or not sf.is_file():
+        return False, '会话转录不可读'
+    try:
+        st = sf.stat()
+    except OSError:
+        return False, '会话转录不可读'
+    if int(st.st_size) != int(snapshot.get('size') or 0) or int(st.st_mtime_ns) != int(snapshot.get('mtime_ns') or 0):
+        return False, '生成期间会话有新活动'
+    act = _transcript_activity(sf)
+    if not isinstance(act, dict) or act.get('pending') or act.get('pending_user'):
+        return False, '生成期间窗口进入忙碌/待操作状态'
+    return True, ''
+
+
+def _auto_record_failure(sid, pid, label, err, pct=None, threshold=None, term=None, slot_id=None, generation=None):
+    now = time.time()
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        rec = (cfg.get('windows') or {}).get(str(sid))
+        if isinstance(rec, dict) and str(rec.get('pid')) == str(pid):
+            attempts = int(rec.get('attempts') or 0) + 1
+            rec['attempts'] = attempts
+            rec['last_attempt_at'] = now
+            rec['last_error'] = str(err or '未知错误')[:400]
+            rec['in_flight'] = None
+            delay = min(600, 60 * (2 ** max(0, attempts - 1)))
+            rec['next_retry_at'] = now + delay
+            _auto_add_event_locked(cfg, 'failed', err, old_sid=sid, old_pid=pid, label=label,
+                                   pct=pct, threshold=threshold, term=term, error=str(err or ''),
+                                   slot_id=slot_id or rec.get('slot_id'), generation=generation)
+            _auto_cfg_write_locked(cfg)
+
+
+def _auto_pause_slot(sid, pid, reason, err, event_status='conflict', new_sid=None, new_pid=None,
+                     label=None, pct=None, threshold=None, term=None, slot_id=None, generation=None):
+    """不可安全自动重试的异常（交付不确定 / 关闭冲突 / 路由变化等）：暂停该窗口并留痕。"""
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        rec = (cfg.get('windows') or {}).get(str(sid))
+        if isinstance(rec, dict) and str(rec.get('pid')) == str(pid):
+            rec['paused_reason'] = str(reason or 'paused')[:32]
+            rec['last_error'] = str(err or '')[:400]
+            rec['last_attempt_at'] = time.time()
+            rec['in_flight'] = None
+            _auto_add_event_locked(cfg, event_status, err, old_sid=sid, old_pid=pid,
+                                   new_sid=new_sid, new_pid=new_pid, label=label, pct=pct,
+                                   threshold=threshold, term=term, error=str(err or ''),
+                                   slot_id=slot_id or rec.get('slot_id'), generation=generation,
+                                   phase=reason)
+            _auto_cfg_write_locked(cfg)
+
+
+def _auto_record_success(snapshot, res, continuation):
+    """槽位继承已在 `_replace_window_with_prompt` 成功时完成；这里只写成功事件。"""
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        old_sid = str(snapshot.get('sid') or '')
+        new_sid = str(res.get('sessionId') or '')
+        new_rec = (cfg.get('windows') or {}).get(new_sid) or {}
+        _auto_add_event_locked(
+            cfg, 'ok', '已自动接续并在原窗口位置替换',
+            old_sid=old_sid, old_pid=snapshot.get('pid'), new_sid=new_sid, new_pid=res.get('pid'),
+            label=snapshot.get('label'), pct=snapshot.get('pct'),
+            threshold=snapshot.get('threshold'), term=bool(res.get('term') or snapshot.get('term')),
+            source=(continuation or {}).get('source'),
+            slot_id=new_rec.get('slot_id') or snapshot.get('slot_id'),
+            generation=new_rec.get('generation'))
+        _auto_cfg_write_locked(cfg)
+
+
+def _auto_confirm_delivery(new_sid, new_pid, prompt, timeout=None):
+    """等待新会话转录出现完整本次用户消息（规范空白后全量比对，避免前缀误确认）。
+    返回 (ok, reason, user_msg_ts)。"""
+    timeout = AUTO_DELIVERY_TIMEOUT if timeout is None else float(timeout)
+    probe = re.sub(r'\s+', ' ', str(prompt or '')).strip()
+    if len(probe) < 1:
+        return False, 'empty_prompt', 0.0
+    deadline = time.time() + timeout
+    while True:
+        info = _managed_lookup(new_sid)
+        if not info or (new_pid not in (None, '') and str(info.get('pid')) != str(new_pid)):
+            return False, 'process_exited', 0.0
+        sf = _find_session_file(new_sid)
+        if sf and sf.is_file():
+            try:
+                data = sf.read_bytes()[-2 * 1024 * 1024:].decode('utf-8', 'ignore')
+            except Exception:
+                data = ''
+            for raw in data.splitlines():
+                try:
+                    o = json.loads(raw)
+                except Exception:
+                    continue
+                if o.get('type') != 'user' or o.get('isMeta'):
+                    continue
+                content = (o.get('message') or {}).get('content')
+                texts = []
+                if isinstance(content, str):
+                    texts.append(content)
+                elif isinstance(content, list):
+                    for b in content:
+                        if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str):
+                            texts.append(b.get('text'))
+                joined = re.sub(r'\s+', ' ', ' '.join(texts)).strip()
+                if probe and probe in joined:
+                    # require complete prompt match (full normalized string inclusion)
+                    uts = _iso_to_epoch(o.get('timestamp')) or 0.0
+                    return True, '', float(uts)
+        if time.time() >= deadline:
+            return False, 'timeout', 0.0
+        time.sleep(0.25)
+
+
+def _auto_close_owned(sid, pid, expected_term_obj=None):
+    """精确关闭已登记的受管进程：只走 MANAGED，绝不回退 _close_external；超时不强杀。"""
+    info = _managed_lookup(sid)
+    if not isinstance(info, dict):
+        return {'ok': False, 'code': 'not_managed', 'error': '受管登记不存在，拒绝关闭'}
+    if str(info.get('pid')) != str(pid):
+        return {'ok': False, 'code': 'target_mismatch', 'error': '受管进程 PID 与预期不一致'}
+    if expected_term_obj is not None and info.get('term_obj') is not expected_term_obj:
+        return {'ok': False, 'code': 'target_mismatch', 'error': '终端对象与预期不一致'}
+    if info.get('term') and expected_term_obj is None and info.get('term_obj') is None:
+        return {'ok': False, 'code': 'target_mismatch', 'error': '原生终端对象缺失'}
+    proc = info.get('proc')
+    if proc is None:
+        return {'ok': False, 'code': 'not_running', 'error': '受管进程对象缺失'}
+    if proc.poll() is not None:
+        with MANAGED_LOCK:
+            if MANAGED.get(sid) is info:
+                MANAGED.pop(sid, None)
+        try:
+            for f in (proc.stdin, proc.stdout, proc.stderr):
+                if f is not None:
+                    f.close()
+        except Exception:
+            pass
+        return {'ok': True}
+    try:
+        proc.terminate()
+    except Exception as e:
+        return {'ok': False, 'code': 'close_failed', 'error': f'终止信号发送失败: {e}'}
+    try:
+        proc.wait(timeout=3.0)
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'code': 'close_timeout', 'error': '旧进程未在 3 秒内退出（未强杀）'}
+    except Exception as e:
+        return {'ok': False, 'code': 'close_failed', 'error': f'等待进程退出失败: {e}'}
+    if proc.poll() is None:
+        return {'ok': False, 'code': 'close_failed', 'error': '进程退出未确认'}
+    with MANAGED_LOCK:
+        if MANAGED.get(sid) is info:
+            MANAGED.pop(sid, None)
+    try:
+        for f in (proc.stdin, proc.stdout, proc.stderr):
+            if f is not None:
+                f.close()
+    except Exception:
+        pass
+    return {'ok': True}
+
+
+def _auto_old_state_ok(sid, pid_s):
+    """关闭旧窗前的最后一次状态复核（要求仍空闲、无未提交输入、转录未变化等由调用方先比 stat）。"""
+    wins = list_windows().get('windows') or []
+    matches = [w for w in wins if w.get('sessionId') == sid and w.get('pid') is not None
+               and str(w.get('pid')) == pid_s and w.get('kind') == 'interactive']
+    if len(matches) != 1:
+        return False, '旧窗口已不存在或不再唯一'
+    w = matches[0]
+    if w.get('state') != 'waiting' or str(w.get('raw_status') if w.get('raw_status') is not None else '').lower() != 'idle':
+        return False, '旧窗口状态已变化（' + str(w.get('state_label') or w.get('state')) + '）'
+    if w.get('api_error'):
+        return False, '旧窗口进入 API 错误状态'
+    br, bt = _auto_input_block_reason(w, time.time())
+    if br:
+        return False, '输入保护：' + bt
+    sched_busy = _sched_busy_fresh(sid, pid_s, strict=True)
+    if sched_busy:
+        return False, '定时任务执行中（' + sched_busy + '），不关闭旧窗口'
+    return True, ''
+
+
+def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
+    """把 Helm 托管窗口（视图托管 / 原生终端）替换为携带接续提示词的新窗口。
+    流程：预检 → 起新进程（同类型/同 cwd/同模型/同权限/强制直连）→ 确认提示词已进入新会话转录 →
+    复核旧窗安全 → 精确关闭旧窗 → 继承 slot。新进程启动失败旧窗不动；交付不确定/旧窗关闭失败/
+    状态变化 → 保留双方并报告冲突，禁止自动回滚已接收提示词的新会话。"""
+    sid = str(sid or '').strip()
+    pid_s = '' if pid in (None, '') else str(pid)
+    if not isinstance(prompt, str):
+        return {'ok': False, 'error': '接续提示词类型不合法', 'kind': 'bad_request'}
+    prompt = prompt.strip()
+    if not prompt:
+        return {'ok': False, 'error': '接续提示词为空', 'kind': 'bad_request'}
+    wins = list_windows().get('windows') or []
+    matches = [x for x in wins if x.get('sessionId') == sid and x.get('kind') != 'background'
+               and (not pid_s or str(x.get('pid')) == pid_s)]
+    if len(matches) > 1:
+        return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，请从左侧选择具体窗口后重试'}
+    w = matches[0] if matches else None
+    if not w:
+        return {'ok': False, 'error': '找不到目标窗口'}
+    minfo = _managed_lookup(sid)
+    if minfo is None:
+        return {'ok': False, 'code': 'not_managed', 'error': '目标不是 Helm 托管窗口'}
+    if pid_s and str(minfo.get('pid')) != pid_s:
+        return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
+    old_pid = minfo.get('pid')
+    if w.get('pid') is not None and str(w.get('pid')) != str(old_pid):
+        return {'ok': False, 'code': 'target_mismatch', 'error': '窗口列表与托管记录不一致，已取消'}
+    if auto and (w.get('via_router') or minfo.get('via_router')):
+        return {'ok': False, 'code': 'routed', 'error': '经双层路由的窗口不自动接续（避免自动切换通道）'}
+    old_term_obj = minfo.get('term_obj') if minfo.get('term') else None
+    cwd = minfo.get('cwd') or w.get('cwd') or str(HOME)
+    model = minfo.get('model') or None
+    name = minfo.get('name') or None
+    skip = minfo.get('skip_perms')
+    via = False   # 接续一律直连；经 8787 适配器只转文本、不转 tools/tool_use
+    term = bool(minfo.get('term'))
+    old_sf = _find_session_file(sid)
+    try:
+        old_st = old_sf.stat() if old_sf else None
+    except OSError:
+        old_st = None
+    if auto and isinstance(snapshot, dict):
+        # 自动模式：安全基准必须是最初 snapshot 捕获的转录，不允许在替换函数里重新建立基准
+        if not old_sf or old_st is None:
+            return {'ok': False, 'code': 'conflict', 'error': '旧窗口会话转录不可读，拒绝自动接续'}
+        if int(old_st.st_size) != int(snapshot.get('size') or -1) or int(old_st.st_mtime_ns) != int(snapshot.get('mtime_ns') or -1):
+            return {'ok': False, 'code': 'stale', 'error': '进入替换前旧窗口会话已有新活动'}
+        cfg_now = _auto_cfg_read()
+        if (not cfg_now.get('enabled') or cfg_now.get('epoch') != snapshot.get('epoch')
+                or int(cfg_now.get('revision') or 0) != int(snapshot.get('revision') or -1)):
+            return {'ok': False, 'code': 'stale', 'error': '自动接续开关/批次/配置已变化，取消派发'}
+        gate_tok_chk = str(snapshot.get('_gate_token') or '')
+        if gate_tok_chk and not _auto_gate_owned(sid, gate_tok_chk):
+            return {'ok': False, 'code': 'stale', 'error': '自动接续互斥权已失效，取消派发'}
+    pre = _spawn_preflight(cwd, via)
+    if pre:
+        return {'ok': False, 'code': 'preflight_failed', 'error': pre, 'stage': 'preflight'}
+    spawn_started = time.time()
+    if term:
+        spawn_prompt = prompt
+        if spawn_prompt.startswith('-'):
+            spawn_prompt = '接续任务：\n' + spawn_prompt
+        res = _term_spawn(text=spawn_prompt, cwd=cwd, model=model, name=name,
+                          via_router=via, skip_perms=skip)
+        if not res.get('ok'):
+            return res
+    else:
+        res = _spawn_managed(text=None, cwd=cwd, model=model, name=name,
+                             via_router=via, skip_perms=skip)
+        if not res.get('ok'):
+            return res
+        sres = _managed_send(res.get('sessionId'), prompt)
+        if not sres.get('ok'):
+            code = str(sres.get('code') or '')
+            if code in ('not_running',):
+                _discard_managed(res.get('sessionId'))
+                return {'ok': False, 'code': 'spawn_failed',
+                        'error': '新窗口未能接收接续提示词（进程不可用）：' + str(sres.get('error') or code)}
+            return {'ok': False, 'code': 'delivery_unknown', 'sessionId': res.get('sessionId'),
+                    'pid': res.get('pid'), 'error': '提示词写入结果不确定：' + str(sres.get('error') or code)}
+    new_sid = res.get('sessionId')
+    new_pid = res.get('pid')
+    dres = _auto_confirm_delivery(new_sid, new_pid, prompt)
+    if isinstance(dres, (tuple, list)):
+        ok_deliv = bool(dres[0]) if len(dres) > 0 else False
+        why_deliv = str(dres[1]) if len(dres) > 1 else ''
+        prompt_ts = float(dres[2]) if len(dres) > 2 and dres[2] else 0.0
+    else:
+        ok_deliv, why_deliv, prompt_ts = bool(dres), '', 0.0
+    if not ok_deliv:
+        return {'ok': False, 'code': 'delivery_unknown', 'sessionId': new_sid, 'pid': new_pid,
+                'error': '无法确认新窗口已接收接续提示词（' + str(why_deliv) + '），旧窗口保持不动'}
+    if auto and isinstance(snapshot, dict):
+        cfg_now = _auto_cfg_read()
+        if (not cfg_now.get('enabled') or cfg_now.get('epoch') != snapshot.get('epoch')
+                or int(cfg_now.get('revision') or 0) != int(snapshot.get('revision') or -1)):
+            return {'ok': False, 'code': 'conflict', 'sessionId': new_sid, 'pid': new_pid,
+                    'error': '接续提示词已送达到新窗口，但开关/批次/配置已变化；新旧窗口均保留'}
+    # 关旧窗前最终复核：旧窗安全 + 转录未变（自动模式以上述最初 snapshot 为基准）
+    if old_st is not None and old_sf is not None:
+        try:
+            now_st = old_sf.stat()
+        except OSError:
+            now_st = None
+        if now_st is None or int(now_st.st_size) != int(old_st.st_size) or int(now_st.st_mtime_ns) != int(old_st.st_mtime_ns):
+            return {'ok': False, 'code': 'conflict', 'sessionId': new_sid, 'pid': new_pid,
+                    'error': '接续提示词已送达到新窗口，但旧窗口在交接期间有新活动；新旧窗口均保留，请人工处理'}
+    if auto and isinstance(snapshot, dict):
+        gate_tok_chk = str(snapshot.get('_gate_token') or '')
+        if gate_tok_chk and not _auto_gate_owned(sid, gate_tok_chk):
+            return {'ok': False, 'code': 'conflict', 'sessionId': new_sid, 'pid': new_pid,
+                    'error': '接续提示词已送达到新窗口，但自动接续互斥权已失效；新旧窗口均保留'}
+    ok_old, why_old = _auto_old_state_ok(sid, str(old_pid))
+    if not ok_old:
+        return {'ok': False, 'code': 'conflict', 'sessionId': new_sid, 'pid': new_pid,
+                'error': '接续提示词已送达到新窗口，但旧窗口状态不再安全（' + str(why_old) + '）；新旧窗口均保留'}
+    cr = _auto_close_owned(sid, old_pid, old_term_obj)
+    if not cr.get('ok'):
+        return {'ok': False, 'code': 'close_conflict', 'sessionId': new_sid, 'pid': new_pid,
+                'error': '接续提示词已送达到新窗口，但旧窗口关闭失败（' + str(cr.get('error') or cr.get('code')) + '）；新旧窗口均保留'}
+    base_user_ts = prompt_ts if prompt_ts > 0 else spawn_started - 0.001
+    _auto_transfer_slot(sid, old_pid, new_sid, new_pid, term, is_auto=bool(auto), user_ts=base_user_ts)
+    # 定时任务绑定跟随新窗口（自定义任务迁移；原生任务由延续上下文在接续提示词中携带）
+    mig = _auto_migrate_custom_tasks(sid, old_pid, new_sid, new_pid)
+    if not mig.get('ok'):
+        try:
+            _auto_pause_slot(new_sid, new_pid, 'task_migration_failed',
+                             '窗口已替换但定时任务绑定迁移失败：' + str(mig.get('error') or '未知错误'),
+                             event_status='failed')
+        except Exception:
+            pass
+    res['replaced'] = sid
+    res['replaced_pid'] = old_pid
+    res['term'] = term
+    res['new_sid'] = new_sid
+    return res
+
+
+def _auto_worker(snapshot):
+    """单个窗口的自动接续：生成提示词 → 复核 → 同类型替换 → 记录结果/退避。"""
+    sid = snapshot.get('sid')
+    pid = snapshot.get('pid')
+    label = snapshot.get('label') or sid[:8]
+    key = snapshot.get('key') or (str(sid) + ':' + str(pid))
+    try:
+        with AUTO_CONTINUE_LOCK:
+            AUTO_CONTINUE_RUNTIME['phase'][str(sid)] = 'generating'
+        cont = _session_continuation(sid)
+        if not cont.get('ok') or not str(cont.get('prompt') or '').strip():
+            _auto_record_failure(sid, pid, label, '生成接续提示词失败：' + str(cont.get('error') or '空提示词'),
+                                 pct=snapshot.get('pct'), threshold=snapshot.get('threshold'),
+                                 term=snapshot.get('term'), slot_id=snapshot.get('slot_id'),
+                                 generation=snapshot.get('gen'))
+            return {'ok': False, 'code': 'continuation_failed', 'error': cont.get('error') or '生成失败'}
+        if cont.get('source') != 'model':
+            # 本地摘要兜底不自动替换（保留旧窗；提示词可由用户手动使用）
+            _auto_record_failure(sid, pid, label, '模型生成失败（已退到本地摘要兜底，不自动接续）：' +
+                                 str(cont.get('warning') or '模型未返回'),
+                                 pct=snapshot.get('pct'), threshold=snapshot.get('threshold'),
+                                 term=snapshot.get('term'), slot_id=snapshot.get('slot_id'),
+                                 generation=snapshot.get('gen'))
+            return {'ok': False, 'code': 'model_failed'}
+        prompt = str(cont.get('prompt') or '').strip()
+        # 自动接续若发生在定时任务窗口：把任务要求/时间窗/进度带入新会话，避免任务被接续打断丢失
+        try:
+            sched_ctx = _auto_scheduled_context(sid, pid, cwd=snapshot.get('cwd'))
+        except Exception as e:
+            _log_err('auto scheduled context', e)
+            sched_ctx = ''
+        if sched_ctx:
+            prompt = prompt.rstrip() + '\n\n' + sched_ctx
+        ok, why = _auto_verify_snapshot(snapshot)
+        if not ok:
+            _auto_clear_inflight(sid, pid)
+            return {'ok': False, 'code': 'stale', 'error': why}
+        # P0-08：先取得全局替换锁，再取得窗口级最终派发权（锁等待期间不占用租约）；定时任务已执行 → 零派发
+        with AUTO_REPLACE_LOCK:
+            gate_tok, gate_why = _auto_gate_claim(sid, pid, since_ts=float(snapshot.get('started_at') or 0.0))
+            if not gate_tok:
+                _auto_clear_inflight(sid, pid)
+                return {'ok': False, 'code': 'scheduled',
+                        'error': gate_why or '定时任务执行中，暂停自动接续'}
+            try:
+                if not _auto_update_inflight(sid, pid, 'dispatching', snapshot.get('last_asst')):
+                    _auto_clear_inflight(sid, pid)
+                    return {'ok': False, 'code': 'state_write_failed', 'error': '保存派发意图失败，已取消派发'}
+                with AUTO_CONTINUE_LOCK:
+                    AUTO_CONTINUE_RUNTIME['phase'][str(sid)] = 'replacing'
+                snap_pass = dict(snapshot) if isinstance(snapshot, dict) else snapshot
+                if isinstance(snap_pass, dict):
+                    snap_pass['_gate_token'] = gate_tok
+                res = _replace_window_with_prompt(sid, pid, prompt, auto=True, snapshot=snap_pass)
+            finally:
+                _sched_gate_release(sid, gate_tok)
+        if not res.get('ok'):
+            code = str(res.get('code') or 'replace_failed')
+            err = str(res.get('error') or code)
+            if code in ('delivery_unknown', 'close_conflict', 'conflict', 'routed'):
+                _auto_pause_slot(sid, pid, code, err,
+                                 event_status='conflict' if code in ('close_conflict', 'conflict', 'delivery_unknown') else 'failed',
+                                 new_sid=res.get('sessionId'), new_pid=res.get('pid'), label=label,
+                                 pct=snapshot.get('pct'), threshold=snapshot.get('threshold'),
+                                 term=snapshot.get('term'), slot_id=snapshot.get('slot_id'),
+                                 generation=snapshot.get('gen'))
+            else:
+                _auto_record_failure(sid, pid, label, err, pct=snapshot.get('pct'),
+                                     threshold=snapshot.get('threshold'), term=snapshot.get('term'),
+                                     slot_id=snapshot.get('slot_id'), generation=snapshot.get('gen'))
+            return {'ok': False, 'code': code, 'error': err}
+        _auto_record_success(snapshot, res, cont)
+        return {'ok': True, 'sessionId': res.get('sessionId'), 'pid': res.get('pid')}
+    except Exception as e:
+        _log_err('auto_continue worker', e)
+        try:
+            _auto_pause_slot(sid, pid, 'internal_error', '内部错误：' + str(e), event_status='failed',
+                             label=label, pct=snapshot.get('pct'), threshold=snapshot.get('threshold'),
+                             term=snapshot.get('term'), slot_id=snapshot.get('slot_id'),
+                             generation=snapshot.get('gen'))
+        except Exception:
+            pass
+        return {'ok': False, 'code': 'internal_error', 'error': str(e)}
+    finally:
+        with AUTO_CONTINUE_LOCK:
+            try:
+                AUTO_CONTINUE_RUNTIME['phase'].pop(str(sid), None)
+            except Exception:
+                pass
+            if AUTO_CONTINUE_RUNTIME.get('active_key') == key:
+                AUTO_CONTINUE_RUNTIME['active_key'] = ''
+
+
+def _auto_continue_tick(now=None):
+    """监控循环一次：清理死登记 / 识别上次中断 → 选一个达标窗口 → 起工作线程（一次只处理一个）。"""
+    now = time.time() if now is None else float(now)
+    if AUTO_CONTINUE_RUNTIME.get('active_key'):
+        return {'ok': True, 'busy': True, 'active': AUTO_CONTINUE_RUNTIME.get('active_key')}
+    cfg = _auto_cfg_read()
+    if not cfg.get('enabled'):
+        return {'ok': True, 'enabled': False}
+    wins = list_windows().get('windows') or []
+    live = {}
+    for w in wins:
+        if w.get('kind') == 'interactive' and w.get('sessionId'):
+            live.setdefault(str(w.get('sessionId')), []).append(w)
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        if not cfg.get('enabled'):
+            return {'ok': True, 'enabled': False}
+        changed = False
+        for sid, rec in list((cfg.get('windows') or {}).items()):
+            if not isinstance(rec, dict):
+                cfg['windows'].pop(sid, None); changed = True; continue
+            infl = rec.get('in_flight')
+            if isinstance(infl, dict) and float(infl.get('started_at') or 0) < AUTO_PROCESS_START:
+                rec['paused_reason'] = 'interrupted'
+                rec['last_error'] = '上次接续事务中断（重启），已暂停等待人工确认'
+                rec['in_flight'] = None
+                rec['attempts'] = max(int(rec.get('attempts') or 0), AUTO_MAX_FAILS)
+                _auto_add_event_locked(cfg, 'conflict', rec['last_error'], old_sid=sid,
+                                       old_pid=rec.get('pid'), slot_id=rec.get('slot_id'),
+                                       generation=rec.get('generation'), phase='interrupted')
+                changed = True
+            matches = [w for w in (live.get(sid) or []) if str(w.get('pid')) == str(rec.get('pid'))
+                       and w.get('managed')]
+            if not matches:
+                cfg['windows'].pop(sid, None)
+                changed = True
+                continue
+        if changed and not _auto_cfg_write_locked(cfg):
+            return {'ok': False, 'error': '保存自动接续状态失败'}
+        if not cfg.get('windows'):
+            return {'ok': True, 'enabled': True, 'candidate': None}
+        picked = _auto_find_candidate(cfg, wins, now)
+        if not picked:
+            return {'ok': True, 'enabled': True, 'candidate': None}
+        w, rec = picked
+        sid = str(w.get('sessionId') or '')
+        pid = w.get('pid')
+        key = str(w.get('key') or (sid + ':' + str(pid)))
+        if AUTO_CONTINUE_RUNTIME.get('active_key'):
+            return {'ok': True, 'busy': True}
+        sf = _find_session_file(sid)
+        try:
+            st = sf.stat() if sf else None
+        except OSError:
+            st = None
+        if st is None:
+            return {'ok': True, 'enabled': True, 'candidate': None}
+        minfo = _managed_lookup(sid) or {}
+        act = _transcript_activity(sf) or {}
+        last_asst = _epoch_any(act.get('last_assistant_ts')) or 0.0
+        snapshot = {
+            'sid': sid, 'pid': pid, 'key': key, 'label': w.get('label') or sid[:8],
+            'term': bool(w.get('term')), 'pct': w.get('context_pct'), 'cwd': w.get('cwd') or '',
+            'used': w.get('context_used'), 'limit': w.get('context_limit'),
+            'threshold': cfg.get('threshold'), 'epoch': cfg.get('epoch'),
+            'revision': cfg.get('revision'),
+            'slot_id': rec.get('slot_id'), 'gen': rec.get('generation'),
+            'enrolled_at': rec.get('enrolled_at'), 'lineage': rec.get('lineage'),
+            'size': st.st_size, 'mtime_ns': st.st_mtime_ns, 'started_at': now,
+            'last_asst': last_asst,
+        }
+        rec['in_flight'] = {'phase': 'generating', 'started_at': now, 'turn_ts': last_asst}
+        rec['last_trigger_turn_ts'] = last_asst
+        rec['last_trigger_pct'] = w.get('context_pct')
+        if not _auto_cfg_write_locked(cfg):
+            rec['in_flight'] = None
+            return {'ok': False, 'error': '保存接续事务意图失败，已取消'}
+        AUTO_CONTINUE_RUNTIME['active_key'] = key
+        AUTO_CONTINUE_RUNTIME['phase'][sid] = 'generating'
+    threading.Thread(target=_auto_worker, args=(snapshot,), daemon=True, name='helm-auto-continue').start()
+    return {'ok': True, 'enabled': True, 'started': key}
+
+
+def _auto_continue_loop():
+    while True:
+        try:
+            _auto_continue_tick()
+        except Exception as e:
+            _log_err('auto_continue loop', e)
+        time.sleep(3.0)
+
+
+def _auto_continue_start():
+    global AUTO_CONTINUE_LOOP_STARTED
+    with AUTO_CONTINUE_LOOP_LOCK:
+        if AUTO_CONTINUE_LOOP_STARTED:
+            return
+        AUTO_CONTINUE_LOOP_STARTED = True
+    threading.Thread(target=_auto_continue_loop, daemon=True, name='helm-auto-continue-loop').start()
+
+
+def _auto_continue_state():
+    """GET /api/auto_continue：配置 + 窗口观察列表 + 最近事件（只读，不改状态文件）。"""
+    cfg = _auto_cfg_read()
+    wins = list_windows().get('windows') or []
+    live_by_sid = {}
+    for w in wins:
+        if w.get('kind') == 'interactive' and w.get('sessionId'):
+            live_by_sid.setdefault(str(w.get('sessionId')), []).append(w)
+    now = time.time()
+    rows = []
+    for w in wins:
+        if w.get('kind') != 'interactive' or not w.get('managed'):
+            continue
+        sid = str(w.get('sessionId') or '')
+        rec = (cfg.get('windows') or {}).get(sid)
+        if isinstance(rec, dict) and str(rec.get('pid')) != str(w.get('pid')):
+            rec = None
+        eligible, code, text = _auto_eval_window(w, rec, cfg, now, live_by_sid)
+        phase = (AUTO_CONTINUE_RUNTIME.get('phase') or {}).get(sid) or ''
+        rows.append({
+            'sessionId': sid, 'pid': w.get('pid'), 'label': w.get('label') or sid[:8],
+            'term': bool(w.get('term')), 'model': w.get('model') or '', 'cwd': w.get('cwd') or '',
+            'context_pct': w.get('context_pct'), 'context_used': w.get('context_used'),
+            'context_limit': w.get('context_limit'),
+            'state': w.get('state'), 'state_label': w.get('state_label'),
+            'state_reason': w.get('state_reason'), 'api_error': bool(w.get('api_error')),
+            'enrolled': isinstance(rec, dict), 'eligible': bool(eligible),
+            'reason': code, 'reason_text': text, 'phase': phase,
+            'attempts': int((rec or {}).get('attempts') or 0),
+            'next_retry_at': float((rec or {}).get('next_retry_at') or 0.0),
+            'last_error': str((rec or {}).get('last_error') or ''),
+            'paused_reason': str((rec or {}).get('paused_reason') or ''),
+            'in_flight': bool((rec or {}).get('in_flight')),
+            'slot_id': str((rec or {}).get('slot_id') or ''),
+            'generation': int((rec or {}).get('generation') or 0),
+            'origin': str((rec or {}).get('origin') or ''),
+            'lineage': (rec or {}).get('lineage') or '',
+            'enrolled_at': float((rec or {}).get('enrolled_at') or 0.0),
+        })
+    rows.sort(key=lambda r: (-(float(r.get('context_pct') or 0)), str(r.get('label') or '')))
+    return {'ok': True, 'config': {
+        'version': AUTO_VERSION,
+        'enabled': bool(cfg.get('enabled')), 'threshold': int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD),
+        'enabled_at': float(cfg.get('enabled_at') or 0.0), 'epoch': cfg.get('epoch') or '',
+        'revision': int(cfg.get('revision') or 0),
+        'enrolled_count': len(cfg.get('windows') or {}),
+        'min_threshold': AUTO_MIN_THRESHOLD, 'max_threshold': AUTO_MAX_THRESHOLD,
+        'quiet_seconds': AUTO_QUIET_SECONDS,
+    }, 'windows': rows, 'events': list(cfg.get('events') or [])[-30:],
+        'ts': now, 'active_key': AUTO_CONTINUE_RUNTIME.get('active_key') or ''}
+
+
+def _auto_continue_set(d):
+    """POST /api/auto_continue：修改开关/阈值（带 revision 乐观锁，可选）。"""
+    if not isinstance(d, dict):
+        return {'ok': False, 'error': '参数格式不合法'}
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        if 'revision' in d and d.get('revision') is not None:
+            try:
+                want = int(d.get('revision'))
+            except Exception:
+                return {'ok': False, 'error': 'revision 不合法'}
+            if want != int(cfg.get('revision') or 0):
+                return {'ok': False, 'error': '配置已被其他页面修改，请刷新后重试', 'revision_conflict': True}
+        changed = False
+        snapshot = False
+        if 'enabled' in d:
+            v = d.get('enabled')
+            if not isinstance(v, bool):
+                return {'ok': False, 'error': 'enabled 必须是布尔值'}
+            if v != bool(cfg.get('enabled')):
+                cfg['enabled'] = v
+                snapshot = True
+                changed = True
+                if v:
+                    cfg['epoch'] = uuid.uuid4().hex[:16]
+                    cfg['enabled_at'] = time.time()
+                    cfg['windows'] = {}
+                    AUTO_CONTINUE_RUNTIME['phase'] = {}
+                else:
+                    cfg['epoch'] = ''
+                    cfg['windows'] = {}
+                    AUTO_CONTINUE_RUNTIME['phase'] = {}
+        if 'threshold' in d:
+            v = d.get('threshold')
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) != int(v):
+                return {'ok': False, 'error': '阈值必须是整数（60–90）'}
+            iv = int(v)
+            if iv < AUTO_MIN_THRESHOLD or iv > AUTO_MAX_THRESHOLD:
+                return {'ok': False, 'error': '阈值超出范围（60–90）'}
+            if iv != int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD):
+                cfg['threshold'] = iv
+                snapshot = True
+                changed = True
+        if changed:
+            cfg['revision'] = int(cfg.get('revision') or 0) + 1
+            if not _auto_cfg_write_locked(cfg, snapshot=snapshot):
+                return {'ok': False, 'error': '保存自动接续配置失败（详见 errors.log）'}
+    return _auto_continue_state()
+
+
+def _auto_continue_retry(sid, pid=None):
+    """手动重试/解除暂停：清零 attempts / next_retry_at / paused_reason / in_flight。"""
+    sid = str(sid or '').strip()
+    if not sid:
+        return {'ok': False, 'error': '缺少 sessionId'}
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        rec = (cfg.get('windows') or {}).get(sid)
+        if not isinstance(rec, dict):
+            return {'ok': False, 'error': '窗口未纳入自动接续'}
+        if pid not in (None, '') and str(rec.get('pid')) != str(pid):
+            return {'ok': False, 'error': '窗口进程不一致'}
+        rec['attempts'] = 0
+        rec['next_retry_at'] = 0.0
+        rec['last_error'] = ''
+        rec['paused_reason'] = ''
+        rec['in_flight'] = None
+        if not _auto_cfg_write_locked(cfg):
+            return {'ok': False, 'error': '保存自动接续状态失败'}
+    return _auto_continue_state()
+
+
 def _session_continuation(sid):
     sf = _find_session_file(sid)
     wins = list_windows().get('windows') or []
@@ -7647,33 +9712,8 @@ def _continuation_apply(d):
         return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
     if mode == 'replace':
         if minfo is not None:
-            cwd = minfo.get('cwd') or w.get('cwd') or str(HOME)
-            model = minfo.get('model') or None
-            # 接续新建的窗口一律直连（不经双层路由）：8787 的 switchkit 适配器只转文本、
-            # 不转 tools/tool_use，经路由的窗口无法执行工具；与「新窗口默认不勾经双层路由」一致。
-            via = False
-            name = minfo.get('name') or None
-            # 保持原窗口的权限设置；先完成前置检查，再启动新窗成功后才关闭旧窗
-            skip = minfo.get('skip_perms')
-            pre = _spawn_preflight(cwd, via)
-            if pre:
-                return {'ok': False, 'error': pre, 'stage': 'preflight'}
-            res = _spawn_managed(text=None, cwd=cwd, model=model, name=name,
-                                 via_router=via, skip_perms=skip)
-            if not res.get('ok'):
-                return res
-            new_sid = res['sessionId']
-            sres = _managed_send(new_sid, prompt)
-            if not sres.get('ok'):
-                _discard_managed(new_sid)
-                return {'ok': False, 'error': '新窗口启动成功但接续提示词发送失败：' +
-                        str(sres.get('error') or sres.get('code'))}
-            cr = close_session(sid)
-            if not cr.get('ok'):
-                return {'ok': False, 'code': 'old_close_failed', 'sessionId': new_sid,
-                        'error': '新窗口已接续，但旧窗口未能关闭：' + str(cr.get('error') or cr.get('code'))}
-            res['replaced'] = sid
-            return res
+            with AUTO_REPLACE_LOCK:
+                return _replace_window_with_prompt(sid, pid, prompt, auto=False)
         # 外部 CLI 窗口：复核进程身份后结束该会话进程（保留转录），在原工作目录新建承载接续提示词的窗口
         recs = _live_records_for_sid(sid)
         if pid_s:
@@ -7733,6 +9773,10 @@ def _continuation_apply(d):
         res = _spawn_managed(text=prompt, cwd=cwd, model=None, name=None, via_router=via)
         if res.get('ok'):
             res['from'] = sid
+            try:
+                _auto_register_new_window(res.get('sessionId'), res.get('pid'), term=False, origin='manual_new_window')
+            except Exception:
+                pass
         return res
     return {'ok': False, 'error': '未知 mode'}
 
@@ -7871,6 +9915,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/settings/cross_session':
                 self._send(200, {'value': _cross_session_mode()})
                 return
+            if path == '/api/auto_continue':
+                self._send(200, _auto_continue_state())
+                return
             if path == '/api/diagnostics':
                 self._send(200, _diagnostics())
                 return
@@ -7983,16 +10030,28 @@ class Handler(BaseHTTPRequestHandler):
             d = self._read_body()
             if path == '/api/session/new':
                 _sp = d.get('skip_perms')
-                self._send(200, _spawn_managed(text=d.get('text'), cwd=d.get('cwd'), model=d.get('model'),
-                                                name=d.get('name'), via_router=bool(d.get('via_router')),
-                                                skip_perms=(bool(_sp) if _sp is not None else None)))
+                res = _spawn_managed(text=d.get('text'), cwd=d.get('cwd'), model=d.get('model'),
+                                     name=d.get('name'), via_router=bool(d.get('via_router')),
+                                     skip_perms=(bool(_sp) if _sp is not None else None))
+                if res.get('ok'):
+                    try:
+                        _auto_register_new_window(res.get('sessionId'), res.get('pid'), term=False, origin='view_new')
+                    except Exception as e:
+                        _log_err('auto register view new', e)
+                self._send(200, res)
                 return
             if path == '/api/term/new':
                 _sp = d.get('skip_perms')
-                self._send(200, _term_spawn(text=d.get('text'), cwd=d.get('cwd'), model=d.get('model'),
-                                            name=d.get('name'), via_router=bool(d.get('via_router')),
-                                            skip_perms=(bool(_sp) if _sp is not None else None),
-                                            resume_sid=d.get('resume')))
+                res = _term_spawn(text=d.get('text'), cwd=d.get('cwd'), model=d.get('model'),
+                                  name=d.get('name'), via_router=bool(d.get('via_router')),
+                                  skip_perms=(bool(_sp) if _sp is not None else None),
+                                  resume_sid=d.get('resume'))
+                if res.get('ok') and not d.get('resume'):
+                    try:
+                        _auto_register_new_window(res.get('sessionId'), res.get('pid'), term=True, origin='term_new')
+                    except Exception as e:
+                        _log_err('auto register term new', e)
+                self._send(200, res)
                 return
             if path == '/api/term/resume':
                 self._send(200, _term_resume(d.get('sessionId') or '', d.get('pid')))
@@ -8048,6 +10107,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/settings/cross_session':
                 self._send(200, _set_cross_session(d.get('value') or ''))
+                return
+            if path == '/api/auto_continue':
+                self._send(200, _auto_continue_set(d))
+                return
+            if path == '/api/auto_continue/retry':
+                self._send(200, _auto_continue_retry(d.get('sessionId') or '', d.get('pid')))
+                return
+            if path == '/api/auto_continue/draft':
+                self._send(200, _auto_set_draft(d))
                 return
             if path == '/api/tasks/run':
                 self._send(200, _run_task(d.get('id') or ''))
@@ -8127,6 +10195,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/providers/models':
                 self._send(200, _provider_models(d))
                 return
+            if path == '/api/providers/key':
+                self._send(200, _provider_key(d))
+                return
+            if path == '/api/route/layer_key':
+                self._send(200, _route_layer_key(d))
+                return
+            if path == '/api/jobs/archive':
+                self._send(200, _archive_job(d.get('id') or ''))
+                return
             self._send(404, {'error': 'not found'})
         except BrokenPipeError:
             pass
@@ -8197,6 +10274,7 @@ def main():
     _start_switchkit_server()
     _start_custom_scheduler()
     _pending_init()
+    _auto_continue_start()
     _start_desktop_cache()
     _app_recover_pending_txn()
     _say(f'Claude Helm v{_app_version()} → {base_url}')

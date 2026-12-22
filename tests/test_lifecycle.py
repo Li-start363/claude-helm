@@ -168,7 +168,7 @@ class LifecycleTests(unittest.TestCase):
         def save(tasks):
             store[:] = [dict(x) for x in tasks]
 
-        def send(sid, text, pid=None):
+        def send(sid, text, pid=None, **kw):
             calls.append(sid)
             if sid == 'BOOM':
                 raise RuntimeError('simulated send failure')
@@ -196,7 +196,7 @@ class LifecycleTests(unittest.TestCase):
         calls = []
         server._custom_tasks_load = lambda: [dict(x) for x in store]
         server._custom_tasks_save = lambda tasks: None
-        server.send_to_session = lambda sid, text, pid=None: calls.append(sid) or {'ok': True}
+        server.send_to_session = lambda sid, text, pid=None, **kw: calls.append(sid) or {'ok': True}
         try:
             server._custom_scheduler_tick(now)
         finally:

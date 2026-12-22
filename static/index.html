@@ -60,6 +60,7 @@
     </div>
     <div id="route-strip" class="route-strip" title="决策层 / 执行层模型（点击打开路由）"></div>
     <div id="diag-strip" class="diag-strip"></div>
+    <div id="auto-strip" class="auto-strip hidden" title="点击打开自动接续设置"></div>
     <div id="side-windows" class="side-pane">
       <div class="side-newbar"><button id="side-new-win" class="btn-new-win">＋ 新建窗口</button></div>
       <div id="win-list" class="win-list"></div>
@@ -80,6 +81,7 @@
       <button class="tab" data-tab="chat">会话</button>
       <button class="tab" data-tab="route">路由</button>
       <button class="tab" data-tab="tasks">定时</button>
+      <button class="tab" data-tab="auto">自动接续</button>
       <button class="tab" data-tab="mech">机制</button>
       <button class="tab" data-tab="mcp">MCP</button>
       <button class="tab" data-tab="memory">记忆与Skills</button>
@@ -146,6 +148,7 @@
 
     <div id="view-route" class="view hidden"></div>
     <div id="view-tasks" class="view hidden"></div>
+    <div id="view-auto" class="view hidden"></div>
     <div id="view-mech" class="view hidden"></div>
     <div id="view-mcp" class="view hidden"></div>
     <div id="view-memory" class="view hidden"></div>
@@ -197,6 +200,10 @@
       <div class="nw-opt-row">
         <label class="chk" title="不勾选时遇到权限确认将按 CLI 默认权限处理（可能等待确认）"><input type="checkbox" id="nw-skip"> 跳过权限确认（自动执行工具，有风险）</label>
         <label class="chk chk-def" title="勾选后，以后打开「新建窗口」时默认勾选「跳过权限确认」"><input type="checkbox" id="nw-skip-def"> 默认开启</label>
+      </div>
+      <div id="nw-progress" class="nw-progress hidden" role="status" aria-live="polite">
+        <span class="nw-spin" aria-hidden="true"></span>
+        <span id="nw-progress-text">正在启动…</span>
       </div>
       <div class="pf-actions"><button class="btn-primary" id="nw-create">创建窗口</button><button class="btn-ghost" id="nw-cancel">取消</button></div>
     </div>

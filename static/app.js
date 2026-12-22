@@ -21,7 +21,7 @@
     no_beat: { label: '无心跳记录', cls: 'no_beat' },
     missing: { label: '脚本缺失', cls: 'missing' },
   };
-  const TABS = ['overview', 'chat', 'route', 'tasks', 'mech', 'mcp', 'memory', 'contact'];
+  const TABS = ['overview', 'chat', 'route', 'tasks', 'auto', 'mech', 'mcp', 'memory', 'contact'];
 
   const state = {
     side: 'windows', tab: 'overview',
@@ -42,12 +42,15 @@
     memFile: '', memBody: '', ping: {}, routeMsg: '',
     routeMode: 'direct', providers: null, provEditing: null, provMsg: '', injectMsg: '', routerPrefInit: false,
     memMode: 'memory', skillName: '', skillBody: '', memOpt: null, memOptTimer: null, onboard: null, onboardTimer: null, onboardLastPrereqs: [], mcpRefreshing: false, mcpMsg: '',
-    routeModels: { dec: [], exe: [] }, routeModelsLoaded: false, injectBusy: false, openGrp: new Set(), diag: null, skipPerms: null, flash: '',
+    routeModels: { dec: [], exe: [] }, routeModelsLoaded: false, routeKeyCache: {}, routeKeyLoaded: false, routeKeyLoading: false, injectBusy: false, openGrp: new Set(), diag: null, diagSig: '', ovMinute: 0, nwStage: '', skipPerms: null, flash: '',
     ctxMenu: null, contTarget: null, contPrompt: '', contLoading: false, contSource: '', contPref: '', pfModels: [], openWinMenus: new Set(), hiddenJobs: (() => { try { const a = JSON.parse(localStorage.getItem('helm_hidden_jobs_v1') || '[]'); return new Set(Array.isArray(a) ? a.map(String) : []); } catch (e) { return new Set(); } })(), sessSig: '', sessionsPointerDown: false, sessionsDirty: false, winListPointerDown: false, winPendingRender: false, mcpCatalog: null, mcpCatalogLoading: false, mcpCatalogMsg: '', mcpAdding: '', dirPath: '', dirParent: '', dirDirs: [], dirLoading: false, dirErr: '', dirHome: '', dirDesktop: '', dirTarget: '', newCwd: '', nwModels: [], nwModelsTs: 0, nwModelsLoading: false, nwModelsErr: '', nwModelsSeq: 0, nwProviderName: '', nwProviderBase: '',
     userEmoji: (() => { try { return localStorage.getItem('ccview_user_emoji') || '🧑'; } catch (e) { return '🧑'; } })(),
     stopping: false, composerNoteSeq: 0,
     cliVer: null, cliVerLoading: false, cliVerCheckedAt: 0, cliUpdating: false, cliVerMsg: '', cliVerMsgErr: false, cliUpdOut: '',
     appVer: null, appVerLoading: false, appVerCheckedAt: 0, appUpd: null, appUpdTimer: null, appApplying: false, appStarting: false, appPollSince: 0,
+    auto: null, autoFetching: false, autoSaving: false, autoDragging: false, autoMsg: '', autoMsgErr: false,
+    autoSeen: new Set(), autoBaselineDone: false, autoFollow: null, autoFollowing: false,
+    lastDraftKey: '', lastDraftHas: false, draftTimer: null,
   };
 
   const els = {};
@@ -55,10 +58,10 @@
     Object.assign(els, {
       sideSeg: $('#side-seg'), sideWindows: $('#side-windows'), sideHistory: $('#side-history'),
       winList: $('#win-list'), sessions: $('#sessions'), q: $('#q'), stat: $('#stat'), refresh: $('#refresh'),
-      winCount: $('#win-count'), histCount: $('#hist-count'), routeStrip: $('#route-strip'), topbar: $('#topbar'),
+      winCount: $('#win-count'), histCount: $('#hist-count'), routeStrip: $('#route-strip'), topbar: $('#topbar'), autoStrip: $('#auto-strip'),
       globalBanner: $('#global-banner'), refreshWarn: $('#refresh-warn'),
       viewOverview: $('#view-overview'), viewChat: $('#view-chat'), viewRoute: $('#view-route'),
-      viewTasks: $('#view-tasks'), viewMech: $('#view-mech'), viewMcp: $('#view-mcp'), viewMemory: $('#view-memory'), viewContact: $('#view-contact'),
+      viewTasks: $('#view-tasks'), viewAuto: $('#view-auto'), viewMech: $('#view-mech'), viewMcp: $('#view-mcp'), viewMemory: $('#view-memory'), viewContact: $('#view-contact'),
       title: $('#title'), meta: $('#meta'), reload: $('#reload'), winbar: $('#chat-winbar'),
       artifacts: $('#artifacts'), events: $('#events'),
       termWrap: $('#term-wrap'), termHost: $('#term-host'),
@@ -134,7 +137,7 @@
     if (w.context_pct == null) return '';
     const p = w.context_pct, c = ctxCls(p);
     const title = `上下文 ${p}% · ${fmtTokens(w.context_used)}/${fmtTokens(w.context_limit)}`;
-    return `<span class="ctx-wrap ${c}" title="${esc(title)}"><span class="ctx-bar"><i style="width:${Math.min(100, p)}%"></i></span><span class="ctx-txt">${p}%</span></span>`;
+    return `<span class="ctx-wrap ${c}" data-ctx-win="${esc(winKey(w))}" title="${esc(title)}"><span class="ctx-bar"><i style="width:${Math.min(100, p)}%"></i></span><span class="ctx-txt">${p}%</span></span>`;
   }
   function ctxWarnHtml(w) {
     if (!w || w.context_pct == null || w.context_pct < 80 || !w.sessionId) return '';
@@ -353,15 +356,18 @@
     if (syncOutgoingFromPending()) rerenderCurrentEvents('keep');
     const subSig = (w) => ((w.subagents && w.subagents.active) || []).map((s) => [s.id, s.status, s.description, s.last].join(':')).join(',') +
       '|' + ((w.subagents && w.subagents.recent) || []).map((s) => [s.id, s.status].join(':')).join(',');
+    // 结构签名只放「侧栏/总览实际显示的结构字段」；高频变化的上下文百分比、状态原因、
+    // 活动时间不进签名（由 _patchWinVolatile 原地更新，避免每 2 秒整表重绘导致左侧列表抖动）。
     const part = state.windows.map((w) => [
-      winKey(w), w.state, w.state_reason, w.responsibility, w.label, w.file_id, w.project_key, w.pid, w.shell_flag ? 1 : 0,
-      w.linked_label || '', w.mtime, w.updated_ts ? Math.floor(w.updated_ts / 60) : 0,
-      w.model || '', w.context_pct, w.managed ? 1 : 0, subSig(w),
+      winKey(w), w.state, w.responsibility, w.label, w.file_id, w.project_key, w.pid, w.shell_flag ? 1 : 0,
+      w.linked_label || '', w.model || '', w.managed ? 1 : 0, w.term ? 1 : 0, w.via_router ? 1 : 0,
+      w.context_pct == null ? '' : (w.context_pct >= 80 ? 'warn' : 'ok'),
+      subSig(w),
     ].join('|')).join('\n');
-    const minuteBucket = Math.floor(Date.now() / 60000);
-    const sig = part + '#' + minuteBucket + '#' + (state.selectedWinKey || '') + '#' + (state.viewingSub ? 'sub' : 'main');
+    const sig = part + '#' + (state.selectedWinKey || '') + '#' + (state.viewingSub ? 'sub' : 'main');
     if (sig !== state.winSig) {
       state.winSig = sig;
+      state.ovMinute = Math.floor(Date.now() / 60000);
       if (state.winListPointerDown) {
         state.winPendingRender = true;
         if (_winPendingTimer) clearTimeout(_winPendingTimer);
@@ -372,8 +378,42 @@
         renderOverview();
         if (state.tab === 'chat') renderChatWinbar();
       }
+    } else {
+      _patchWinVolatile();
+      const minuteBucket = Math.floor(Date.now() / 60000);
+      if (minuteBucket !== state.ovMinute) {
+        state.ovMinute = minuteBucket;
+        if (state.tab === 'overview' && !(document.activeElement && document.activeElement.isContentEditable)) renderOverview();
+      }
     }
     els.winCount.textContent = state.dataMode === 'err' ? '—' : state.windows.filter((w) => w.kind !== 'background').length;
+  }
+
+  // 原地更新高频字段（不替换 DOM 节点）：上下文进度条/百分比、总览窗口卡的状态原因行。
+  function _patchWinVolatile() {
+    try {
+      const byKey = new Map();
+      state.windows.forEach((w) => byKey.set(winKey(w), w));
+      document.querySelectorAll('.ctx-wrap[data-ctx-win]').forEach((el) => {
+        const w = byKey.get(el.getAttribute('data-ctx-win'));
+        if (!w || w.context_pct == null) return;
+        const p = w.context_pct, c = ctxCls(p);
+        const cls = 'ctx-wrap ' + c;
+        if (el.className !== cls) el.className = cls;
+        const tip = `上下文 ${p}% · ${fmtTokens(w.context_used)}/${fmtTokens(w.context_limit)}`;
+        if (el.title !== tip) el.title = tip;
+        const bar = el.querySelector('.ctx-bar i');
+        if (bar) { const wd = Math.min(100, p) + '%'; if (bar.style.width !== wd) bar.style.width = wd; }
+        const txt = el.querySelector('.ctx-txt');
+        if (txt && txt.textContent !== p + '%') txt.textContent = p + '%';
+      });
+      document.querySelectorAll('.wc-reason[data-reason-win]').forEach((el) => {
+        const w = byKey.get(el.getAttribute('data-reason-win'));
+        if (!w || w.kind === 'background') return;
+        const t = bgReasonText(w) || '';
+        if (el.textContent !== t) el.textContent = t;
+      });
+    } catch (e) {}
   }
 
   let _winPendingTimer = null;
@@ -468,6 +508,10 @@
       const r = await fetch('/api/diagnostics');
       state.diag = await r.json();
       if (state.skipPerms === null && typeof state.diag.skip_perms_default === 'boolean') state.skipPerms = state.diag.skip_perms_default;
+      const diagItems = (state.diag && state.diag.items) || [];
+      const diagSig = JSON.stringify(diagItems.map((i) => [i.key, i.ok, i.label, i.detail]));
+      if (diagSig === state.diagSig) return;
+      state.diagSig = diagSig;
       renderDiagStrip();
     } catch (e) {}
   }
@@ -515,8 +559,7 @@
       <button class="ctx-menu-item" data-win-action="open">打开会话</button>
       ${w.sessionId && w.kind !== 'background' ? '<button class="ctx-menu-item" data-win-action="term-resume">原生终端接续（实验）：结束本窗 → 真终端 claude --resume</button>' : ''}
       <div class="ctx-menu-sep"></div>
-      <button class="ctx-menu-item" data-win-action="cont-new">接续：生成提示词并发送到新窗口（本窗口继续）</button>
-      <button class="ctx-menu-item" data-win-action="cont-replace">本窗接续：生成提示词 → 填入本窗口</button>
+      <button class="ctx-menu-item" data-win-action="cont-open">接续：生成提示词（可选发送到新窗口 / 填入本窗口）</button>
       ${w.managed ? '<div class="ctx-menu-sep"></div><button class="ctx-menu-item danger" data-win-action="close-win">关闭窗口</button>' : ''}`;
     m.classList.remove('hidden');
     const mw = 270;
@@ -605,6 +648,263 @@
     if (res.sessionId) await waitAndOpen(res.sessionId);
   }
 
+  /* ---------- 自动接续（Auto-Continue，2026-12-21） ---------- */
+  const AUTO_REASON = {
+    ready: '达到阈值，准备自动接续', below: '低于阈值', not_enrolled: '未纳入自动接续（开关开启前创建或旧批次）',
+    disabled: '自动接续未开启', scheduled: '正在执行定时任务，暂不接续', state: '当前非空闲等待状态',
+    raw_status: 'CLI 原始状态不是 idle', needs_user: '等待你操作', pending: '仍有未完成工具调用',
+    api_error: 'API 请求失败状态', draft: '输入框里有未发送草稿', pending_queue: '仍有待发送消息',
+    term_input: '终端里有未提交输入', term_quiet: '终端刚有输入，等待稳定', quiet: '回合刚结束，等待状态稳定',
+    no_new_turn: '窗口尚未完成登记后的新回合', no_context: '暂无有效上下文用量',
+    chain_paused: '自动接续后的首轮仍超阈值 / 尚无新的真实用户输入，已暂停接续链',
+    rate_limited: '30 分钟内已自动接续 2 次，已暂停', failed: '连续失败已暂停（可重试）',
+    backoff: '失败后退避中', routed: '经双层路由的窗口不自动接续', ambiguous: '同会话多窗口，无法确定目标',
+    external: '外部 CLI 窗口不参与', background: '后台任务不参与', interrupted: '上次接续中断，已暂停待确认',
+    delivery_unknown: '接续提示词交付不确定，已暂停', close_conflict: '旧窗口关闭冲突，已暂停', conflict: '接续冲突，已暂停',
+  };
+  const AUTO_STATUS_LABEL = { ok: '已接续', failed: '失败', conflict: '冲突 / 暂停', interrupted: '中断' };
+  const AUTO_PHASE_LABEL = { generating: '正在生成接续提示词…', replacing: '正在替换窗口…' };
+
+  function _autoShowMsg(msg, isErr) {
+    state.autoMsg = msg || ''; state.autoMsgErr = !!isErr;
+    const el = document.getElementById('auto-msg');
+    if (el) { el.textContent = state.autoMsg; el.classList.toggle('hidden', !state.autoMsg); el.classList.toggle('err', !!isErr); }
+  }
+
+  function _ensureAutoView() {
+    const el = els.viewAuto;
+    if (!el) return null;
+    if (el.querySelector('.auto-page')) return el;
+    el.innerHTML = `<div class="auto-page">
+      <div class="auto-head">
+        <div>
+          <h2>自动接续 <span class="auto-badge hidden" id="auto-badge">已开启</span></h2>
+          <p class="auto-desc">开启后，只对<b>之后新建的 Helm 窗口</b>（视图托管 / 原生终端）生效：上下文用量达到阈值、且当前回合安全结束后，自动生成接续提示词并在<b>原窗口位置替换接续</b>（保持原窗口形态）。外部 CLI 窗口、后台任务、开启前已存在的窗口、正在执行定时任务或等待你操作的窗口不参与。</p>
+        </div>
+        <label class="auto-switch" title="总开关：开启后仅对之后新建的窗口生效">
+          <input type="checkbox" id="auto-toggle"><span class="auto-switch-ui"></span><span id="auto-toggle-txt">关闭</span>
+        </label>
+      </div>
+      <div class="auto-slider-card">
+        <div class="auto-slider-top"><span>接续阈值</span><b id="auto-thr-val">--%</b></div>
+        <input type="range" id="auto-thr" min="60" max="90" step="1" value="80">
+        <div class="auto-ticks"><span>60%</span><span>70%</span><span>80%</span><span>90%</span></div>
+        <div class="auto-hint" id="auto-hint"></div>
+      </div>
+      <div class="auto-msg hidden" id="auto-msg"></div>
+      <div class="auto-stats" id="auto-stats"></div>
+      <h3 class="auto-h3">窗口监控</h3>
+      <div id="auto-wins" class="auto-list"></div>
+      <h3 class="auto-h3">最近记录</h3>
+      <div id="auto-events" class="auto-events"></div>
+    </div>`;
+    const tg = el.querySelector('#auto-toggle');
+    if (tg) tg.addEventListener('change', () => { saveAutoConfig({ enabled: !!tg.checked }); });
+    const rng = el.querySelector('#auto-thr');
+    if (rng) {
+      rng.addEventListener('input', () => {
+        state.autoDragging = true;
+        const v = parseInt(rng.value, 10) || 80;
+        const lab = el.querySelector('#auto-thr-val'); if (lab) lab.textContent = v + '%';
+      });
+      rng.addEventListener('change', () => {
+        const v = parseInt(rng.value, 10) || 80;
+        state.autoDragging = false;
+        saveAutoConfig({ threshold: v });
+      });
+    }
+    const winsEl = el.querySelector('#auto-wins');
+    if (winsEl) winsEl.addEventListener('click', async (e) => {
+      const b = e.target.closest('[data-auto-retry]');
+      if (!b) return;
+      b.disabled = true;
+      try {
+        const d = await postJson('/api/auto_continue/retry', { sessionId: b.dataset.sid, pid: Number(b.dataset.pid) });
+        if (!d.ok) { _autoShowMsg(d.error || '重试失败', true); }
+        else { state.auto = d; renderAuto(); _autoShowMsg('已解除暂停，将在下个扫描周期重新评估', false); }
+      } catch (err) { _autoShowMsg('重试失败：' + err.message, true); }
+      finally { b.disabled = false; }
+    });
+    return el;
+  }
+
+  function _autoHandleEvents(events) {
+    const evs = Array.isArray(events) ? events : [];
+    if (!state.autoBaselineDone) {
+      evs.forEach((e) => { if (e && e.id) state.autoSeen.add(e.id); });
+      state.autoBaselineDone = true;
+      return;
+    }
+    for (const ev of evs) {
+      if (!ev || !ev.id || state.autoSeen.has(ev.id)) continue;
+      state.autoSeen.add(ev.id);
+      if (ev.status === 'ok' && ev.new_sid && ev.old_sid) {
+        if (!state.autoFollow) state.autoFollow = { sid: ev.new_sid, old_sid: ev.old_sid, old_pid: ev.old_pid, tries: 0 };
+      }
+      if (state.tab === 'auto') {
+        try { const dt = ev.ts ? new Date(ev.ts * 1000).toLocaleTimeString() : ''; flash(`自动接续：${ev.status === 'ok' ? '已替换' : (ev.status === 'conflict' ? '冲突已暂停' : '失败')} ${ev.label || ''} ${dt}`); } catch (e) {}
+      }
+    }
+  }
+
+  function _renderAutoStrip() {
+    const el = els.autoStrip;
+    if (!el) return;
+    const cfg = state.auto && state.auto.config;
+    if (!cfg || !cfg.enabled) { el.classList.add('hidden'); el.innerHTML = ''; return; }
+    el.classList.remove('hidden');
+    el.innerHTML = `<span class="auto-strip-ico">♻</span><span class="auto-strip-txt">已自动开启</span><b>${esc(String(cfg.threshold))}%</b><span class="auto-strip-txt">自动接续</span>`;
+  }
+
+  async function fetchAutoCont() {
+    if (state.autoFetching || state.autoSaving || state.autoDragging) return;
+    state.autoFetching = true;
+    try {
+      const r = await fetch('/api/auto_continue');
+      const d = await r.json();
+      if (d && d.ok) {
+        state.auto = d;
+        _autoHandleEvents(d.events || []);
+        _renderAutoStrip();
+        if (state.tab === 'auto') renderAuto();
+      }
+    } catch (e) { /* 静默轮询失败；错误由全局状态展示 */ }
+    finally { state.autoFetching = false; }
+  }
+
+  async function saveAutoConfig(patch) {
+    if (state.autoSaving) return;
+    state.autoSaving = true;
+    _autoShowMsg('', false);
+    const payload = { ...patch };
+    if (state.auto && state.auto.config && state.auto.config.revision != null) payload.revision = state.auto.config.revision;
+    try {
+      const d = await postJson('/api/auto_continue', payload);
+      if (!d || !d.ok) {
+        state.autoSaving = false;
+        _autoShowMsg((d && d.error) || '保存失败', true);
+        if (state.auto && state.auto.config) state.auto.config.revision = state.auto.config.revision; // 保持已确认配置
+        renderAuto();
+        return;
+      }
+      state.auto = d;
+      _autoShowMsg('', false);
+    } catch (e) {
+      _autoShowMsg('保存失败：' + ((e && e.message) || '网络错误'), true);
+    }
+    state.autoSaving = false;
+    _renderAutoStrip();
+    if (state.tab === 'auto') renderAuto();
+  }
+
+  function renderAuto() {
+    const el = _ensureAutoView();
+    if (!el) return;
+    const d = state.auto;
+    const msgEl = document.getElementById('auto-msg');
+    if (msgEl) { msgEl.textContent = state.autoMsg || ''; msgEl.classList.toggle('hidden', !state.autoMsg); msgEl.classList.toggle('err', !!state.autoMsgErr); }
+    if (!d || !d.config) return;
+    const cfg = d.config;
+    const thr = state.autoDragging ? (parseInt((document.getElementById('auto-thr') || {}).value, 10) || cfg.threshold) : cfg.threshold;
+    const badge = document.getElementById('auto-badge'); if (badge) badge.classList.toggle('hidden', !cfg.enabled);
+    const tg = document.getElementById('auto-toggle'); if (tg && !state.autoSaving) tg.checked = !!cfg.enabled;
+    const tgTxt = document.getElementById('auto-toggle-txt'); if (tgTxt) tgTxt.textContent = cfg.enabled ? '已开启' : '关闭';
+    const rng = document.getElementById('auto-thr');
+    if (rng && !state.autoDragging && document.activeElement !== rng) { rng.disabled = !!state.autoSaving; rng.value = String(cfg.threshold); }
+    else if (rng) rng.disabled = !!state.autoSaving;
+    const lab = document.getElementById('auto-thr-val'); if (lab) lab.textContent = thr + '%';
+    const hint = document.getElementById('auto-hint');
+    if (hint) hint.textContent = cfg.enabled
+      ? `开启中（批次 ${String(cfg.epoch || '').slice(0, 6)}）：之后新建的窗口在上下文 ≥ ${cfg.threshold}% 且回合安全结束后自动接续；阈值可随时拖动，立即对已登记窗口生效。`
+      : `未开启：打开开关后再新建窗口；阈值（当前 ${cfg.threshold}%）可先拖好。开启前已存在的窗口不会追溯纳入。`;
+    const rows = Array.isArray(d.windows) ? d.windows : [];
+    const watchN = rows.filter((r) => r.enrolled).length;
+    const readyN = rows.filter((r) => r.eligible || r.phase === 'generating' || r.phase === 'replacing').length;
+    const badN = rows.filter((r) => ['failed', 'paused', 'delivery_unknown', 'close_conflict', 'conflict', 'interrupted'].includes(r.reason) || r.paused_reason).length;
+    const stats = document.getElementById('auto-stats');
+    if (stats) stats.innerHTML = `<div class="auto-stat"><b>${watchN}</b><span>已纳入监控</span></div><div class="auto-stat ${readyN ? 'hot' : ''}"><b>${readyN}</b><span>达标 / 接续中</span></div><div class="auto-stat ${badN ? 'bad' : ''}"><b>${badN}</b><span>需处理</span></div><div class="auto-stat"><b>${esc(String(cfg.threshold))}%</b><span>当前阈值</span></div>`;
+    const winsEl = document.getElementById('auto-wins');
+    if (winsEl) {
+      if (!rows.length) winsEl.innerHTML = '<div class="auto-empty">当前没有 Helm 创建的托管窗口或原生终端窗口。</div>';
+      else winsEl.innerHTML = rows.map((r) => {
+        const pct = r.context_pct == null ? '—' : (r.context_pct + '%');
+        const pctHot = r.context_pct != null && r.context_pct >= cfg.threshold;
+        const phase = AUTO_PHASE_LABEL[r.phase] || '';
+        const reason = phase || AUTO_REASON[r.reason] || r.reason_text || '';
+        const retryable = !!(r.attempts > 0 || r.paused_reason || ['failed', 'chain_paused', 'rate_limited', 'delivery_unknown', 'close_conflict', 'conflict', 'interrupted'].includes(r.reason));
+        const tags = `${r.term ? '<span class="auto-tag term">原生终端</span>' : '<span class="auto-tag">视图托管</span>'}${r.enrolled ? '<span class="auto-tag on">已纳入</span>' : '<span class="auto-tag off">未纳入</span>'}${r.generation ? `<span class="auto-tag">第 ${r.generation} 次接续</span>` : ''}`;
+        const err = r.last_error ? `<div class="auto-row-err">${esc(r.last_error)}</div>` : '';
+        const phaseCls = (r.phase || r.eligible) ? ' hot' : (r.paused_reason || ['failed', 'conflict', 'delivery_unknown', 'close_conflict', 'interrupted'].includes(r.reason) ? ' bad' : '');
+        const retryBtn = retryable ? `<button type="button" class="btn-ghost sm" data-auto-retry data-sid="${esc(r.sessionId)}" data-pid="${esc(r.pid)}" title="解除暂停/清零失败计数，下个扫描周期重新评估">重试</button>` : '';
+        return `<div class="auto-row${phaseCls}">
+          <div class="auto-row-main">
+            <div class="auto-row-title"><b>${esc(r.label || String(r.sessionId || '').slice(0, 8))}</b>${tags}</div>
+            <div class="auto-row-sub">${esc(r.state_label || r.state || '')}${r.state_reason ? ' · ' + esc(r.state_reason) : ''} · ${esc(r.model || '默认模型')}</div>
+          </div>
+          <div class="auto-row-pct${pctHot ? ' hot' : ''}">${esc(pct)}</div>
+          <div class="auto-row-reason">${esc(reason)}${err}</div>
+          <div class="auto-row-act">${retryBtn}</div>
+        </div>`;
+      }).join('');
+    }
+    const evEl = document.getElementById('auto-events');
+    if (evEl) {
+      const evs = (Array.isArray(d.events) ? d.events : []).slice(-15).reverse();
+      if (!evs.length) evEl.innerHTML = '<div class="auto-empty">尚无自动接续记录。</div>';
+      else evEl.innerHTML = evs.map((e) => {
+        const t = e.ts ? new Date(e.ts * 1000).toLocaleTimeString() : '';
+        const stLabel = AUTO_STATUS_LABEL[e.status] || e.status || '';
+        const lbl = e.label ? `「${e.label}」` : '';
+        const extra = e.error || e.message || '';
+        return `<div class="auto-ev ${esc(e.status || '')}"><span class="auto-ev-time">${esc(t)}</span><span class="auto-ev-st">${esc(stLabel)}</span><span class="auto-ev-txt">${esc(lbl)}${e.pct != null ? ` · 触发 ${esc(String(e.pct))}%` : ''}${e.new_sid ? ' → 新窗口' : ''}${extra ? ' · ' + esc(String(extra)).slice(0, 180) : ''}</span></div>`;
+      }).join('');
+    }
+  }
+
+  function _maybeAutoFollow() {
+    const f = state.autoFollow;
+    if (!f || state.autoFollowing) return;
+    if (state.tab !== 'chat' || state.viewingSub) { state.autoFollow = null; return; }
+    // 旧窗口可能已从 state.windows 消失：按当前会话/窗口键身份判断是否仍在看旧窗
+    const oldKey = 'i:' + f.old_sid + ':' + String(f.old_pid);
+    let viewingOld = (state.selectedWinKey === oldKey);
+    if (!viewingOld && !state.selectedWinKey && state.selected && state.selected.id === f.old_sid) viewingOld = true;
+    if (viewingOld && state.selectedWinKey && state.selectedWinKey === oldKey) viewingOld = true;
+    if (!viewingOld) { state.autoFollow = null; return; }
+    const nw = state.windows.find((x) => x.sessionId === f.sid && x.kind !== 'background');
+    if (!nw) {
+      f.tries = (f.tries || 0) + 1;
+      if (f.tries > 40) state.autoFollow = null;
+      return;
+    }
+    state.autoFollow = null;
+    state.autoFollowing = true;
+    try { openWindow(winKey(nw)); } catch (e) {}
+    finally { state.autoFollowing = false; }
+  }
+
+  function syncComposerDraftSoon() {
+    if (state.draftTimer) clearTimeout(state.draftTimer);
+    state.draftTimer = setTimeout(syncComposerDraftNow, 200);
+  }
+  function syncComposerDraftNow() {
+    try {
+      if (state.draftTimer) { clearTimeout(state.draftTimer); state.draftTimer = null; }
+      const w = currentWindow();
+      if (!w || !w.sessionId || w.pid == null) return;
+      const key = String(w.sessionId) + ':' + String(w.pid);
+      if (state.lastDraftKey && state.lastDraftKey !== key && state.lastDraftHas) {
+        const idx = state.lastDraftKey.lastIndexOf(':');
+        const osid = state.lastDraftKey.slice(0, idx); const opid = state.lastDraftKey.slice(idx + 1);
+        postJson('/api/auto_continue/draft', { sessionId: osid, pid: opid, hasDraft: false }).catch(() => {});
+      }
+      const has = !!((els.composerInput && els.composerInput.value || '').trim()) || !!((state.composerImages || []).length);
+      if (key === state.lastDraftKey && has === state.lastDraftHas) return;
+      state.lastDraftKey = key; state.lastDraftHas = has;
+      postJson('/api/auto_continue/draft', { sessionId: w.sessionId, pid: w.pid, hasDraft: has }).catch(() => {});
+    } catch (e) {}
+  }
+
   /* ---------- sidebar ---------- */
   function renderRouteStrip() {
     const el = els.routeStrip;
@@ -664,6 +964,38 @@
     if (!saved) msg += '；注意：隐藏状态未能保存，刷新后可能重新出现';
     try { flash(msg); } catch (e) {}
   }
+  async function removeBackgroundJob(id) {
+    const jid = String(id || '');
+    if (!jid) return;
+    const w = state.windows.find((x) => x.kind === 'background' && String(x.id || '') === jid);
+    if (!w) return;
+    // 仍在运行的任务：只从列表隐藏，不动记录；已停止/已完成的后台任务记录：归档移出（可恢复）
+    if (['running', 'scheduled', 'needs_user'].includes(w.state)) { hideBackgroundJob(jid); return; }
+    let res = null;
+    try { res = await postJson('/api/jobs/archive', { id: jid }); } catch (e) {}
+    if (!res || !res.ok) {
+      hideBackgroundJob(jid);
+      if (res && res.error) { try { flash('移除失败：' + res.error + '（已先从列表隐藏）'); } catch (e) {} }
+      return;
+    }
+    state.hiddenJobs.delete(jid);
+    _saveHiddenJobs();
+    state.openWinMenus.delete('bg:' + jid);
+    const wkey = winKey(w);
+    if (state.selectedWinKey === wkey) {
+      state.selected = null; state.detail = null; state.detailMtime = null; state.selectedWinKey = null; state.chatHasContent = false;
+      try { history.replaceState(null, '', '#/overview'); } catch (e) {}
+      setTab('overview');
+      try { renderChatPlaceholder(); } catch (e) {}
+    }
+    state.winSig = '';
+    state.windows = state.windows.filter((x) => x !== w);
+    renderWindows();
+    renderOverview();
+    try { if (state.tab === 'chat') renderChatWinbar(); } catch (e) {}
+    try { flash('已移除后台任务记录（已归档到本机，可恢复）'); } catch (e) {}
+    try { refreshAll(); } catch (e) {}
+  }
   function restoreHiddenJobs() {
     if (!state.hiddenJobs || !state.hiddenJobs.size) return;
     const ids = state.windows.filter((w) => w.kind === 'background' && isHiddenJob(w.id)).map((w) => String(w.id));
@@ -701,21 +1033,20 @@
       const shell = w.shell_flag ? '<span class="tag-shell">Shell</span>' : '';
       const link = w.kind === 'background' && w.linked_label ? `<span class="link-tag">↔ ${esc(w.linked_label)}</span>` : '';
       const isBg = w.kind === 'background';
+      const bgLive = isBg && ['running', 'scheduled', 'needs_user'].includes(w.state);
       const close = isBg
-        ? `<button class="wclose bg-hide" data-hide-job="${esc(w.id || '')}" title="从列表隐藏后台任务（不停止任务、不改原始记录）">×</button>`
+        ? `<button class="wclose bg-hide" data-hide-job="${esc(w.id || '')}" title="${bgLive ? '从列表隐藏（任务仍在运行，不停止任务）' : '移除后台任务记录（归档，不停止任务）'}">×</button>`
         : (w.managed && w.sessionId ? `<button class="wclose" data-close-sid="${esc(w.sessionId)}" title="关闭窗口">×</button>` : '');
       const mkey = key;
       const menuOpen = state.openWinMenus.has(mkey);
-      const repLabel = w.managed ? '本窗接续' : '本窗接续（结束本窗进程）';
       const menuHtml = menuOpen ? `<div class="win-menu-inline" data-menu-for="${esc(mkey)}">
           <div class="wim-head">${isBg ? '后台任务' : '窗口功能'}${w.context_pct >= 80 ? ' · <b class="wim-warn">上下文已超 80%</b>' : ''}</div>
           <button class="wim-item" data-win-action="open" data-sid="${esc(w.sessionId || '')}" data-win="${esc(key)}">${isBg ? '查看任务' : '打开会话'}</button>
           ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="term-resume" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">原生终端接续（实验）</span><span class="wim-d">结束本窗进程 → 在 Helm 里用真终端（claude --resume）打开同一会话</span></button>` : ''}
-          ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="cont-new" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">新窗接续（保留原窗）</span><span class="wim-d">生成接续提示词 → 新建窗口发送；当前窗口继续运行</span></button>
-          <button class="wim-item ${w.managed ? '' : 'danger'}" data-win-action="cont-replace" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">${repLabel}</span><span class="wim-d">${w.managed ? '生成提示词 → 清空本窗口 → 把提示词填入（上下文归零）' : '生成提示词 → 结束本窗口进程（转录保留）→ 新建窗口填入提示词'}</span></button>
-          <button class="wim-item" data-win-action="compact" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">压缩当前会话（compact）</span><span class="wim-d">${w.managed ? '调用 Claude Code 原生 /compact：摘要历史对话、压缩上下文，窗口保留继续运行（不清空、不换窗）' : '外部 CLI 窗口请在对应终端输入 /compact（视图不能代发斜杠命令）'}</span></button>` : ''}
+          ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="cont-open" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">接续（生成提示词）…</span><span class="wim-d">生成后可选：发送到新窗口（保留本窗），或填入本窗口（上下文归零）</span></button>` : ''}
+          ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="compact" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">压缩当前会话（compact）</span><span class="wim-d">${w.managed ? '调用 Claude Code 原生 /compact：摘要历史对话、压缩上下文，窗口保留继续运行（不清空、不换窗）' : '外部 CLI 窗口请在对应终端输入 /compact（视图不能代发斜杠命令）'}</span></button>` : ''}
           ${!isBg && w.sessionId ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">关闭窗口</span>${w.managed ? '' : '<span class="wim-d">结束该外部 CLI 窗口进程（会话转录保留）</span>'}</button>` : ''}
-          ${isBg ? `<button class="wim-item danger" data-win-action="hide-job" data-job-id="${esc(w.id || '')}"><span class="wim-t">从列表隐藏</span><span class="wim-d">仅从 Helm 列表移除（不停止任务、不改原始记录）；可在列表底部恢复</span></button>` : ''}
+          ${isBg ? `<button class="wim-item danger" data-win-action="hide-job" data-job-id="${esc(w.id || '')}"><span class="wim-t">${bgLive ? '从列表隐藏' : '移除记录（归档）'}</span><span class="wim-d">${bgLive ? '任务仍在运行：仅从 Helm 列表隐藏（不停止任务、不改原始记录）；可在列表底部恢复' : '把这条已停止的后台任务记录归档移出列表（不删原始文件，可恢复）'}</span></button>` : ''}
         </div>` : '';
       return `<div class="witem st-${esc(w.state)} ${w.kind === 'background' ? 'bg-item' : ''} ${isActive ? 'active' : ''} ${menuOpen ? 'menu-open' : ''}" data-win="${esc(key)}" title="${esc(isBg ? bgTooltip(w, title) : title)}">
         <div class="witem-top">
@@ -732,9 +1063,9 @@
       </div>`;
     };
     let html = inter.map(itemHtml).join('');
-    if (!inter.length && bg.length) html += `<div class="side-empty">没有交互窗口</div>`;
-    if (bg.length) html += `<div class="side-subhead">后台任务 <span class="side-n">${bg.length}</span></div>` + bg.map(itemHtml).join('');
-    if (bgHidden.length) html += `<div class="side-hidden-row"><span>有 ${bgHidden.length} 条后台任务记录未显示</span><button type="button" class="link-btn" id="bg-restore-all">恢复显示</button></div>`;
+    if (!inter.length) html += `<div class="side-empty">没有打开的窗口</div>`;
+    // 左侧列表不展示后台任务记录（2026-12-21 用户令：左边不需要展示任何后台任务）；
+    // 交互窗口照常列出；后台任务记录仅在总览页出现，可在总览里「移除（归档）」。
     els.winList.innerHTML = html;
     els.winList.scrollTop = prev;
   }
@@ -794,8 +1125,9 @@
     const idShort = (w.kind === 'background' ? (w.id || '') : (w.sessionId || '')).slice(0, 8);
     const shell = w.shell_flag ? '<span class="tag-shell">Shell</span>' : '';
     const link = w.kind === 'background' && w.linked_label ? `<div class="wc-reason">↔ ${esc(w.linked_label)}</div>` : '';
+    const bgLiveCard = w.kind === 'background' && ['running', 'scheduled', 'needs_user'].includes(w.state);
     const close = w.kind === 'background'
-      ? `<button class="btn-danger-sm" data-hide-job="${esc(w.id || '')}" title="从列表隐藏后台任务（不停止任务、不改原始记录）">隐藏</button>`
+      ? `<button class="btn-danger-sm" data-hide-job="${esc(w.id || '')}" title="${bgLiveCard ? '从列表隐藏（任务仍在运行，不停止任务）' : '移除后台任务记录（归档，不停止任务）'}">${bgLiveCard ? '隐藏' : '移除'}</button>`
       : (w.managed && w.sessionId ? `<button class="btn-danger-sm" data-close-sid="${esc(w.sessionId)}">关闭</button>` : '');
     const modelRow = (model || w.context_pct != null)
       ? `<div class="wc-model-row">${model ? `<span class="wc-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}</div>` : '';
@@ -811,7 +1143,7 @@
       <div class="wc-resp-row"><div class="wc-resp">${esc(title || '（未命名）')}</div>${w.sessionId ? `<button class="wc-edit-btn" type="button" data-edit-title="${esc(w.sessionId)}" title="编辑窗口标题">✎ 编辑</button>` : ''}</div>
       ${modelRow}
       ${hookBadgeHtml(w)}
-      <div class="wc-reason">${esc(bgReasonText(w))}</div>
+      <div class="wc-reason" data-reason-win="${esc(key)}">${esc(bgReasonText(w))}</div>
       ${link}
       ${subBlockHtml(w, key, true)}
       <div class="wc-foot">${close}<span class="wc-open">打开 →</span></div>
@@ -983,6 +1315,18 @@
       k.onmouseleave = () => { k.type = 'password'; };
       k.onblur = () => { k.type = 'password'; };
     }
+    // 编辑已有供应商：取回已保存的 API Key 填进密码框（默认小黑点；悬停显明文，移开恢复隐藏）
+    if (p && p.key_set && k) {
+      const wantId = p.id;
+      postJson('/api/providers/key', { id: wantId }).then((res) => {
+        if (!res || !res.ok) return;
+        if (!state.provEditing || state.provEditing.id !== wantId) return;
+        const kk = document.getElementById('pf-key');
+        if (!kk || kk.value) return;
+        kk.value = res.api_key || '';
+        try { kk.type = kk.matches(':hover') ? 'text' : 'password'; } catch (e) { kk.type = 'password'; }
+      }).catch(() => {});
+    }
     const roles = (p && p.role_models) || {};
     const defVal = (p && p.model) || '';
     const has1m = !!(p && (p.support_1m || Object.values(p.role_1m || {}).some(Boolean) || /\[1m\]/i.test(defVal) || PROV_ROLE_KEYS.some((rk) => /\[1m\]/i.test(String(roles[rk] || '')))));
@@ -1025,6 +1369,7 @@
   }
   function closeProvModal() {
     state.provEditing = null;
+    const k = document.getElementById('pf-key'); if (k) { k.value = ''; k.type = 'password'; }
     const m = document.getElementById('prov-modal'); if (m) m.classList.add('hidden');
   }
   async function saveProvider() {
@@ -1216,6 +1561,7 @@
   }
   async function openCreatedTermWindow(sid, pid) {
     // 等窗口出现在窗口列表（CLI 写 ~/.claude/sessions 记录）；超时则先把终端直接开出来（例如等信任确认时）
+    state.nwStage = '正在等待终端窗口就绪';
     for (let i = 0; i < 16; i++) {
       await refreshAll();
       const w = state.windows.find((x) => x.sessionId === sid && x.kind !== 'background');
@@ -1242,7 +1588,28 @@
     const skipPerms = !!(document.getElementById('nw-skip') || {}).checked;
     const termWin = !!(document.getElementById('nw-term') || {}).checked;
     const btn = document.getElementById('nw-create');
+    const prog = document.getElementById('nw-progress');
+    const progTxt = document.getElementById('nw-progress-text');
+    const t0 = Date.now();
+    let timer = null;
+    const setStage = (s) => {
+      state.nwStage = s;
+      if (progTxt) {
+        const sec = Math.floor((Date.now() - t0) / 1000);
+        progTxt.textContent = s + '…' + (sec > 0 ? ' 已等待 ' + sec + ' 秒' : '');
+      }
+    };
+    const stopProgress = () => {
+      if (timer) { clearInterval(timer); timer = null; }
+      if (prog) prog.classList.add('hidden');
+      state.nwStage = '';
+    };
     if (btn) { btn.disabled = true; btn.textContent = '创建中…'; }
+    if (termWin && prog) {
+      prog.classList.remove('hidden');
+      setStage('正在启动原生终端进程');
+      timer = setInterval(() => setStage(state.nwStage || '正在启动原生终端进程'), 300);
+    }
     let res;
     try {
       res = termWin
@@ -1251,9 +1618,14 @@
     }
     catch (e) { res = { ok: false, error: e.message }; }
     if (btn) { btn.disabled = false; btn.textContent = '创建窗口'; }
-    if (!res.ok) { alert(res.error || '创建失败'); return; }
+    if (!res.ok) { stopProgress(); alert(res.error || '创建失败'); return; }
+    if (termWin) {
+      setStage('正在等待终端窗口就绪');
+      try { await openCreatedTermWindow(res.sessionId, res.pid); }
+      finally { stopProgress(); closeNewWinModal(); }
+      return;
+    }
     closeNewWinModal();
-    if (termWin) { await openCreatedTermWindow(res.sessionId, res.pid); return; }
     await refreshAll();
     await waitAndOpen(res.sessionId);
   }
@@ -1326,11 +1698,48 @@
     fetchRoute(true);
   }
 
+  function _wireRouteKeyInputs() {
+    ['dec', 'exe'].forEach((id) => {
+      const el = document.getElementById('rt-' + id + '-key');
+      if (!el) return;
+      el.type = 'password';
+      el.onmouseenter = () => { el.type = 'text'; };
+      el.onmouseleave = () => { el.type = 'password'; };
+      el.onblur = () => { el.type = 'password'; };
+    });
+  }
+  async function _ensureRouteLayerKeys(force) {
+    if (state.routeKeyLoading) return;
+    if (state.routeKeyLoaded && !force) return;
+    state.routeKeyLoading = true;
+    try {
+      for (const [id, layer] of [['dec', 'decision'], ['exe', 'execution']]) {
+        try {
+          const res = await postJson('/api/route/layer_key', { layer });
+          if (res && res.ok) state.routeKeyCache[id] = res.key_file || '';
+        } catch (e) {}
+      }
+      state.routeKeyLoaded = true;
+    } finally { state.routeKeyLoading = false; }
+    if (state.tab === 'route' && state.routeMode === 'dual') {
+      if (!routeEditing()) renderRoute();
+      else {
+        ['dec', 'exe'].forEach((id) => {
+          const kEl = document.getElementById('rt-' + id + '-key');
+          if (kEl && !kEl.value && state.routeKeyCache[id]) kEl.value = state.routeKeyCache[id];
+        });
+      }
+    }
+  }
   function renderRoute() {
     if (state.routeMode !== 'dual') { renderDirect(); return; }
     const el = els.viewRoute;
     const r = state.route;
     if (!r) { el.innerHTML = routeTabsHtml() + '<div class="empty-line">加载中…</div>'; return; }
+    ['dec', 'exe'].forEach((id) => {
+      const kEl = document.getElementById('rt-' + id + '-key');
+      if (kEl && kEl.closest('#view-route') && kEl.value) state.routeKeyCache[id] = kEl.value;
+    });
     const dec = r.decision || {}, exe = r.execution || {};
     const list = r.datalist || [];
     const opt = (m) => `<option value="${esc(m)}"></option>`;
@@ -1346,7 +1755,7 @@
         <h3>${title}</h3>
         <label>模型<div class="rt-model-row"><select id="rt-${id}-model">${modelOpts(id, cfg.model || '')}</select><button class="btn-ghost" data-layer-models="${id}">↻ 获取模型</button></div></label>
         <label>API 地址<input id="rt-${id}-url" value="${esc(cfg.base_url || '')}" placeholder="https://api.example.com/v1"></label>
-        <label>API Key（key 文本或文件路径）<input id="rt-${id}-key" value="" placeholder="${cfg.key_file_set ? '已配置 ' + esc(cfg.key_file_masked || '***') + '（留空不变）' : 'sk-... 或 ~/.../api_key'}"></label>
+        <label>API Key（key 文本或文件路径）<input id="rt-${id}-key" type="password" autocomplete="off" value="${esc(state.routeKeyCache[id] || '')}" placeholder="${cfg.key_file_set ? '已配置 ' + esc(cfg.key_file_masked || '***') + '（留空不变）' : 'sk-... 或 ~/.../api_key'}" title="鼠标悬停显示明文，移开恢复隐藏"></label>
         <div class="route-actions-row"><button class="btn-line" data-ping="${id}">测试连接</button><span class="ping-res" id="rt-${id}-ping"></span></div>
       </div>`;
     const ruleStatus = (x) => {
@@ -1436,6 +1845,8 @@
       fetchRouteModels('dec', false);
       fetchRouteModels('exe', false);
     }
+    _wireRouteKeyInputs();
+    _ensureRouteLayerKeys();
   }
 
   async function saveRoute() {
@@ -1447,10 +1858,15 @@
     };
     const res = await postJson('/api/route/config', payload);
     state.routeMsg = res.ok ? '已保存' : ('保存失败：' + (res.error || ''));
+    if (res.ok) {
+      if (payload.decision.key_file) state.routeKeyCache.dec = payload.decision.key_file;
+      if (payload.execution.key_file) state.routeKeyCache.exe = payload.execution.key_file;
+    }
     state.routeSig = '';
     await fetchRoute(true);
     state.routeMsg = res.ok ? '已保存' : state.routeMsg;
     renderRoute();
+    if (res.ok) _ensureRouteLayerKeys(true);
   }
 
   function routeCfgSig() {
@@ -2055,7 +2471,7 @@
     _obShowPhase('ob-done');
     setTimeout(async () => {
       closeOnboarding();
-      state.diag = null;
+      state.diag = null; state.diagSig = '';
       await refreshAll();
       fetchRoute();
     }, 600);
@@ -2291,7 +2707,7 @@
         <span class="state-chip ${esc(w.state)}"><span class="state-dot ${esc(w.state)}"></span>${esc(smLabel(w))}</span>
         <span class="cwb-label">${esc(w.label)}</span>
         <span class="cwb-reason">${esc(bgReasonText(w))}</span>
-        ${w.kind === 'background' ? `<button type="button" class="cwb-hide" data-hide-job="${esc(w.id || '')}" title="从当前窗口列表隐藏（不停止任务、不改原始记录）">隐藏任务</button>` : ''}
+        ${w.kind === 'background' ? `<button type="button" class="cwb-hide" data-hide-job="${esc(w.id || '')}" title="${['running', 'scheduled', 'needs_user'].includes(w.state) ? '从当前窗口列表隐藏（任务仍在运行，不停止任务）' : '移除后台任务记录（归档，不停止任务）'}">${['running', 'scheduled', 'needs_user'].includes(w.state) ? '隐藏任务' : '移除记录'}</button>` : ''}
       </div>
       ${subBlockHtml(w, key, true)}`;
   }
@@ -2789,6 +3205,31 @@
     } catch (e) {}
   }
 
+  function _termBootShow() {
+    _termBootHide();
+    const wrap = els.termWrap;
+    if (!wrap) return;
+    const el = document.createElement('div');
+    el.className = 'term-boot';
+    el.innerHTML = '<div class="term-boot-spin"></div><div class="term-boot-main">正在启动 Claude Code 终端…</div><div class="term-boot-sub">正在等待终端输出…</div>';
+    wrap.appendChild(el);
+    const t0 = Date.now();
+    const sub = el.querySelector('.term-boot-sub');
+    el._timer = setInterval(() => {
+      if (!el.isConnected) { clearInterval(el._timer); return; }
+      if (sub && Date.now() - t0 >= 1500) sub.textContent = '仍在等待终端输出… 已等待 ' + Math.floor((Date.now() - t0) / 1000) + ' 秒';
+    }, 300);
+  }
+
+  function _termBootHide() {
+    const wrap = els.termWrap;
+    if (!wrap) return;
+    const el = wrap.querySelector('.term-boot');
+    if (!el) return;
+    if (el._timer) { clearInterval(el._timer); el._timer = null; }
+    try { el.remove(); } catch (e) {}
+  }
+
   function _termDetach() {
     if (!_term) return;
     try { if (_term.imeDispose) _term.imeDispose(); } catch (e) {}
@@ -2796,6 +3237,7 @@
     try { if (_term.ro) _term.ro.disconnect(); } catch (e) {}
     try { _term.term.dispose(); } catch (e) {}
     _term = null;
+    _termBootHide();
     _termNotice('');
     try { els.termHost.innerHTML = ''; } catch (e) {}
   }
@@ -2840,6 +3282,7 @@
     const fit = new window.FitAddon.FitAddon();
     term.loadAddon(fit);
     term.open(els.termHost);
+    _termBootShow();
     let imeDispose = null;
     try { if (window.__helmPatchIme) imeDispose = window.__helmPatchIme(term); } catch (e) {}
     if (!imeDispose) { try { console.warn('[term] IME 兼容补丁未安装（xterm 内部接口不匹配）'); } catch (e) {} }
@@ -2893,21 +3336,27 @@
       postJson('/api/term/resize', { sid, cols: sz.cols, rows: sz.rows }).catch(() => {});
     });
     const es = new EventSource('/api/term/stream?sid=' + encodeURIComponent(sid));
-    es.onmessage = (ev) => { if (!_term || _term.gen !== gen) return; try { term.write(_termB64Decode(ev.data)); } catch (e) {} };
+    es.onmessage = (ev) => {
+      if (!_term || _term.gen !== gen) return;
+      try { term.write(_termB64Decode(ev.data)); } catch (e) {}
+      _termBootHide();
+    };
     es.addEventListener('gap', (ev) => {
       if (!_term || _term.gen !== gen) return;
+      // 用户要求不再弹缺口提示（常见于首次挂载/环形缓冲已滚动）；仅记控制台备查
       let info = {};
       try { info = JSON.parse(ev.data || '{}'); } catch (e) {}
-      _termNotice('终端输出历史有缺口（已丢弃 ' + (info.dropped || '?') + ' 字节），当前画面可能不完整；可关闭重开或继续输入触发重绘');
+      try { console.warn('[term] output gap', info); } catch (e) {}
     });
     es.onerror = () => {
       if (!_term || _term.gen !== gen) return;
-      if (es.readyState === 2) _termNotice('终端输出流已断开，正在尝试重连…');
+      if (es.readyState === 2) { _termBootHide(); _termNotice('终端输出流已断开，正在尝试重连…'); }
     };
     es.addEventListener('exit', (ev) => {
       try { es.close(); } catch (e) {}
       sendQ.length = 0; sendPaused = true;
       try { term.options.disableStdin = true; } catch (e) {}
+      _termBootHide();
       const code = String((ev && ev.data) || '').trim();
       if (_term && _term.gen === gen) _termNotice('终端进程已退出' + (code ? '（exit ' + code + '）' : '') + '（只读；可关闭此窗口或重新打开）');
     });
@@ -3171,6 +3620,7 @@
     autoGrowComposer();
     state.composerImages = [];
     renderComposerAttachments();
+    syncComposerDraftSoon();
     rerenderCurrentEvents('bottom');
     state.sending = true; updateComposerUi(); setComposerNote('<span>发送中…（按 Esc 撤回）</span>');
     const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -3193,6 +3643,7 @@
       autoGrowComposer();
       state.composerImages = imgs.slice();
       renderComposerAttachments();
+      syncComposerDraftSoon();
       rerenderCurrentEvents('keep');
     };
     if (res.aborted) {
@@ -3440,6 +3891,8 @@
       updateBanners();
       fetchDiag();
       await ensureCurrentDetail();
+      if (state.tab === 'auto' || !state.auto || (state.auto.config && state.auto.config.enabled)) await fetchAutoCont();
+      syncComposerDraftSoon();
       if (state.tab === 'mech') await fetchMech();
       else if (state.tab === 'mcp') await fetchMcp();
       else if (state.tab === 'tasks') await fetchTasks();
@@ -3447,6 +3900,7 @@
       else if (state.tab === 'memory' && !state.memory) await fetchMemory();
     } finally {
       state.loading = false;
+      try { setTimeout(_maybeAutoFollow, 0); } catch (e) {}
     }
   }
 
@@ -3770,8 +4224,13 @@
   function setTab(tab) {
     state.tab = tab;
     $$('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
-    const map = { overview: els.viewOverview, chat: els.viewChat, route: els.viewRoute, tasks: els.viewTasks, mech: els.viewMech, mcp: els.viewMcp, memory: els.viewMemory, contact: els.viewContact };
+    const map = { overview: els.viewOverview, chat: els.viewChat, route: els.viewRoute, tasks: els.viewTasks, auto: els.viewAuto, mech: els.viewMech, mcp: els.viewMcp, memory: els.viewMemory, contact: els.viewContact };
     Object.entries(map).forEach(([k, el]) => el.classList.toggle('hidden', k !== tab));
+    if (tab === 'overview') {
+      state.ovMinute = Math.floor(Date.now() / 60000);
+      try { renderOverview(); } catch (e) {}
+      try { _patchWinVolatile(); } catch (e) {}
+    }
     if (tab === 'chat') {
       if (!state.chatHasContent) renderChatPlaceholder();
       updateComposerUi();
@@ -3782,6 +4241,7 @@
       } catch (e) {}
     } else if (tab === 'route') { if (state.route || state.providers) renderRoute(); fetchRoute(); fetchProviders(); }
     else if (tab === 'tasks') { if (state.tasks) renderTasks(); fetchTasks(); }
+    else if (tab === 'auto') { if (state.auto) renderAuto(); fetchAutoCont(); }
     else if (tab === 'mech') { if (state.mech) renderMech(); fetchMech(); }
     else if (tab === 'mcp') { if (state.mcp) renderMcp(); fetchMcp(); }
     else if (tab === 'memory') { if (state.memory) renderMemory(); fetchMemory(); }
@@ -3797,7 +4257,7 @@
     let h = location.hash || '';
     try { h = decodeURIComponent(h); } catch (e) {}
     if (!h || h === '#/' || h === '#/overview') { setTab('overview'); return true; }
-    if (['#/chat', '#/route', '#/tasks', '#/mech', '#/mcp', '#/memory', '#/contact'].includes(h)) { setTab(h.slice(2)); return true; }
+    if (['#/chat', '#/route', '#/tasks', '#/auto', '#/mech', '#/mcp', '#/memory', '#/contact'].includes(h)) { setTab(h.slice(2)); return true; }
     let m = h.match(/^#\/sub\/([^/]+)\/([^/]+)\/([^/]+)$/);
     if (m) { openSubagent(m[1], m[2], m[3], { fromHash: true }); return true; }
     m = h.match(/^#\/w\/(.+)$/);
@@ -3811,6 +4271,7 @@
   function bindEvents() {
     els.sideSeg.addEventListener('click', (e) => { const b = e.target.closest('.seg-btn'); if (b) setSide(b.dataset.side); });
     els.routeStrip.addEventListener('click', () => { setTab('route'); try { history.replaceState(null, '', '#/route'); } catch (e) {} });
+    if (els.autoStrip) els.autoStrip.addEventListener('click', () => { setTab('auto'); try { history.replaceState(null, '', '#/auto'); } catch (e) {} });
 
     const onWinArea = (container) => {
       container.addEventListener('click', (e) => {
@@ -3853,7 +4314,7 @@
     // subagent click (all containers)
     document.addEventListener('click', (e) => {
       const hideJobBtn = e.target.closest && e.target.closest('[data-hide-job]');
-      if (hideJobBtn) { e.preventDefault(); e.stopPropagation(); hideBackgroundJob(hideJobBtn.dataset.hideJob); return; }
+      if (hideJobBtn) { e.preventDefault(); e.stopPropagation(); removeBackgroundJob(hideJobBtn.dataset.hideJob); return; }
       if (e.target.closest && e.target.closest('#bg-restore-all, #bg-restore-all-ov')) { e.preventDefault(); restoreHiddenJobs(); return; }
       const arm = e.target.closest && e.target.closest('[data-att-rm]');
       if (arm) { e.preventDefault(); removeComposerImage(arm.dataset.attRm); return; }
@@ -4030,7 +4491,7 @@
         const mkey = menuEl && menuEl.dataset ? menuEl.dataset.menuFor : '';
         if (act === 'hide-job') {
           if (mkey) state.openWinMenus.delete(mkey);
-          hideBackgroundJob(cma.dataset.jobId || '');
+          removeBackgroundJob(cma.dataset.jobId || '');
           return;
         }
         if (act === 'open') {
@@ -4048,14 +4509,10 @@
             await refreshAll();
             await openCreatedTermWindow(sid, r.pid);
           });
-        } else if (act === 'cont-new') {
+        } else if (act === 'cont-open') {
           if (mkey) state.openWinMenus.delete(mkey);
           renderWindows();
-          openContModal(sid, 'new_window', pid);
-        } else if (act === 'cont-replace') {
-          if (mkey) state.openWinMenus.delete(mkey);
-          renderWindows();
-          openContModal(sid, 'replace', pid);
+          openContModal(sid, '', pid);
         } else if (act === 'compact') {
           if (mkey) state.openWinMenus.delete(mkey);
           renderWindows();
@@ -4210,7 +4667,7 @@
         return;
       }
     });
-    els.composerInput.addEventListener('input', () => { state.histIdx = -1; autoGrowComposer(); });
+    els.composerInput.addEventListener('input', () => { state.histIdx = -1; autoGrowComposer(); syncComposerDraftSoon(); });
     els.composerInput.addEventListener('paste', (e) => {
       const dt = e.clipboardData;
       if (!dt) return;
@@ -4355,6 +4812,12 @@
     if (els.events) els.events.addEventListener('toggle', () => { try { renderChatRuler(); } catch (e) {} }, true);
     const obStart = document.getElementById('ob-start');
     if (obStart) obStart.addEventListener('click', startOnboarding);
+    const obKey = document.getElementById('ob-pkey');
+    if (obKey) {
+      obKey.onmouseenter = () => { obKey.type = 'text'; };
+      obKey.onmouseleave = () => { obKey.type = 'password'; };
+      obKey.onblur = () => { obKey.type = 'password'; };
+    }
     const obSkip = document.getElementById('ob-skip');
     if (obSkip) obSkip.addEventListener('click', closeOnboarding);
     const obRetry = document.getElementById('ob-retry');

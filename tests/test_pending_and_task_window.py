@@ -254,7 +254,7 @@ class TaskWindowTests(unittest.TestCase):
                 calls = []
                 server._custom_tasks_load = lambda s=store: [dict(x) for x in s]
                 server._custom_tasks_save = lambda tasks, s=store: s.__setitem__(slice(None), [dict(x) for x in tasks])
-                server.send_to_session = lambda sid, text, pid=None, calls=calls: calls.append(sid) or {'ok': True}
+                server.send_to_session = lambda sid, text, pid=None, calls=calls, **kw: calls.append(sid) or {'ok': True}
                 server._SCHED_FIRED_MEMO.clear()
                 server._custom_scheduler_tick(now)
                 self.assertEqual(len(calls), expect, (extra, calls))
@@ -421,7 +421,7 @@ class CustomTaskKindTests(unittest.TestCase):
         server._custom_tasks_load = lambda: [dict(x) for x in self.store]
         server._custom_tasks_save = lambda tasks: self.store.__setitem__(slice(None), [dict(x) for x in tasks])
         self.sent = []
-        server.send_to_session = lambda sid, text, pid=None: (self.sent.append((sid, text, pid)) or {'ok': True})
+        server.send_to_session = lambda sid, text, pid=None, **kw: (self.sent.append((sid, text, pid)) or {'ok': True})
         self._real_mech_text = server._task_mechanism_text
         server._task_mechanism_text = lambda: '[[MECH-TEST]]'
         server._SCHED_FIRED_MEMO.clear()
@@ -486,7 +486,7 @@ class CustomTaskKindTests(unittest.TestCase):
         arch_before = len(server._task_archive_load())
         msgs = iter([{'ok': False, 'error': '窗口已不在运行'}, {'ok': True}])
         orig_send = server.send_to_session
-        server.send_to_session = lambda sid, text, pid=None: (self.sent.append(text) or next(msgs))
+        server.send_to_session = lambda sid, text, pid=None, **kw: (self.sent.append(text) or next(msgs))
         try:
             server._custom_task_create(self._base(kind='once', startAt=ms - 60000, endAt=ms + 3600000))
             server._custom_scheduler_tick(now)

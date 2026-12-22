@@ -1,0 +1,1407 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""自动接续（Auto-Continue）离线回归：配置/纪元、触发安全判定、输入保护、替换事务、冲突与重试。
+
+运行：python3 -I tests/test_auto_continue.py
+"""
+import base64
+import json
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+import uuid
+import datetime
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+import server  # noqa: E402
+
+
+class FakeProc:
+    def __init__(self, pid=200, exits=True):
+        self.pid = pid
+        self.exited = False
+        self.exits = exits
+        self.terminated = False
+        self.killed = False
+        self.stdin = None
+        self.stdout = None
+        self.stderr = None
+
+    def poll(self):
+        return 0 if self.exited else None
+
+    def terminate(self):
+        self.terminated = True
+        if self.exits:
+            self.exited = True
+
+    def kill(self):
+        self.killed = True
+        self.exited = True
+
+    def wait(self, timeout=None):
+        if self.exited:
+            return 0
+        if not self.exits:
+            raise subprocess.TimeoutExpired(cmd='fake', timeout=timeout or 0)
+        self.exited = True
+        return 0
+
+
+class FakeTerm:
+    def __init__(self):
+        self.closed = False
+        self.writes = []
+
+    def write(self, data):
+        if self.closed:
+            return False
+        self.writes.append(data)
+        return True
+
+
+def make_win(sid='s1', pid=100, **kw):
+    now = time.time()
+    w = {
+        'kind': 'interactive', 'sessionId': sid, 'pid': pid, 'label': 'W-' + sid,
+        'state': 'waiting', 'state_label': '等待', 'state_reason': '', 'raw_status': 'idle',
+        'status': 'idle', 'waitingFor': None, 'shell_flag': False, 'api_error': False,
+        'managed': True, 'term': False, 'via_router': False, 'cwd': '/tmp', 'model': 'm1',
+        'context_used': 800000, 'context_limit': 1000000, 'context_pct': 80.0,
+        'activity_ts': now - 30, 'opened_ts': now - 100, 'mtime': now - 30, 'size': 100,
+        'key': sid + ':' + str(pid),
+    }
+    w.update(kw)
+    return w
+
+
+class AutoTestBase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tdir = Path(self.tmp.name)
+        self.old_cfg = server.AUTO_CONTINUE_CFG
+        self.old_home = server.HOME
+        server.AUTO_CONTINUE_CFG = self.tdir / 'auto_continue.json'
+        server.HOME = self.tdir
+        with server.AUTO_CONTINUE_LOCK:
+            server.AUTO_CONTINUE_RUNTIME['active_key'] = ''
+            server.AUTO_CONTINUE_RUNTIME['phase'] = {}
+        with server.DRAFT_LOCK:
+            server.DRAFT_STATE.clear()
+        self.old_sess_rec = server._session_record_for
+        server._session_record_for = lambda sid, pid=None: {
+            'sessionId': str(sid), 'pid': int(pid) if pid not in (None, '') else 100,
+            'status': 'idle', 'waitingFor': None}
+        self._auto_reset()
+
+    def tearDown(self):
+        server.AUTO_CONTINUE_CFG = self.old_cfg
+        server.HOME = self.old_home
+        with server.AUTO_CONTINUE_LOCK:
+            server.AUTO_CONTINUE_RUNTIME['active_key'] = ''
+            server.AUTO_CONTINUE_RUNTIME['phase'] = {}
+        with server.DRAFT_LOCK:
+            server.DRAFT_STATE.clear()
+        server._session_record_for = self.old_sess_rec
+        self.tmp.cleanup()
+
+    def _auto_reset(self):
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            self.assertEqual(cfg['enabled'], False)
+            server.AUTO_CONTINUE_RUNTIME['active_key'] = ''
+            server.AUTO_CONTINUE_RUNTIME['phase'] = {}
+
+    def enable(self, threshold=80):
+        r = server._auto_continue_set({'enabled': True, 'threshold': threshold})
+        self.assertTrue(r.get('ok'), r)
+        cfg = server._auto_cfg_read()
+        self.assertTrue(cfg['enabled'])
+        self.assertTrue(cfg['epoch'])
+        return cfg
+
+    def enroll(self, sid='s1', pid=100, term=False):
+        ok = server._auto_register_new_window(sid, pid, term=term, origin='test')
+        self.assertTrue(ok)
+        # 回拨 enrolled_at，模拟“登记后已经过了一个新回合”
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['windows'][sid]['enrolled_at'] = time.time() - 60
+            server._auto_cfg_write_locked(cfg)
+
+    def transcript(self, sid='s1', state='idle', **kw):
+        info = {'last_ts': time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime()),
+                'pending': [], 'pending_user': [], 'model': 'm1', 'requested_model': None,
+                'last_assistant_ts': time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(time.time() - 20)),
+                'context_used': 800000, 'turn_ended': True, 'api_error': False,
+                'last_user_text': '', 'last_user_ts': None, 'sched_text': '', 'sched_ts': None}
+        info.update(kw)
+        return info
+
+    def patched_eval(self, w, rec, cfg, act, now=None, pending=False):
+        with mock.patch.object(server, '_find_session_file', lambda sid: self.tdir / (sid + '.jsonl')), \
+             mock.patch.object(server, '_transcript_activity', lambda p: act), \
+             mock.patch.object(server, '_pending_has', lambda key: pending):
+            f = self.tdir / (w['sessionId'] + '.jsonl')
+            f.write_text('{}\n', encoding='utf-8')
+            live = {w['sessionId']: [w]}
+            return server._auto_eval_window(w, rec, cfg, time.time() if now is None else now, live)
+
+
+class ConfigTests(AutoTestBase):
+    def test_default_disabled(self):
+        self.assertFalse(server._auto_continue_state()['config']['enabled'])
+
+    def test_enable_creates_epoch_and_revision(self):
+        before = server._auto_continue_state()['config']['revision']
+        cfg = self.enable(75)
+        self.assertEqual(cfg['threshold'], 75)
+        self.assertNotEqual(cfg['epoch'], '')
+        self.assertGreater(cfg['revision'], before)
+        st = server._auto_continue_state()['config']
+        self.assertTrue(st['enabled'])
+
+    def test_threshold_validation(self):
+        for bad in (59, 91, 60.5, '80', True, None):
+            r = server._auto_continue_set({'threshold': bad})
+            self.assertFalse(r.get('ok'), bad)
+        for okv in (60, 90, 80):
+            r = server._auto_continue_set({'threshold': okv})
+            self.assertTrue(r.get('ok'), okv)
+            self.assertEqual(r['config']['threshold'], okv)
+
+    def test_enabled_type_validation(self):
+        for bad in (1, 'true', None, 0):
+            r = server._auto_continue_set({'enabled': bad})
+            self.assertFalse(r.get('ok'), bad)
+
+    def test_revision_conflict(self):
+        server._auto_continue_set({'threshold': 70})
+        rev = server._auto_continue_state()['config']['revision']
+        r = server._auto_continue_set({'threshold': 85, 'revision': rev - 1})
+        self.assertFalse(r.get('ok'))
+        self.assertTrue(r.get('revision_conflict'))
+        ok = server._auto_continue_set({'threshold': 85, 'revision': rev})
+        self.assertTrue(ok.get('ok'))
+        self.assertEqual(ok['config']['threshold'], 85)
+
+    def test_disable_clears_epoch_and_slots(self):
+        self.enable()
+        self.enroll('s1', 100)
+        r = server._auto_continue_set({'enabled': False})
+        self.assertTrue(r.get('ok'))
+        cfg = server._auto_cfg_read()
+        self.assertFalse(cfg['enabled'])
+        self.assertEqual(cfg['epoch'], '')
+        self.assertEqual(cfg['windows'], {})
+
+    def test_reenable_is_new_epoch(self):
+        self.enable()
+        e1 = server._auto_cfg_read()['epoch']
+        self.enroll('s1', 100)
+        server._auto_continue_set({'enabled': False})
+        self.enable()
+        e2 = server._auto_cfg_read()['epoch']
+        self.assertNotEqual(e1, e2)
+        self.assertEqual(server._auto_cfg_read()['windows'], {})
+
+    def test_corrupt_or_bad_version_defaults_disabled(self):
+        server.AUTO_CONTINUE_CFG.write_text('not-json', encoding='utf-8')
+        self.assertFalse(server._auto_cfg_read()['enabled'])
+        server.AUTO_CONTINUE_CFG.write_text(json.dumps({'version': 99, 'enabled': True, 'threshold': 60}), encoding='utf-8')
+        self.assertFalse(server._auto_cfg_read()['enabled'])
+
+    def test_enroll_only_when_enabled(self):
+        self.assertFalse(server._auto_register_new_window('s1', 100))
+        self.enable()
+        self.assertTrue(server._auto_register_new_window('s1', 100))
+        rec = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(rec['pid'], 100)
+        self.assertEqual(rec['generation'], 0)
+        self.assertEqual(rec['epoch'], server._auto_cfg_read()['epoch'])
+
+
+class EvalTests(AutoTestBase):
+    def _env(self, w, act=None, threshold=80):
+        cfg = self.enable(threshold)
+        self.enroll(w['sessionId'], w['pid'], term=bool(w.get('term')))
+        rec = cfg['windows'].get(w['sessionId']) or server._auto_cfg_read()['windows'][w['sessionId']]
+        return cfg, rec, act or self.transcript(w['sessionId'])
+
+    def test_basic_ready(self):
+        w = make_win()
+        cfg, rec, act = self._env(w)
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertTrue(ok, code)
+
+    def test_raw_threshold_strict(self):
+        w = make_win(context_used=599999, context_limit=1000000, context_pct=60.0)
+        cfg, rec, act = self._env(w, threshold=60)
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'below')
+        w2 = make_win(context_used=600000, context_limit=1000000, context_pct=60.0)
+        ok2, code2, _ = self.patched_eval(w2, rec, cfg, act)
+        self.assertTrue(ok2, code2)
+
+    def test_scheduled_not_eligible(self):
+        w = make_win(state='scheduled', state_label='定时任务')
+        cfg, rec, act = self._env(w)
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'scheduled')
+
+    def test_raw_status_must_be_idle(self):
+        for raw in ('busy', '', None, 'shell'):
+            w = make_win(raw_status=raw)
+            cfg, rec, act = self._env(w)
+            ok, code, _ = self.patched_eval(w, rec, cfg, act)
+            self.assertFalse(ok, raw)
+            self.assertEqual(code, 'raw_status')
+
+    def test_needs_user_running_api_error_pending(self):
+        cases = [
+            (make_win(state='needs_user', raw_status='waiting'), 'state'),
+            (make_win(state='running'), 'state'),
+            (make_win(api_error=True), 'api_error'),
+            (make_win(waitingFor='permission'), 'needs_user'),
+        ]
+        for w, want in cases:
+            cfg, rec, act = self._env(w)
+            ok, code, _ = self.patched_eval(w, rec, cfg, act)
+            self.assertFalse(ok, want)
+            self.assertEqual(code, want)
+        w = make_win()
+        cfg, rec, act = self._env(w)
+        act2 = dict(act, pending=['Bash'])
+        ok, code, _ = self.patched_eval(w, rec, cfg, act2)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'pending')
+
+    def test_external_background_routed(self):
+        w = make_win(managed=False)
+        cfg = self.enable(80)
+        ok, code, _ = self.patched_eval(w, None, cfg, self.transcript())
+        self.assertFalse(ok)
+        self.assertEqual(code, 'external')
+        wb = make_win(kind='background')
+        ok, code, _ = self.patched_eval(wb, None, cfg, self.transcript())
+        self.assertFalse(ok)
+        self.assertEqual(code, 'background')
+        wr = make_win(via_router=True)
+        cfg2, rec2, act2 = self._env(wr)
+        ok, code, _ = self.patched_eval(wr, rec2, cfg2, act2)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'routed')
+
+    def test_no_new_turn_blocks(self):
+        w = make_win()
+        cfg, rec, act = self._env(w)
+        rec = dict(rec, enrolled_at=time.time() + 5)
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'no_new_turn')
+
+    def test_quiet_period(self):
+        w = make_win(activity_ts=time.time() - 2)
+        cfg, rec, act = self._env(w)
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'quiet')
+
+    def test_chain_paused_until_real_user_input(self):
+        w = make_win()
+        cfg, rec, act = self._env(w)
+        rec['generation'] = 1
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'chain_paused')
+        user_ts = time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime())
+        ok2, code2, _ = self.patched_eval(w, rec, cfg, dict(act, last_user_ts=user_ts))
+        self.assertTrue(ok2, code2)
+
+    def test_rate_limit_two_per_30min(self):
+        w = make_win()
+        cfg, rec, act = self._env(w)
+        rec['recent_continues'] = [time.time() - 100, time.time() - 50]
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'rate_limited')
+
+    def test_attempts_and_backoff(self):
+        w = make_win()
+        cfg, rec, act = self._env(w)
+        rec['attempts'] = 3
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'failed')
+        rec['attempts'] = 0
+        rec['next_retry_at'] = time.time() + 30
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'backoff')
+
+    def test_draft_and_pending_queue_block(self):
+        w = make_win()
+        cfg, rec, act = self._env(w)
+        server._auto_set_draft({'sessionId': 's1', 'pid': 100, 'hasDraft': True})
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'draft')
+        server._auto_set_draft({'sessionId': 's1', 'pid': 100, 'hasDraft': False})
+        ok2, code2, _ = self.patched_eval(w, rec, cfg, act, pending=True)
+        self.assertFalse(ok2)
+        self.assertEqual(code2, 'pending_queue')
+
+    def test_term_input_tracking(self):
+        ts = server.TermSession('s1', FakeProc(), 0)
+        ts.write = lambda data: True
+        with mock.patch.object(server, '_term_get', lambda sid: ts):
+            w = make_win(term=True)
+            cfg, rec, act = self._env(w)
+            self.assertTrue(server._term_input('s1', base64.b64encode('abc'.encode()).decode()).get('ok'))
+            self.assertTrue(ts.input_dirty)
+            ok, code, _ = self.patched_eval(w, rec, cfg, act)
+            self.assertFalse(ok)
+            self.assertEqual(code, 'term_input')
+            self.assertTrue(server._term_input('s1', base64.b64encode(b'\r').decode()).get('ok'))
+            self.assertFalse(ts.input_dirty)
+            ok2, code2, _ = self.patched_eval(w, rec, cfg, act)
+            self.assertFalse(ok2)  # 刚回车，需静默期
+            self.assertEqual(code2, 'term_quiet')
+
+    def test_epoch_mismatch_not_enrolled(self):
+        w = make_win()
+        cfg, rec, act = self._env(w)
+        rec['epoch'] = 'old-epoch'
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'not_enrolled')
+
+
+class ReplaceTests(AutoTestBase):
+    def _managed_info(self, **kw):
+        info = {'pid': 100, 'cwd': '/tmp', 'model': 'm1', 'name': 'win1', 'skip_perms': True,
+                'term': False, 'via_router': False}
+        info.update(kw)
+        return info
+
+    def _old_win(self, **kw):
+        return make_win(**kw)
+
+    def _run_replace(self, *, term=False, confirm=(True, ''), close_result=None, spawn_ok=True,
+                     second_windows=None, auto=False, via_router=False):
+        w = self._old_win(term=term)
+        minfo = self._managed_info(term=term, via_router=via_router)
+        term_obj = FakeTerm() if term else None
+        if term:
+            minfo['term_obj'] = term_obj
+        proc = FakeProc(100)
+        old_info = dict(minfo, proc=proc)
+        new_info = {'pid': 201, 'proc': FakeProc(201), 'term': term, 'term_obj': FakeTerm() if term else None}
+        windows_calls = {'n': 0}
+
+        def list_windows():
+            windows_calls['n'] += 1
+            if second_windows is not None and windows_calls['n'] >= 2:
+                return {'windows': second_windows}
+            return {'windows': [w]}
+
+        def spawn_managed(**kw):
+            if not spawn_ok:
+                return {'ok': False, 'error': 'spawn boom', 'code': 'spawn_failed'}
+            return {'ok': True, 'sessionId': 'new-s1', 'pid': 201, 'cwd': kw.get('cwd')}
+
+        def term_spawn(**kw):
+            if not spawn_ok:
+                return {'ok': False, 'error': 'term boom'}
+            return {'ok': True, 'sessionId': 'new-s1', 'pid': 201, 'cwd': kw.get('cwd'), 'term': True}
+
+        def lookup(sid):
+            if sid == 's1':
+                return old_info
+            if sid == 'new-s1':
+                return new_info
+            return None
+
+        close_calls = []
+
+        def close_owned(sid, pid, term_obj_=None):
+            close_calls.append((sid, pid, term_obj_))
+            if close_result:
+                return close_result
+            proc.terminate()
+            return {'ok': True}
+
+        with mock.patch.object(server, 'list_windows', list_windows), \
+             mock.patch.object(server, '_managed_lookup', lookup), \
+             mock.patch.object(server, '_spawn_preflight', lambda cwd, via: ''), \
+             mock.patch.object(server, '_spawn_managed', spawn_managed), \
+             mock.patch.object(server, '_term_spawn', term_spawn), \
+             mock.patch.object(server, '_managed_send', lambda sid, text, **kw: {'ok': True, 'via': 'stdin'}), \
+             mock.patch.object(server, '_auto_confirm_delivery', lambda sid, pid, prompt, timeout=None: confirm), \
+             mock.patch.object(server, '_auto_close_owned', close_owned), \
+             mock.patch.object(server, '_pending_has', lambda key: False):
+            res = server._replace_window_with_prompt('s1', 100, '请接续测试任务', auto=auto)
+        return res, proc, term_obj, close_calls
+
+    def test_managed_success_preserves_settings_and_transfers_slot(self):
+        self.enable(80)
+        self.enroll('s1', 100)
+        old_rec = server._auto_cfg_read()['windows']['s1']
+        res, proc, _, close_calls = self._run_replace(auto=True)
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('sessionId'), 'new-s1')
+        self.assertEqual(proc.terminated, True)
+        self.assertEqual(len(close_calls), 1)
+        cfg = server._auto_cfg_read()
+        self.assertNotIn('s1', cfg['windows'])
+        self.assertIn('new-s1', cfg['windows'])
+        nr = cfg['windows']['new-s1']
+        self.assertEqual(nr['slot_id'], old_rec['slot_id'])
+        self.assertEqual(nr['generation'], 1)
+        self.assertEqual(nr['epoch'], old_rec['epoch'])
+        self.assertEqual(nr['term'], False)
+
+    def test_term_success_keeps_term_and_termobj_identity(self):
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        res, proc, tobj, close_calls = self._run_replace(term=True)
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('term'), True)
+        self.assertEqual(close_calls[0][0], 's1')
+        self.assertIs(close_calls[0][2], tobj)
+        self.assertEqual(server._auto_cfg_read()['windows']['new-s1']['term'], True)
+
+    def test_spawn_fail_keeps_old_and_no_close(self):
+        self.enable(80); self.enroll('s1', 100)
+        res, proc, _, close_calls = self._run_replace(spawn_ok=False)
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(close_calls, [])
+        self.assertFalse(proc.terminated)
+
+    def test_delivery_unknown_keeps_both(self):
+        self.enable(80); self.enroll('s1', 100)
+        res, proc, _, close_calls = self._run_replace(confirm=(False, 'timeout'))
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(res.get('code'), 'delivery_unknown')
+        self.assertEqual(close_calls, [])
+        self.assertFalse(proc.terminated)
+
+    def test_close_conflict_keeps_both(self):
+        self.enable(80); self.enroll('s1', 100)
+        res, proc, _, close_calls = self._run_replace(close_result={'ok': False, 'code': 'close_timeout', 'error': '超时'})
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(res.get('code'), 'close_conflict')
+        self.assertEqual(len(close_calls), 1)
+        self.assertIn('s1', server._auto_cfg_read()['windows'])
+
+    def test_old_state_changed_after_delivery_conflict(self):
+        self.enable(80); self.enroll('s1', 100)
+        changed = [self._old_win(state='running', raw_status='busy', state_label='运行中')]
+        res, proc, _, close_calls = self._run_replace(second_windows=changed)
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(res.get('code'), 'conflict')
+        self.assertEqual(close_calls, [])
+        self.assertFalse(proc.terminated)
+
+    def test_routed_auto_rejected(self):
+        self.enable(80); self.enroll('s1', 100)
+        res, proc, _, close_calls = self._run_replace(auto=True, via_router=True)
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(res.get('code'), 'routed')
+        self.assertEqual(close_calls, [])
+
+    def test_old_window_scheduled_during_handoff_keeps_both(self):
+        # P0-08：交付等待/关闭前旧窗口开始执行定时任务 → 不得关闭旧窗，双方保留
+        self.enable(80); self.enroll('s1', 100)
+        sched = [make_win(state='scheduled', state_label='定时任务')]
+        res, proc, _, close_calls = self._run_replace(auto=True, second_windows=sched)
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(res.get('code'), 'conflict')
+        self.assertEqual(close_calls, [])
+        self.assertFalse(proc.terminated)
+
+
+class CloseOwnedTests(AutoTestBase):
+    def test_missing_info_never_falls_back(self):
+        with mock.patch.object(server, '_managed_lookup', lambda sid: None), \
+             mock.patch.object(server, '_close_external') as m:
+            r = server._auto_close_owned('s1', 100)
+        self.assertFalse(r.get('ok'))
+        self.assertEqual(r.get('code'), 'not_managed')
+        m.assert_not_called()
+
+    def test_pid_mismatch_rejected(self):
+        info = {'pid': 100, 'proc': FakeProc(100)}
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info):
+            r = server._auto_close_owned('s1', 999)
+        self.assertEqual(r.get('code'), 'target_mismatch')
+        self.assertFalse(info['proc'].terminated)
+
+    def test_termobj_mismatch_rejected(self):
+        info = {'pid': 100, 'proc': FakeProc(100), 'term': True, 'term_obj': FakeTerm()}
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info):
+            r = server._auto_close_owned('s1', 100, FakeTerm())
+        self.assertEqual(r.get('code'), 'target_mismatch')
+        self.assertFalse(info['proc'].terminated)
+
+    def test_timeout_does_not_kill(self):
+        proc = FakeProc(100, exits=False)
+        info = {'pid': 100, 'proc': proc}
+        calls = {'n': 0}
+
+        def lookup(sid):
+            calls['n'] += 1
+            return info
+        with mock.patch.object(server, '_managed_lookup', lookup):
+            r = server._auto_close_owned('s1', 100)
+        self.assertFalse(r.get('ok'))
+        self.assertEqual(r.get('code'), 'close_timeout')
+        self.assertTrue(proc.terminated)
+        self.assertFalse(proc.killed)
+
+    def test_success_removes_managed(self):
+        proc = FakeProc(100)
+        info = {'pid': 100, 'proc': proc}
+        with server.MANAGED_LOCK:
+            server.MANAGED['s1'] = info
+        try:
+            with mock.patch.object(server, '_managed_lookup', lambda sid: info if sid == 's1' else None):
+                r = server._auto_close_owned('s1', 100)
+            self.assertTrue(r.get('ok'))
+            with server.MANAGED_LOCK:
+                self.assertNotIn('s1', server.MANAGED)
+        finally:
+            with server.MANAGED_LOCK:
+                server.MANAGED.pop('s1', None)
+
+
+class TickAndWorkerTests(AutoTestBase):
+    def setUp(self):
+        super().setUp()
+        self.w = make_win()
+        self.f = self.tdir / 's1.jsonl'
+        self.f.write_text('{}\n', encoding='utf-8')
+
+    def _patch_env(self, act=None):
+        act = act or self.transcript('s1')
+        self.enable(80)
+        self.enroll('s1', 100)
+        return act
+
+    def test_tick_starts_one_worker_and_persists_inflight(self):
+        act = self._patch_env()
+        fake_threads = []
+
+        class FT:
+            def __init__(self, target=None, args=(), **kw):
+                fake_threads.append((target, args, kw))
+            def start(self):
+                pass
+
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [self.w]}), \
+             mock.patch.object(server, '_find_session_file', lambda sid: self.f), \
+             mock.patch.object(server, '_transcript_activity', lambda p: act), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: {'pid': 100, 'proc': FakeProc(100), 'cwd': '/tmp', 'model': 'm1', 'name': 'W', 'skip_perms': True, 'term': False}), \
+             mock.patch.object(server, '_pending_has', lambda key: False), \
+             mock.patch.object(server.threading, 'Thread', FT):
+            r = server._auto_continue_tick()
+            r2 = server._auto_continue_tick()
+        self.assertTrue(r.get('started'), r)
+        self.assertTrue(r2.get('busy'))
+        self.assertEqual(len(fake_threads), 1)
+        rec = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(rec['in_flight']['phase'], 'generating')
+        with server.AUTO_CONTINUE_LOCK:
+            server.AUTO_CONTINUE_RUNTIME['active_key'] = ''
+            server.AUTO_CONTINUE_RUNTIME['phase'] = {}
+
+    def test_tick_skips_when_disabled_or_no_candidate(self):
+        self.assertFalse(server._auto_continue_tick().get('started'))
+        self._patch_env()
+        w = make_win(state='running')
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [w]}), \
+             mock.patch.object(server, '_find_session_file', lambda sid: self.f), \
+             mock.patch.object(server, '_transcript_activity', lambda p: self.transcript()):
+            r = server._auto_continue_tick()
+        self.assertFalse(r.get('started'))
+
+    def test_interrupted_inflight_paused_on_restart(self):
+        self.enable(80); self.enroll('s1', 100)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['windows']['s1']['in_flight'] = {'phase': 'dispatching', 'started_at': server.AUTO_PROCESS_START - 5, 'turn_ts': 0}
+            server._auto_cfg_write_locked(cfg)
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [self.w]}):
+            server._auto_continue_tick()
+        rec = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(rec['paused_reason'], 'interrupted')
+        self.assertIsNone(rec['in_flight'])
+        evs = server._auto_cfg_read()['events']
+        self.assertEqual(evs[-1]['status'], 'conflict')
+
+    def _worker_common_patches(self, *, cont=None, verify=(True, ''), replace=None):
+        cont = cont or {'ok': True, 'source': 'model', 'prompt': '请接续测试任务'}
+        replace = replace or {'ok': True, 'sessionId': 'new-s1', 'pid': 201, 'term': False}
+        snapshot = {'sid': 's1', 'pid': 100, 'key': 's1:100', 'label': 'W-s1', 'term': False,
+                    'pct': 80.0, 'threshold': 80, 'epoch': server._auto_cfg_read()['epoch'],
+                    'slot_id': 'slot1', 'gen': 0, 'enrolled_at': 0, 'size': 2,
+                    'mtime_ns': 1, 'started_at': time.time(), 'last_asst': 1}
+        return cont, replace, snapshot
+
+    def test_worker_model_fail_local_fallback_not_auto_replaced(self):
+        self.enable(80); self.enroll('s1', 100)
+        cont, replace, snap = self._worker_common_patches(cont={'ok': True, 'source': 'local', 'prompt': 'local', 'warning': 'x'})
+        with mock.patch.object(server, '_session_continuation', lambda sid: cont), \
+             mock.patch.object(server, '_replace_window_with_prompt') as mrep, \
+             mock.patch.object(server, '_auto_verify_snapshot', lambda s: (True, '')):
+            r = server._auto_worker(snap)
+        self.assertFalse(r.get('ok'))
+        mrep.assert_not_called()
+        rec = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(rec['attempts'], 1)
+        self.assertGreater(rec['next_retry_at'], time.time())
+
+    def test_worker_success_records_event(self):
+        self.enable(80); self.enroll('s1', 100)
+        cont, replace, snap = self._worker_common_patches()
+        with mock.patch.object(server, '_session_continuation', lambda sid: cont), \
+             mock.patch.object(server, '_auto_verify_snapshot', lambda s: (True, '')), \
+             mock.patch.object(server, '_replace_window_with_prompt', lambda sid, pid, prompt, auto=False, snapshot=None: replace):
+            r = server._auto_worker(snap)
+        self.assertTrue(r.get('ok'), r)
+        evs = server._auto_cfg_read()['events']
+        self.assertEqual(evs[-1]['status'], 'ok')
+        self.assertEqual(evs[-1]['new_sid'], 'new-s1')
+
+    def test_worker_stale_clears_inflight_no_failure(self):
+        self.enable(80); self.enroll('s1', 100)
+        cont, replace, snap = self._worker_common_patches()
+        with mock.patch.object(server, '_session_continuation', lambda sid: cont), \
+             mock.patch.object(server, '_auto_verify_snapshot', lambda s: (False, 'changed')), \
+             mock.patch.object(server, '_replace_window_with_prompt') as mrep:
+            r = server._auto_worker(snap)
+        self.assertEqual(r.get('code'), 'stale')
+        mrep.assert_not_called()
+        rec = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(rec['attempts'], 0)
+
+    def test_worker_delivery_unknown_pauses_slot(self):
+        self.enable(80); self.enroll('s1', 100)
+        cont, replace, snap = self._worker_common_patches(replace={'ok': False, 'code': 'delivery_unknown', 'sessionId': 'new-s1', 'pid': 201, 'error': '未确认'})
+        with mock.patch.object(server, '_session_continuation', lambda sid: cont), \
+             mock.patch.object(server, '_auto_verify_snapshot', lambda s: (True, '')), \
+             mock.patch.object(server, '_replace_window_with_prompt', lambda sid, pid, prompt, auto=False, snapshot=None: replace):
+            r = server._auto_worker(snap)
+        self.assertFalse(r.get('ok'))
+        rec = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(rec['paused_reason'], 'delivery_unknown')
+        self.assertEqual(server._auto_cfg_read()['events'][-1]['status'], 'conflict')
+
+    def test_retry_clears_pause_and_attempts(self):
+        self.enable(80); self.enroll('s1', 100)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['windows']['s1'].update({'attempts': 3, 'paused_reason': 'delivery_unknown', 'last_error': 'x'})
+            server._auto_cfg_write_locked(cfg)
+        r = server._auto_continue_retry('s1', 100)
+        self.assertTrue(r.get('ok'))
+        rec = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(rec['attempts'], 0)
+        self.assertEqual(rec['paused_reason'], '')
+
+    def test_delivery_confirmation_matches_transcript(self):
+        prompt = '请接续测试任务：核对  文件与下一步'
+        f = self.tdir / 'new.jsonl'
+        f.write_text(json.dumps({'type': 'user', 'timestamp': '2026-12-22T00:00:00.000Z',
+                                 'message': {'role': 'user', 'content': [
+            {'type': 'text', 'text': prompt}]}}, ensure_ascii=False) + '\n', encoding='utf-8')
+        info = {'pid': 201, 'proc': FakeProc(201)}
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info), \
+             mock.patch.object(server, '_find_session_file', lambda sid: f):
+            ok, why, uts = server._auto_confirm_delivery('new-s1', 201, prompt, timeout=0.3)
+        self.assertTrue(ok, why)
+        self.assertGreater(uts, 0)
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info), \
+             mock.patch.object(server, '_find_session_file', lambda sid: f):
+            ok2, why2, _ = server._auto_confirm_delivery('new-s1', 201, '完全不同的提示词内容', timeout=0.1)
+        self.assertFalse(ok2)
+
+    def test_delivery_confirmation_process_exited(self):
+        with mock.patch.object(server, '_managed_lookup', lambda sid: None):
+            ok, why, _ = server._auto_confirm_delivery('new-s1', 201, '请接续', timeout=0.2)
+        self.assertFalse(ok)
+        self.assertEqual(why, 'process_exited')
+
+    def test_transfer_slot_enrolled_before_prompt_ts(self):
+        self.enable(80)
+        self.enroll('s1', 100)
+        # 固定小数位，避免 %S 截断把 assistant 秒级时间戳取整成 ≤ enrolled_at 的偶发误判
+        prompt_ts = float(int(time.time()) - 1) + 0.2
+        rec = server._auto_transfer_slot('s1', 100, 's2', 200, term=False, is_auto=True, user_ts=prompt_ts)
+        self.assertLessEqual(rec['enrolled_at'], prompt_ts)
+        self.assertEqual(rec['initial_user_ts'], prompt_ts)
+        win = make_win(sid='s2', pid=200)
+        act = self.transcript('s2', last_assistant_ts=time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(prompt_ts + 0.9)),
+                              last_user_ts=time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(prompt_ts)))
+        cfg = server._auto_cfg_read()
+        # 首轮已回复、但只有初始提示词（无新用户消息）→ 处于 chain_paused（但不再误报无新回合）
+        with mock.patch.object(server, '_find_session_file', lambda sid: self.tdir / (sid + '.jsonl')), \
+             mock.patch.object(server, '_transcript_activity', lambda p: act), \
+             mock.patch.object(server, '_pending_has', lambda key: False):
+            (self.tdir / 's2.jsonl').write_text('{}\n', encoding='utf-8')
+            ok, code, _ = server._auto_eval_window(win, rec, cfg, time.time(), {'s2': [win]})
+        self.assertFalse(ok)
+        self.assertEqual(code, 'chain_paused')
+
+    def test_transfer_slot_manual_preserves_generation_auto_increments(self):
+        self.enable(80)
+        self.enroll('s1', 100)
+        r1 = server._auto_transfer_slot('s1', 100, 's2', 200, term=False, is_auto=False)
+        self.assertEqual(r1['generation'], 0)
+        self.assertEqual(r1['slot_id'], server._auto_cfg_read()['windows']['s2']['slot_id'])
+        r2 = server._auto_transfer_slot('s2', 200, 's3', 300, term=True, is_auto=True)
+        self.assertEqual(r2['generation'], 1)
+        self.assertEqual(len(r2['recent_continues']), 1)
+        self.assertEqual(r2['term'], True)
+        # 旧窗口未登记（开关前创建）→ 手动/自动都不产生新登记
+        self.assertIsNone(server._auto_transfer_slot('nope', 1, 's4', 400, term=False, is_auto=True))
+        self.assertNotIn('s4', server._auto_cfg_read()['windows'])
+
+    def test_transcript_activity_last_assistant_ts(self):
+        f = self.tdir / 'real.jsonl'
+        lines = [
+            json.dumps({'type': 'user', 'timestamp': '2026-12-21T10:00:00.000Z', 'message': {'role': 'user', 'content': 'hi'}}),
+            json.dumps({'type': 'assistant', 'timestamp': '2026-12-21T10:00:05.000Z',
+                        'message': {'role': 'assistant', 'model': 'm1', 'content': [{'type': 'text', 'text': 'ok'}],
+                                    'usage': {'input_tokens': 10, 'cache_read_input_tokens': 90, 'cache_creation_input_tokens': 0}}}),
+        ]
+        f.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        act = server._transcript_activity(f)
+        self.assertEqual(act['last_assistant_ts'], '2026-12-21T10:00:05.000Z')
+        self.assertEqual(act['context_used'], 100)
+
+
+class AutoHttpApiTests(unittest.TestCase):
+    """隔离 HOME + 真实 server.py 子进程：GET/POST /api/auto_continue 持久化与参数校验。"""
+
+    def setUp(self):
+        sys.path.insert(0, str(REPO / 'tests'))
+        from test_headless_backend import _ServerProc
+        self.tmp = tempfile.TemporaryDirectory(prefix='helm-auto-http-')
+        self.home = Path(self.tmp.name)
+        self.srv = _ServerProc(self.home)
+        self.srv.wait_ready()
+
+    def tearDown(self):
+        self.srv.stop()
+        self.tmp.cleanup()
+
+    def test_config_api_roundtrip_and_persistence(self):
+        d = self.srv.get('/api/auto_continue')
+        self.assertTrue(d.get('ok'))
+        self.assertFalse(d['config']['enabled'])
+        # 校验：非法阈值拒绝且不落盘
+        for bad in ({'threshold': 59}, {'threshold': 91}, {'threshold': 70.5}, {'threshold': '80'}):
+            r = self.srv.post('/api/auto_continue', bad)
+            self.assertFalse(r.get('ok'), bad)
+        r = self.srv.post('/api/auto_continue', {'enabled': True, 'threshold': 65})
+        self.assertTrue(r.get('ok'), r)
+        self.assertTrue(r['config']['enabled'])
+        self.assertEqual(r['config']['threshold'], 65)
+        self.assertTrue(r['config']['epoch'])
+        # 再次 GET 仍持久化
+        d2 = self.srv.get('/api/auto_continue')
+        self.assertTrue(d2['config']['enabled'])
+        self.assertEqual(d2['config']['threshold'], 65)
+        cfgf = self.home / '.config' / 'claude-local-view' / 'auto_continue.json'
+        self.assertTrue(cfgf.is_file())
+        saved = json.loads(cfgf.read_text(encoding='utf-8'))
+        self.assertEqual(saved['version'], server.AUTO_VERSION)
+        self.assertEqual(saved['threshold'], 65)
+        # 阈值更新（带 revision 乐观锁）
+        rev = d2['config']['revision']
+        r2 = self.srv.post('/api/auto_continue', {'threshold': 85, 'revision': rev - 1})
+        self.assertFalse(r2.get('ok'))
+        r3 = self.srv.post('/api/auto_continue', {'threshold': 85, 'revision': rev})
+        self.assertTrue(r3.get('ok'), r3)
+        self.assertEqual(r3['config']['threshold'], 85)
+        # 写前快照生成
+        snaps = list((self.home / '.claude').glob('snapshot-*-auto-continue/auto_continue.json'))
+        self.assertTrue(snaps, '配置变动应留快照')
+        # 关闭后清空纪元与登记
+        r4 = self.srv.post('/api/auto_continue', {'enabled': False})
+        self.assertTrue(r4.get('ok'))
+        d5 = self.srv.get('/api/auto_continue')
+        self.assertFalse(d5['config']['enabled'])
+        self.assertEqual(d5['config']['epoch'], '')
+
+    def test_draft_endpoint_validation(self):
+        r = self.srv.post('/api/auto_continue/draft', {'sessionId': 's1', 'pid': 1, 'hasDraft': True})
+        self.assertTrue(r.get('ok'), r)
+        bad = self.srv.post('/api/auto_continue/draft', {'sessionId': 's1', 'pid': 1, 'hasDraft': 'yes'})
+        self.assertFalse(bad.get('ok'))
+
+    def test_cross_origin_rejected(self):
+        import urllib.error
+        import urllib.request
+        port = self.srv.port
+        req = urllib.request.Request(f'http://127.0.0.1:{port}/api/auto_continue',
+                                     data=json.dumps({'enabled': True}).encode('utf-8'),
+                                     headers={'Content-Type': 'application/json', 'Origin': 'http://evil.example'})
+        with self.assertRaises(urllib.error.HTTPError) as cm:
+            urllib.request.urlopen(req, timeout=5)
+        self.assertEqual(cm.exception.code, 403)
+
+    def test_retry_unknown_session_rejected(self):
+        r = self.srv.post('/api/auto_continue/retry', {'sessionId': 'nope'})
+        self.assertFalse(r.get('ok'))
+
+
+class ScheduledGateTests(AutoTestBase):
+    """P0-08 定时任务 ↔ 自动接续 窗口级互斥门回归。"""
+
+    def setUp(self):
+        super().setUp()
+        with server.SCHED_AUTO_GATE_LOCK:
+            server.SCHED_AUTO_GATE.clear()
+        with server.SCHED_DISPATCH_LOCK:
+            server.SCHED_DISPATCH.clear()
+        with server.PENDING_LOCK:
+            server.PENDING.clear()
+            server._PENDING_INFLIGHT.clear()
+            server._PENDING_GATES.clear()
+            server._PENDING_LOADED = False
+        with server._RECENT_LOCK:
+            server._RECENT_SEND_IDS.clear()
+        self.old_pending_cfg = server.PENDING_CFG
+        server.PENDING_CFG = self.tdir / 'pending_queue.json'
+        self.sent = []
+        self.busy = False
+        self.res = {'ok': True, 'via': 'stdin'}
+        self.orig_fns = (server._managed_lookup, server._live_records_for_sid, server._window_busy,
+                         server._deliver_now, server._ensure_pending_loop, server._find_session_file,
+                         server._session_record_for, server._transcript_progress_after,
+                         server._native_scheduled_tasks)
+        base_info = lambda pid: {'pid': pid, 'cwd': '/tmp', 'model': 'm1', 'name': 'w',
+                                 'skip_perms': True, 'term': False, 'via_router': False}
+        server._managed_lookup = lambda sid: (base_info(100) if sid == 's1'
+                                              else (base_info(201) if sid == 'new-s1' else None))
+        server._live_records_for_sid = lambda sid: []
+        server._window_busy = lambda sid, pid=None: self.busy
+        server._deliver_now = lambda sid, pid_s, text, images=None, msg_uuid=None: (
+            self.sent.append((sid, pid_s, text)) or dict(self.res))
+        server._ensure_pending_loop = lambda: None
+        server._find_session_file = lambda sid: None
+        server._session_record_for = lambda sid, pid=None: {'sessionId': str(sid), 'pid': int(pid) if pid not in (None, '') else 100, 'status': 'idle', 'waitingFor': None}
+        server._transcript_progress_after = lambda sid, since: True
+        server._native_scheduled_tasks = lambda: []
+
+    def tearDown(self):
+        (server._managed_lookup, server._live_records_for_sid, server._window_busy,
+         server._deliver_now, server._ensure_pending_loop, server._find_session_file,
+         server._session_record_for, server._transcript_progress_after,
+         server._native_scheduled_tasks) = self.orig_fns
+        server.PENDING_CFG = self.old_pending_cfg
+        with server.SCHED_AUTO_GATE_LOCK:
+            server.SCHED_AUTO_GATE.clear()
+        with server.SCHED_DISPATCH_LOCK:
+            server.SCHED_DISPATCH.clear()
+        with server.PENDING_LOCK:
+            server.PENDING.clear()
+            server._PENDING_INFLIGHT.clear()
+            server._PENDING_GATES.clear()
+            server._PENDING_LOADED = False
+        super().tearDown()
+
+    def _snap(self, cont=None, replace=None):
+        cont = cont or {'ok': True, 'source': 'model', 'prompt': '请接续测试任务'}
+        replace = replace or {'ok': True, 'sessionId': 'new-s1', 'pid': 201, 'term': False}
+        snap = {'sid': 's1', 'pid': 100, 'key': 's1:100', 'label': 'W-s1', 'term': False,
+                'pct': 80.0, 'threshold': 80, 'epoch': server._auto_cfg_read()['epoch'],
+                'slot_id': 'slot1', 'gen': 0, 'enrolled_at': 0, 'size': 2,
+                'mtime_ns': 1, 'started_at': time.time(), 'last_asst': 1}
+        return cont, replace, snap
+
+    def test_sched_claim_blocks_auto_claim(self):
+        tok = server._sched_gate_sched_claim('s1', '夜班定时任务', wait=0)
+        self.assertTrue(tok)
+        tok2, why = server._auto_gate_claim('s1', 100)
+        self.assertEqual(tok2, '')
+        self.assertIn('定时任务', why)
+        server._sched_gate_release('s1', tok)
+        tok3, why3 = server._auto_gate_claim('s1', 100)
+        self.assertTrue(tok3, why3)
+        server._sched_gate_release('s1', tok3)
+        self.assertNotIn('s1', server.SCHED_AUTO_GATE)
+
+    def test_worker_aborts_when_scheduled_claim_held(self):
+        self.enable(80); self.enroll('s1', 100)
+        tok = server._sched_gate_sched_claim('s1', '夜班定时任务', wait=0)
+        try:
+            cont, replace, snap = self._snap()
+            with mock.patch.object(server, '_session_continuation', lambda sid: cont), \
+                 mock.patch.object(server, '_auto_verify_snapshot', lambda s: (True, '')), \
+                 mock.patch.object(server, '_replace_window_with_prompt') as mrep:
+                r = server._auto_worker(snap)
+            self.assertFalse(r.get('ok'))
+            self.assertEqual(r.get('code'), 'scheduled')
+            mrep.assert_not_called()
+            rec = server._auto_cfg_read()['windows']['s1']
+            self.assertEqual(rec['attempts'], 0)
+            self.assertIsNone(rec['in_flight'])
+        finally:
+            server._sched_gate_release('s1', tok)
+
+    def test_worker_holds_gate_during_replace_and_releases(self):
+        self.enable(80); self.enroll('s1', 100)
+        cont, replace, snap = self._snap()
+        seen = {}
+
+        def fake_replace(sid, pid, prompt, auto=False, snapshot=None):
+            with server.SCHED_AUTO_GATE_LOCK:
+                seen['owner'] = (server.SCHED_AUTO_GATE.get('s1') or {}).get('owner')
+            return replace
+
+        with mock.patch.object(server, '_session_continuation', lambda sid: cont), \
+             mock.patch.object(server, '_auto_verify_snapshot', lambda s: (True, '')), \
+             mock.patch.object(server, '_replace_window_with_prompt', fake_replace):
+            r = server._auto_worker(snap)
+        self.assertTrue(r.get('ok'), r)
+        self.assertEqual(seen.get('owner'), 'auto')
+        self.assertNotIn('s1', server.SCHED_AUTO_GATE)
+
+    def test_scheduled_send_yields_to_auto_dispatch_claim(self):
+        tok, why = server._auto_gate_claim('s1', 100)
+        self.assertTrue(tok, why)
+        try:
+            with mock.patch.object(server, 'SCHED_AUTO_CLAIM_WAIT', 0.15):
+                r = server.send_to_session('s1', '夜班任务正文', pid=100, sched_label='夜班任务')
+            self.assertFalse(r.get('ok'))
+            self.assertEqual(r.get('code'), 'auto_continuation_in_flight')
+            self.assertEqual(self.sent, [])
+            self.assertEqual(server._pending_all_pub(), [])
+        finally:
+            server._sched_gate_release('s1', tok)
+        r2 = server.send_to_session('s1', '夜班任务正文', pid=100, sched_label='夜班任务')
+        self.assertTrue(r2.get('ok'), r2)
+        self.assertEqual(self.sent, [('s1', '100', '夜班任务正文')])
+        with server.SCHED_DISPATCH_LOCK:
+            self.assertIn(('s1', '100'), server.SCHED_DISPATCH)
+        self.assertNotIn('s1', server.SCHED_AUTO_GATE)
+        # 刚投递（状态尚未翻成 running）的宽限期内，自动接续也不得派发
+        tok3, why3 = server._auto_gate_claim('s1', 100)
+        self.assertEqual(tok3, '')
+        self.assertIn('定时任务', why3)
+
+    def test_scheduled_send_queued_holds_gate_until_delivered(self):
+        self.busy = True
+        r = server.send_to_session('s1', '排队任务', pid=100, sched_label='夜班任务')
+        self.assertTrue(r.get('ok') and r.get('queued'), r)
+        self.assertTrue(server._sched_gate_sched_owner('s1'))
+        self.assertEqual(self.sent, [])
+        tok, why = server._auto_gate_claim('s1', 100)
+        self.assertEqual(tok, '')
+        self.assertIn('定时任务', why)
+        self.busy = False
+        server._pending_flush_tick()
+        self.assertEqual(self.sent, [('s1', '100', '排队任务')])
+        with server.SCHED_DISPATCH_LOCK:
+            self.assertIn(('s1', '100'), server.SCHED_DISPATCH)
+        self.assertEqual(server._sched_gate_sched_owner('s1'), '')
+        self.assertEqual(server._pending_all_pub(), [])
+
+    def test_recall_releases_scheduled_gate(self):
+        self.busy = True
+        r = server.send_to_session('s1', '排队任务', pid=100, sched_label='夜班任务')
+        self.assertTrue(r.get('queued'))
+        self.assertTrue(server._sched_gate_sched_owner('s1'))
+        rec = server._pending_recall('s1', 100)
+        self.assertTrue(rec.get('ok'))
+        self.assertEqual(server._sched_gate_sched_owner('s1'), '')
+
+    def test_follow_slot_to_new_window_after_auto_transfer(self):
+        self.enable(80); self.enroll('s1', 100)
+        rec = server._auto_transfer_slot('s1', 100, 'new-s1', 201, False, is_auto=True,
+                                         user_ts=time.time())
+        self.assertTrue(rec)
+        old_lookup = server._managed_lookup
+        server._managed_lookup = lambda sid: None if sid == 's1' else old_lookup(sid)
+        self.assertEqual(server._sched_follow_window('s1', '100'), ('new-s1', '201'))
+        r = server.send_to_session('s1', '夜班任务', pid=100, sched_label='夜班任务')
+        self.assertTrue(r.get('ok'), r)
+        self.assertEqual(self.sent, [('new-s1', '201', '夜班任务')])
+        self.assertNotIn('s1', server.SCHED_AUTO_GATE)
+        self.assertNotIn('new-s1', server.SCHED_AUTO_GATE)
+
+    def test_old_state_ok_rejects_fresh_scheduled_dispatch(self):
+        w = make_win(sid='s1', pid=100)
+        server._mark_scheduled_dispatch('s1', 100, '夜班任务')
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [w]}), \
+             mock.patch.object(server, '_pending_has', lambda key: False):
+            ok, why = server._auto_old_state_ok('s1', '100')
+        self.assertFalse(ok)
+        self.assertIn('定时任务', why)
+
+    def test_eval_blocks_when_scheduled_claim_held(self):
+        w = make_win(sid='s1', pid=100)
+        cfg = self.enable(80)
+        self.enroll('s1', 100)
+        rec = cfg['windows'].get('s1') or server._auto_cfg_read()['windows']['s1']
+        act = self.transcript('s1')
+        tok = server._sched_gate_sched_claim('s1', '夜班任务', wait=0)
+        try:
+            with mock.patch.object(server, '_find_session_file', lambda sid: self.tdir / (sid + '.jsonl')), \
+                 mock.patch.object(server, '_transcript_activity', lambda p: act), \
+                 mock.patch.object(server, '_pending_has', lambda key: False):
+                (self.tdir / 's1.jsonl').write_text('{}\n', encoding='utf-8')
+                ok, code, _ = server._auto_eval_window(w, rec, cfg, time.time(), {'s1': [w]})
+            self.assertFalse(ok)
+            self.assertEqual(code, 'scheduled')
+        finally:
+            server._sched_gate_release('s1', tok)
+
+    def test_native_fresh_fired_blocks_auto_claim(self):
+        now = time.time()
+        tasks = [{'id': 't1', 'createdBySessionId': 's1', 'createdByPid': 100,
+                  'prompt': '【夜班巡检】先读状态文件', 'lastFiredAt': now}]
+        server._native_scheduled_tasks = lambda: tasks
+        tok, why = server._auto_gate_claim('s1', 100, since_ts=now - 1)
+        self.assertEqual(tok, '')
+        self.assertIn('定时任务', why)
+        # 10s 刚触发宽限过后：原生任务不再静态阻止自动接续（任务状态改由接续提示词携带）
+        tasks[0]['lastFiredAt'] = now - 60
+        tok2, why2 = server._auto_gate_claim('s1', 100, since_ts=now - 1)
+        self.assertTrue(tok2, why2)
+        server._sched_gate_release('s1', tok2)
+        # 项目匹配：创建者是别的会话/进程，但 createdInProject 与窗口 cwd 相同 → 刚触发同样阻止
+        tasks[0].update({'createdBySessionId': 'other', 'createdByPid': 999,
+                         'createdInProject': '/tmp', 'lastFiredAt': now})
+        server._session_record_for = lambda sid, pid=None: {
+            'sessionId': str(sid), 'pid': 100, 'status': 'idle', 'waitingFor': None, 'cwd': '/tmp'}
+        tok3, why3 = server._auto_gate_claim('s1', 100, since_ts=now - 1)
+        self.assertEqual(tok3, '')
+        self.assertIn('定时任务', why3)
+
+    def test_auto_gate_rejects_when_delivery_gen_changes_mid_check(self):
+        orig = server._sched_busy_fresh
+        def racing_check(sid, pid_s, since_ts=0.0, win=None, strict=False):
+            server._sched_delivery_bump(str(sid))
+            return ''
+        server._sched_busy_fresh = racing_check
+        try:
+            tok, why = server._auto_gate_claim('s1', 100, since_ts=0)
+        finally:
+            server._sched_busy_fresh = orig
+        self.assertEqual(tok, '')
+        self.assertIn('复核期间', why)
+
+    def test_sched_tokens_expire_per_token_not_whole_record(self):
+        mono = time.monotonic()
+        with server.SCHED_AUTO_GATE_LOCK:
+            server.SCHED_AUTO_GATE['s1'] = {
+                'owner': 'sched', 'label': '任务',
+                'tokens': {'old': mono - server.SCHED_SCHED_TOKEN_TTL - 5, 'new': mono},
+                'since': mono - server.SCHED_SCHED_TOKEN_TTL - 5}
+        try:
+            self.assertEqual(server._sched_gate_sched_owner('s1'), '任务')
+            with server.SCHED_AUTO_GATE_LOCK:
+                toks = dict((server.SCHED_AUTO_GATE.get('s1') or {}).get('tokens') or {})
+            self.assertIn('new', toks)
+            self.assertNotIn('old', toks)
+            tok, why = server._auto_gate_claim('s1', 100)
+            self.assertEqual(tok, '')
+            self.assertIn('定时任务', why)
+        finally:
+            with server.SCHED_AUTO_GATE_LOCK:
+                server.SCHED_AUTO_GATE.pop('s1', None)
+
+    def test_auto_token_expiry_blocks_commit_check(self):
+        tok = uuid.uuid4().hex[:12]
+        with server.SCHED_AUTO_GATE_LOCK:
+            server.SCHED_AUTO_GATE['s1'] = {
+                'owner': 'auto', 'token': tok, 'label': '自动接续',
+                'since': time.monotonic() - server.SCHED_AUTO_CLAIM_TTL - 1}
+        try:
+            self.assertFalse(server._auto_gate_owned('s1', tok))
+            tok2, why2 = server._auto_gate_claim('s1', 100)
+            self.assertTrue(tok2, why2)
+            server._sched_gate_release('s1', tok2)
+        finally:
+            with server.SCHED_AUTO_GATE_LOCK:
+                server.SCHED_AUTO_GATE.pop('s1', None)
+
+    def test_eval_allows_native_scheduled_task_with_context(self):
+        w = make_win(sid='s1', pid=100, cwd='/proj')
+        cfg = self.enable(80); self.enroll('s1', 100)
+        rec = server._auto_cfg_read()['windows']['s1']
+        act = self.transcript('s1')
+        now = time.time()
+        orig = server._native_scheduled_tasks
+        server._native_scheduled_tasks = lambda: [
+            {'id': 'n1', 'createdBySessionId': 'other', 'createdByPid': 999,
+             'createdInProject': '/proj', 'cron': '37 8 * * *', 'recurring': True,
+             'createdAt': int((now - 86400) * 1000), 'lastFiredAt': int((now - 3600) * 1000),
+             'prompt': '【每日情报】检查任务队列并推进下一步'}]
+        try:
+            with mock.patch.object(server, '_find_session_file', lambda sid: self.tdir / (sid + '.jsonl')), \
+                 mock.patch.object(server, '_transcript_activity', lambda p: act), \
+                 mock.patch.object(server, '_pending_has', lambda key: False):
+                (self.tdir / 's1.jsonl').write_text('{}\n', encoding='utf-8')
+                ok, code, txt = server._auto_eval_window(w, rec, cfg, time.time(), {'s1': [w]})
+                ctx = server._auto_scheduled_context('s1', 100, cwd='/proj')
+            self.assertTrue(ok, (code, txt))
+            self.assertIn('每日情报', ctx)
+            self.assertIn('37 8 * * *', ctx)
+            self.assertIn('每天 08:37', ctx)
+            self.assertIn('时间窗=', ctx)
+            self.assertIn('下次计划=', ctx)
+            self.assertIn('上次触发=', ctx)
+            self.assertIn('还要做=', ctx)
+        finally:
+            server._native_scheduled_tasks = orig
+
+
+    def test_old_state_ok_unknown_status_keeps_window(self):
+        w = make_win(sid='s1', pid=100)
+        orig = server._session_record_for
+        server._session_record_for = lambda sid, pid=None: None
+        try:
+            with mock.patch.object(server, 'list_windows', lambda: {'windows': [w]}), \
+                 mock.patch.object(server, '_pending_has', lambda key: False):
+                ok, why = server._auto_old_state_ok('s1', '100')
+            self.assertFalse(ok)
+            self.assertIn('状态未知', why)
+        finally:
+            server._session_record_for = orig
+
+    def test_follow_slot_multigeneration_lineage(self):
+        self.enable(80); self.enroll('s1', 100)
+        server._auto_transfer_slot('s1', 100, 'b', 200, False, is_auto=True, user_ts=time.time())
+        server._auto_transfer_slot('b', 200, 'c', 300, False, is_auto=True, user_ts=time.time())
+        old_lookup = server._managed_lookup
+        server._managed_lookup = lambda sid: ({'pid': 300} if sid == 'c' else None)
+        try:
+            self.assertEqual(server._sched_follow_window('s1', '100'), ('c', '300'))
+        finally:
+            server._managed_lookup = old_lookup
+
+
+class ScheduledContextTests(AutoTestBase):
+    """自动接续携带定时任务要求/剩余时间/下一步（用户 2026-12-22 令）。"""
+
+    def setUp(self):
+        super().setUp()
+        self.old_custom = server.CUSTOM_TASKS
+        server.CUSTOM_TASKS = self.tdir / 'custom_tasks.json'
+        with server.SCHED_AUTO_GATE_LOCK:
+            server.SCHED_AUTO_GATE.clear()
+        with server.SCHED_DISPATCH_LOCK:
+            server.SCHED_DISPATCH.clear()
+
+    def tearDown(self):
+        server.CUSTOM_TASKS = self.old_custom
+        with server.SCHED_AUTO_GATE_LOCK:
+            server.SCHED_AUTO_GATE.clear()
+        with server.SCHED_DISPATCH_LOCK:
+            server.SCHED_DISPATCH.clear()
+        super().tearDown()
+
+    def _write_custom(self, tasks):
+        server.CUSTOM_TASKS.parent.mkdir(parents=True, exist_ok=True)
+        server.CUSTOM_TASKS.write_text(json.dumps({'tasks': tasks}, ensure_ascii=False), encoding='utf-8')
+
+    def _task(self, **kw):
+        now_ms = int(time.time() * 1000)
+        t = {'id': 'T1', 'title': '12小时值守', 'kind': 'once',
+             'description': '每 10 分钟检查一次进度，结果写入 夜班进度.md，未完成不要提前结束。',
+             'windowSessionId': 's1', 'windowPid': 100, 'enabled': True,
+             'startAt': now_ms - 60000, 'endAt': now_ms + 12 * 3600 * 1000,
+             'cron': '', 'time': '', 'weekday': None, 'onceFired': False}
+        t.update(kw)
+        return t
+
+    def test_context_contains_requirement_and_remaining_time(self):
+        self._write_custom([self._task()])
+        ctx = server._auto_scheduled_context('s1', 100)
+        self.assertTrue(ctx, '应生成定时任务延续上下文')
+        self.assertIn('定时任务状态恢复上下文', ctx)
+        self.assertNotIn('必须继续执行', ctx)
+        self.assertNotIn('重新建立', ctx)
+        self.assertIn('12小时值守', ctx)
+        self.assertIn('夜班进度.md', ctx)
+        self.assertIn('剩余约', ctx)
+        self.assertIn('小时', ctx)
+        self.assertIn('结束=', ctx)
+
+    def test_context_empty_for_unrelated_or_disabled_but_includes_fired_once(self):
+        self._write_custom([self._task(windowSessionId='other')])
+        self.assertEqual(server._auto_scheduled_context('s1', 100), '')
+        self._write_custom([self._task(enabled=False)])
+        self.assertEqual(server._auto_scheduled_context('s1', 100), '')
+        # 已触发≠已完成：仍携带状态与剩余时间（GPT 评审 P0-01）
+        self._write_custom([self._task(onceFired=True)])
+        ctx = server._auto_scheduled_context('s1', 100)
+        self.assertIn('已触发', ctx)
+        self.assertIn('完成状态未知', ctx) if '完成状态未知' in ctx else self.assertIn('未知', ctx)
+
+    def test_context_native_scheduled_task(self):
+        tasks = [{'id': 'n1', 'createdBySessionId': 's1', 'createdByPid': 100, 'cron': '*/30 * * * *',
+                  'recurring': True, 'prompt': '【夜间巡检】检查任务队列并推进下一步'}]
+        orig = server._native_scheduled_tasks
+        server._native_scheduled_tasks = lambda: tasks
+        try:
+            ctx = server._auto_scheduled_context('s1', 100)
+        finally:
+            server._native_scheduled_tasks = orig
+        self.assertIn('夜间巡检', ctx)
+        self.assertIn('检查任务队列并推进下一步', ctx)
+        self.assertIn('*/30 * * * *', ctx)
+        self.assertIn('来源=Claude Code 原生定时任务', ctx)
+        self.assertIn('还要做=', ctx)
+
+    def test_context_native_project_binding_progress_and_window(self):
+        now = time.time()
+        tasks = [{'id': 'n2', 'createdBySessionId': 'other-sess', 'createdByPid': 999,
+                  'createdInProject': '/proj', 'cron': '37 8 * * *', 'recurring': True,
+                  'createdAt': int((now - 2 * 86400) * 1000), 'maxAgeMs': 30 * 86400 * 1000,
+                  'lastFiredAt': int((now - 3600) * 1000),
+                  'prompt': '执行每日情报任务：产出 每日情报_YYYYMMDD.md'}]
+        orig = server._native_scheduled_tasks
+        server._native_scheduled_tasks = lambda: tasks
+        transcript = self.tdir / 's1.jsonl'
+        rows = [
+            {'type': 'user', 'isMeta': True, 'wakeupSource': 'schedule_wakeup',
+             'message': {'role': 'user', 'content': [{'type': 'text', 'text': '执行每日情报任务：产出 每日情报_YYYYMMDD.md'}]}},
+            {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': '今日情报已完成：产出 每日情报_20261222.md，入池 1 条。'}]}},
+            {'type': 'user', 'message': {'role': 'user', 'content': '另外帮我看看输入法'}},
+            {'type': 'assistant', 'message': {'role': 'assistant', 'content': [{'type': 'text', 'text': '输入法后续回复不应计入任务进度'}]}},
+        ]
+        transcript.write_text('\n'.join(json.dumps(x, ensure_ascii=False) for x in rows) + '\n', encoding='utf-8')
+        orig_find = server._find_session_file
+        server._find_session_file = lambda sid: transcript
+        try:
+            self.assertEqual([t['id'] for t in server._native_tasks_for_window('s1', 100, cwd='/proj')], ['n2'])
+            self.assertEqual(server._native_tasks_for_window('s1', 100, cwd='/other'), [])
+            ctx = server._auto_scheduled_context('s1', 100, cwd='/proj')
+        finally:
+            server._native_scheduled_tasks = orig
+            server._find_session_file = orig_find
+        self.assertIn('每日情报任务', ctx)
+        self.assertIn('37 8 * * *（每天 08:37）', ctx)
+        self.assertIn('时间窗=开始', ctx)
+        self.assertIn('到期', ctx)
+        self.assertIn('上次触发=', ctx)
+        self.assertIn('下次计划=', ctx)
+        self.assertIn('最近进度', ctx)
+        self.assertIn('今日情报已完成', ctx)
+        self.assertNotIn('输入法后续回复不应计入任务进度', ctx)
+
+    def test_migrate_custom_tasks_after_replacement(self):
+        self._write_custom([self._task(), self._task(id='T2', windowSessionId='other')])
+        res = server._auto_migrate_custom_tasks('s1', 100, 'new-s1', 201)
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('changed'), 1)
+        data = json.loads(server.CUSTOM_TASKS.read_text(encoding='utf-8'))
+        rows = {t['id']: t for t in data['tasks']}
+        self.assertEqual((rows['T1']['windowSessionId'], rows['T1']['windowPid']), ('new-s1', 201))
+        self.assertEqual((rows['T2']['windowSessionId'], rows['T2']['windowPid']), ('other', 100))
+        self.assertEqual(rows['T1']['cron'], '')
+
+    def test_worker_appends_scheduled_context_to_prompt(self):
+        self.enable(80); self.enroll('s1', 100)
+        self._write_custom([self._task()])
+        cont = {'ok': True, 'source': 'model', 'prompt': '基础接续提示：继续原任务'}
+        replace = {'ok': True, 'sessionId': 'new-s1', 'pid': 201, 'term': False}
+        snap = {'sid': 's1', 'pid': 100, 'key': 's1:100', 'label': 'W-s1', 'term': False,
+                'pct': 80.0, 'threshold': 80, 'epoch': server._auto_cfg_read()['epoch'],
+                'slot_id': 'slot1', 'gen': 0, 'enrolled_at': 0, 'size': 2,
+                'mtime_ns': 1, 'started_at': time.time(), 'last_asst': 1}
+        seen = {}
+
+        def fake_replace(sid, pid, prompt, auto=False, snapshot=None):
+            seen['prompt'] = prompt
+            return replace
+
+        with mock.patch.object(server, '_session_continuation', lambda sid: cont), \
+             mock.patch.object(server, '_auto_verify_snapshot', lambda s: (True, '')), \
+             mock.patch.object(server, '_replace_window_with_prompt', fake_replace):
+            r = server._auto_worker(snap)
+        self.assertTrue(r.get('ok'), r)
+        p = seen.get('prompt') or ''
+        self.assertTrue(p.startswith('基础接续提示：继续原任务'), p[:50])
+        self.assertIn('定时任务状态恢复上下文', p)
+        self.assertIn('夜班进度.md', p)
+        self.assertIn('剩余约', p)
+
+    def test_worker_appends_native_context_with_cwd(self):
+        self.enable(80); self.enroll('s1', 100)
+        orig = server._native_scheduled_tasks
+        server._native_scheduled_tasks = lambda: [{
+            'id': 'n2', 'createdBySessionId': 'other', 'createdByPid': 999,
+            'createdInProject': '/proj', 'cron': '37 8 * * *', 'recurring': True,
+            'prompt': '【每日情报】任务正文'}]
+        cont = {'ok': True, 'source': 'model', 'prompt': '基础接续提示'}
+        replace = {'ok': True, 'sessionId': 'new-s1', 'pid': 201, 'term': False}
+        snap = {'sid': 's1', 'pid': 100, 'key': 's1:100', 'label': 'W-s1', 'term': False,
+                'cwd': '/proj', 'pct': 80.0, 'threshold': 80, 'epoch': server._auto_cfg_read()['epoch'],
+                'slot_id': 'slot1', 'gen': 0, 'enrolled_at': 0, 'size': 2,
+                'mtime_ns': 1, 'started_at': time.time(), 'last_asst': 1}
+        seen = {}
+
+        def fake_replace(sid, pid, prompt, auto=False, snapshot=None):
+            seen['prompt'] = prompt
+            return replace
+
+        try:
+            with mock.patch.object(server, '_session_continuation', lambda sid: cont), \
+                 mock.patch.object(server, '_auto_verify_snapshot', lambda s: (True, '')), \
+                 mock.patch.object(server, '_replace_window_with_prompt', fake_replace):
+                r = server._auto_worker(snap)
+        finally:
+            server._native_scheduled_tasks = orig
+        self.assertTrue(r.get('ok'), r)
+        p = seen.get('prompt') or ''
+        self.assertTrue(p.startswith('基础接续提示'), p[:50])
+        self.assertIn('定时任务状态恢复上下文', p)
+        self.assertIn('【每日情报】任务正文', p)
+        self.assertIn('每天 08:37', p)
+
+    def test_scheduler_deferred_task_retries_same_trigger_once(self):
+        self._write_custom([self._task(id='T9', kind='cron', cron='* * * * *',
+                                       startAt=None, endAt=None, title='周期任务')])
+        calls = []
+        orig_send = server.send_to_session
+        orig_sweep = server._one_shot_archive_sweep
+        server._one_shot_archive_sweep = lambda: []
+        def fake_send(sid, text, pid=None, sched_label=''):
+            calls.append('send')
+            if len(calls) == 1:
+                return {'ok': False, 'code': 'auto_continuation_in_flight', 'error': '让行'}
+            return {'ok': True, 'queued': False}
+        server.send_to_session = fake_send
+        try:
+            now = datetime.datetime.now()
+            server._custom_scheduler_tick(now)
+            data = json.loads(server.CUSTOM_TASKS.read_text(encoding='utf-8'))
+            self.assertEqual(data['tasks'][0].get('lastResult'), 'deferred')
+            self.assertEqual(data['tasks'][0].get('deferredKey'), now.strftime('%Y%m%d%H%M'))
+            self.assertFalse(data['tasks'][0].get('onceFired'))
+            server._custom_scheduler_tick(now)   # 同一 key 重试
+            self.assertEqual(calls, ['send', 'send'])
+            data = json.loads(server.CUSTOM_TASKS.read_text(encoding='utf-8'))
+            self.assertEqual(data['tasks'][0].get('lastResult'), 'ok')
+            self.assertNotIn('deferredKey', data['tasks'][0])
+        finally:
+            server.send_to_session = orig_send
+            server._one_shot_archive_sweep = orig_sweep
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
