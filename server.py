@@ -4147,9 +4147,12 @@ def _app_make_redirect_handler():
     return _RH()
 
 
-def _app_open_url(req, timeout=8):
+def _app_open_url(req, timeout=8, direct=False):
     import urllib.request
     handlers = [_app_make_redirect_handler()]
+    if direct:
+        # 绕过系统 HTTP 代理直连：公共代理出口 IP 的 GitHub API 匿名额度常被共享耗尽（403）
+        handlers.append(urllib.request.ProxyHandler({}))
     if str(req.full_url).startswith('https://'):
         handlers.append(urllib.request.HTTPSHandler(context=_app_ssl_context()))
     opener = urllib.request.build_opener(*handlers)
@@ -4157,6 +4160,7 @@ def _app_open_url(req, timeout=8):
 
 
 def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_bytes=APP_JSON_MAX):
+    import urllib.error
     import urllib.request
     hdrs = {
         'User-Agent': f'claude-helm/{_app_version()}',
@@ -4164,22 +4168,37 @@ def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_b
     }
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
     deadline = time.monotonic() + float(timeout)
-    chunks = []
-    total = 0
-    with _app_open_url(req, timeout=timeout) as r:
-        while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError('请求超时')
-            chunk = r.read(64 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > int(max_bytes):
-                raise ValueError(f'响应过大（超过 {max_bytes} 字节）')
-            chunks.append(chunk)
-    return b''.join(chunks)
+
+    def _once(direct):
+        req = urllib.request.Request(url, headers=hdrs)
+        chunks = []
+        total = 0
+        with _app_open_url(req, timeout=timeout, direct=direct) as r:
+            while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError('请求超时')
+                chunk = r.read(64 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > int(max_bytes):
+                    raise ValueError(f'响应过大（超过 {max_bytes} 字节）')
+                chunks.append(chunk)
+        return b''.join(chunks)
+
+    try:
+        return _once(False)
+    except urllib.error.HTTPError as e:
+        # 系统代理出口 IP 命中 GitHub 匿名 API 限流（403/429）时，改走直连重试一次；
+        # 直连也不通则把直连错误抛给上层（与原先的报错路径一致）。
+        if e.code in (403, 429):
+            try:
+                e.close()
+            except Exception:
+                pass
+            return _once(True)
+        raise
 
 
 def _app_http_error_text(e):

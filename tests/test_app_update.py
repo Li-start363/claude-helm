@@ -856,5 +856,53 @@ class AppVersionHttpTests(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class HttpProxyFallbackTests(unittest.TestCase):
+    def test_http_get_retries_direct_on_rate_limit(self):
+        import urllib.error
+        calls = []
+        url = 'https://api.github.com/repos/Li-start363/claude-helm/releases/latest'
+
+        def fake_open(req, timeout=8, direct=False):
+            calls.append((req.full_url, direct))
+            if not direct:
+                body = io.BytesIO(b'{"message":"API rate limit exceeded"}')
+                raise urllib.error.HTTPError(req.full_url, 403, 'Forbidden', {}, body)
+            return _FakeResp(b'{"ok": true}')
+
+        with mock.patch.object(server, '_app_open_url', side_effect=fake_open):
+            data = server._app_http_get(url, timeout=3)
+        self.assertEqual(data, b'{"ok": true}')
+        self.assertEqual(calls, [(url, False), (url, True)])
+
+    def test_http_get_does_not_retry_direct_on_404(self):
+        import urllib.error
+        calls = []
+
+        def fake_open(req, timeout=8, direct=False):
+            calls.append(direct)
+            raise urllib.error.HTTPError(req.full_url, 404, 'Not Found', {}, io.BytesIO(b'nope'))
+
+        with mock.patch.object(server, '_app_open_url', side_effect=fake_open):
+            with self.assertRaises(urllib.error.HTTPError):
+                server._app_http_get('https://api.github.com/x', timeout=3)
+        self.assertEqual(calls, [False])
+
+    def test_app_open_url_direct_disables_system_proxy(self):
+        seen = []
+
+        def fake_build(*handlers):
+            seen.extend(handlers)
+
+            class _Op:
+                def open(self, req, timeout=None):
+                    return _FakeResp(b'')
+            return _Op()
+
+        import urllib.request
+        with mock.patch.object(urllib.request, 'build_opener', side_effect=fake_build):
+            server._app_open_url(urllib.request.Request('https://api.github.com/x'), direct=True)
+        self.assertTrue(any(isinstance(h, urllib.request.ProxyHandler) for h in seen))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)
