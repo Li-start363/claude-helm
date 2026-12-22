@@ -1,0 +1,56 @@
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'windows-v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller certifi
+
+      - name: Build ccview-server.exe
+        shell: pwsh
+        run: |
+          python -m PyInstaller --noconfirm --clean --onefile --name ccview-server `
+            --distpath build\windows\pyi-dist --workpath build\windows\pyi-work --specpath build\windows `
+            --add-data "static;static" --add-data "vendor;vendor" --add-data "VERSION;." --add-data "RELEASE_PUBKEY.pem;." `
+            --hidden-import certifi --collect-data certifi server.py
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Publish shell and package zip
+        shell: pwsh
+        run: |
+          $ver = (Get-Content VERSION -Raw).Trim().Split(' ')[0]
+          $pkg = "build\windows\ClaudeHelm-$ver-win-x64"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item build\windows\pyi-dist\ccview-server.exe $pkg\
+          Copy-Item VERSION $pkg\
+          dotnet publish windows\HelmShell.csproj -c Release -r win-x64 --self-contained true -o $pkg
+          Remove-Item "$pkg\*.pdb" -ErrorAction SilentlyContinue
+          Remove-Item "$pkg\Microsoft.Web.WebView2*.xml" -ErrorAction SilentlyContinue
+          $zip = "build\windows\Claude-Helm-$ver-win-x64.zip"
+          Compress-Archive -Path $pkg -DestinationPath $zip -Force
+          Get-ChildItem $pkg | Select-Object Name, Length
+          Get-FileHash $zip -Algorithm SHA256 | Format-List
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-build
+          path: build/windows/Claude-Helm-*-win-x64.zip

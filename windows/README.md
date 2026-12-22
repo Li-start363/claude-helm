@@ -54,3 +54,7 @@ gh release create windows-v<版本> build/windows/Claude-Helm-<版本>-win-x64.z
 
 - macOS App 的更新检查读取 `releases/latest`（只取正式版）→ 独立的 `windows-v*` Pre-release 不会影响 macOS 更新，也不会被当成 macOS 安装包。
 - Windows 端 `/api/app/version` 不请求 GitHub 发布接口，应用内更新入口直接关闭并指向 Windows 发布页（`releases?q=windows-v`）→ 不会连到 macOS 的更新包。
+
+## 备选：GitHub Actions 原生 Windows 构建
+
+`.github/workflows/windows-build.yml` 在 `windows-latest` 上构建同样的 zip（手动触发 `workflow_dispatch` 或推 `windows-v*` tag）；L40/Wine 不可用时用它出包。
