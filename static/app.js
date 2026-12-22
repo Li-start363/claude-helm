@@ -656,6 +656,8 @@
     raw_status: 'CLI 原始状态不是 idle', needs_user: '等待你操作', pending: '仍有未完成工具调用',
     api_error: 'API 请求失败状态', draft: '输入框里有未发送草稿', pending_queue: '仍有待发送消息',
     term_input: '终端里有未提交输入', term_quiet: '终端刚有输入，等待稳定', quiet: '回合刚结束，等待状态稳定',
+    workspace_untrusted: '原生终端目录未在 Claude CLI 中信任（新窗口会停在信任确认页）；请先在该目录手动信任或改用视图窗口',
+    slot_transfer_failed: '窗口已替换但槽位继承失败，已暂停待确认（可点重试）',
     no_new_turn: '窗口尚未完成登记后的新回合', no_context: '暂无有效上下文用量',
     chain_paused: '自动接续后的首轮仍超阈值 / 尚无新的真实用户输入，已暂停接续链',
     rate_limited: '30 分钟内已自动接续 2 次，已暂停', failed: '连续失败已暂停（可重试）',

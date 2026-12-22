@@ -6,6 +6,7 @@
 """
 import base64
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -443,6 +444,19 @@ class EvalTests(AutoTestBase):
 
 
 class ReplaceTests(AutoTestBase):
+    def test_slot_transfer_failure_registers_and_pauses_new_window(self):
+        # P0-B：旧窗已关但槽位继承失败 → 为新窗口重建登记并暂停（可诊断、可重试），不静默丢链
+        self.enable(80); self.enroll('s1', 100)
+        with mock.patch.object(server, '_auto_transfer_slot', lambda *a, **k: None):
+            res, proc, _, close_calls = self._run_replace(auto=True)
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(len(close_calls), 1)
+        cfg = server._auto_cfg_read()
+        rec = cfg['windows'].get('new-s1')
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec.get('paused_reason'), 'slot_transfer_failed')
+        self.assertEqual(cfg['events'][-1]['status'], 'failed')
+
     def _managed_info(self, **kw):
         info = {'pid': 100, 'cwd': '/tmp', 'model': 'm1', 'name': 'win1', 'skip_perms': True,
                 'term': False, 'via_router': False}
@@ -1560,33 +1574,80 @@ class ScheduledContextTests(AutoTestBase):
             server._one_shot_archive_sweep = orig_sweep
 
 
-class TermAutoTrustTests(unittest.TestCase):
-    def _ts(self, initial=b''):
-        class TS:
-            def __init__(self):
-                self.cond = threading.Condition()
-                self.buf = bytearray(initial)
-                self.closed = False
-                self.writes = []
-            def write(self, data):
-                self.writes.append(bytes(data)); return True
-        return TS()
+class TrustAndLifecycleTests(AutoTestBase):
+    def test_claude_dir_trusted_reads_project_flag(self):
+        # HOME 在 AutoTestBase 指向临时目录：按 ~/.claude.json projects[realpath].hasTrustDialogAccepted 判定
+        proj = self.tdir / 'proj'; proj.mkdir()
+        no = self.tdir / 'no'; no.mkdir()
+        (self.tdir / '.claude.json').write_text(json.dumps({'projects': {
+            os.path.realpath(str(proj)): {'hasTrustDialogAccepted': True},
+            os.path.realpath(str(no)): {'hasTrustDialogAccepted': False},
+        }}), encoding='utf-8')
+        self.assertTrue(server._claude_dir_trusted(str(proj)))
+        self.assertFalse(server._claude_dir_trusted(str(no)))
+        self.assertFalse(server._claude_dir_trusted(str(self.tdir / 'missing')))
+        # 配置文件损坏/缺失 → 保守按未信任
+        (self.tdir / '.claude.json').write_text('{broken', encoding='utf-8')
+        self.assertFalse(server._claude_dir_trusted(str(proj)))
 
-    def test_watcher_selects_yes_on_trust_dialog(self):
-        # 真机捕获的确认页文案（去 ANSI 后）：默认高亮 No, exit；应下移一项到 Yes 再回车
-        dialog = ('\x1b[1mQuick safety check: Is this a project you created or one you trust? '
-                  'If not, take a moment to review what\'s in this folder first.\x1b[0m\n'
-                  '\x1b[36m❯ No, exit\x1b[0m\n'
-                  '  Yes, I trust this folder\n'
-                  '\nEnter to confirm · Esc to cancel\n').encode('utf-8')
-        ts = self._ts(dialog)
-        server._term_auto_trust_watcher(ts, timeout=1.0)
-        self.assertEqual(ts.writes, [b'\x1b[B\r'])
+    def test_eval_blocks_untrusted_term_window(self):
+        self.enable(80); self.enroll('s1', 100, term=True)
+        w = make_win('s1', 100, term=True, cwd=str(self.tdir))
+        cfg = server._auto_cfg_read()
+        act = self.transcript('s1')
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False):
+            ok, code, text = self.patched_eval(w, cfg['windows']['s1'], cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'workspace_untrusted')
+        self.assertIn('信任', text)
 
-    def test_watcher_does_not_press_on_normal_output(self):
-        ts = self._ts('Cultivating… 正在思考中\n'.encode('utf-8'))
-        server._term_auto_trust_watcher(ts, timeout=0.6)
-        self.assertEqual(ts.writes, [])
+    def test_eval_allows_trusted_term_window_past_trust_check(self):
+        self.enable(80); self.enroll('s1', 100, term=True)
+        w = make_win('s1', 100, term=True, cwd=str(self.tdir))
+        cfg = server._auto_cfg_read()
+        act = self.transcript('s1')
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: True):
+            ok, code, _ = self.patched_eval(w, cfg['windows']['s1'], cfg, act)
+        self.assertTrue(ok, code)
+        self.assertEqual(code, 'ready')
+
+    def test_register_new_window_same_pid_idempotent_keeps_enrolled_at(self):
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['windows']['s1']['enrolled_at'] = 123.0
+            server._auto_cfg_write_locked(cfg)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='again'))
+        rec = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(rec['enrolled_at'], 123.0)
+        self.assertEqual(rec['origin'], 'term_new')
+
+    def test_tick_prunes_when_managed_pid_mismatch(self):
+        # 同 sid 但 MANAGED 的 PID 与登记不一致 → 不视为同一进程，清理旧登记
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': []}), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: {'pid': 999, 'proc': FakeProc(999), 'term': True}):
+            server._auto_continue_tick()
+        self.assertNotIn('s1', server._auto_cfg_read()['windows'])
+
+    def test_paused_startup_unseen_not_silently_resumed_when_window_appears(self):
+        self.enable(80); self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['windows']['s1'].update({'paused_reason': 'startup_unseen', 'last_error': '超过宽限不可见'})
+            server._auto_cfg_write_locked(cfg)
+        w = make_win('s1', 100, term=True, cwd='/tmp')
+        cfg = server._auto_cfg_read()
+        ok, code, text = server._auto_eval_window(w, cfg['windows']['s1'], cfg, time.time(), {'s1': [w]})
+        self.assertFalse(ok)
+        self.assertEqual(code, 'startup_unseen')
+        self.assertIn('超过宽限不可见', text)
+        # 手动重试才清除暂停
+        r = server._auto_continue_retry('s1', 100)
+        self.assertTrue(r.get('ok'))
+        self.assertEqual(server._auto_cfg_read()['windows']['s1']['paused_reason'], '')
 
 
 if __name__ == '__main__':

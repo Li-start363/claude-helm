@@ -2138,39 +2138,21 @@ def _term_supported():
     return (sys.platform == 'darwin' or sys.platform.startswith('linux')) and pty is not None and termios is not None and fcntl is not None
 
 
-def _term_plain_tail(ts, limit=131072):
-    """取终端环形缓冲尾部，粗去 ANSI 控制序列并压缩空白，用于终端页面特征匹配。"""
+def _claude_dir_trusted(cwd):
+    """目标目录在 Claude CLI 中是否已被信任（~/.claude.json projects[realpath(cwd)].hasTrustDialogAccepted）。
+    读取失败/找不到一律按「未信任」保守处理（家目录的信任只限当次会话、不落盘，因此通常为 False）。
+    仅用于自动接续前判断：未信任目录的原生终端新窗口会停在「Quick safety check」确认页等待按键。"""
     try:
-        with ts.cond:
-            raw = bytes(ts.buf[-limit:])
+        real = os.path.realpath(os.path.expanduser(str(cwd or '')))
+        cfg = json.loads((HOME / '.claude.json').read_text(encoding='utf-8'))
+        projs = cfg.get('projects') if isinstance(cfg, dict) else None
+        rec = projs.get(real) if isinstance(projs, dict) else None
+        return isinstance(rec, dict) and rec.get('hasTrustDialogAccepted') is True
     except Exception:
-        return ''
-    txt = raw.decode('utf-8', 'ignore')
-    txt = re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]', '', txt)
-    return re.sub(r'\s+', '', txt)
+        return False
 
 
-def _term_auto_trust_watcher(ts, timeout=90.0):
-    """替换/自动接续起的原生终端窗口：若 CLI 停在“信任此文件夹”安全确认页（无人按键会一直卡住），
-    自动选“Yes, I trust this folder”并回车（等价用户手动确认；不写持久信任配置）。
-    只认同时出现 “Quick safety check” 与 “trust this folder” 的页面，其他输出不按键。"""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if getattr(ts, 'closed', False):
-            return
-        low = _term_plain_tail(ts).lower()
-        if 'quicksafetycheck' in low and 'trustthisfolder' in low:
-            try:
-                # 确认页默认高亮第一个选项 “No, exit”：下移一项到 “Yes, I trust this folder” 再回车
-                ts.write(b'\x1b[B\r')
-            except Exception as e:
-                _log_err('term auto trust', e)
-            return
-        time.sleep(0.25)
-
-
-def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None,
-                auto_trust=False):
+def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None):
     """在 PTY 里起真 claude（交互式）：新会话用 --session-id，接续用 --resume。"""
     if text is not None and not isinstance(text, str):
         return {'ok': False, 'error': '任务文本类型不合法'}
@@ -2263,11 +2245,6 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
     with TERMS_LOCK:
         TERMS[sid] = ts
     threading.Thread(target=_term_reader, args=(ts,), daemon=True).start()
-    if auto_trust:
-        # 自动接续替换出的原生终端窗口无人值守：CLI 的“信任此文件夹”安全确认页（家目录每次启动都会出现）
-        # 会卡住到交付确认超时，这里自动确认（只对同时出现 Quick safety check 与 trust this folder 的页面）。
-        threading.Thread(target=_term_auto_trust_watcher, args=(ts,), daemon=True,
-                         name='helm-term-auto-trust').start()
     return {'ok': True, 'sessionId': sid, 'pid': proc.pid, 'cwd': cwd, 'term': True}
 
 
@@ -7971,6 +7948,7 @@ SCHED_AUTO_CLAIM_TTL = 600.0       # auto 权最长保留（含交付确认等�
 SCHED_SCHED_TOKEN_TTL = 86400.0    # sched 权单 token 最长保留（后台队列可能长时间等待）
 SCHED_AUTO_CLAIM_WAIT = 20.0       # 定时任务遇到自动接续派发事务时的让行等待上限（秒）
 SCHED_DELIVERY_GEN = {}            # sid -> 投递代次（每次定时任务取得执行权/投递自增，用于关闭 auto 复核竞态）
+_AUTO_LOOKUP_ERR_TS = [0.0]        # [最近一次记日志的墙钟]；自动接续 tick 的 lookup 异常限频写 errors.log（≥60s 一条）
 
 
 def _sched_delivery_bump(sid):
@@ -8487,6 +8465,11 @@ def _auto_register_new_window(sid, pid, term=False, origin='new_window'):
         cfg = _auto_cfg_read_locked()
         if not cfg.get('enabled') or not cfg.get('epoch'):
             return False
+        old = (cfg.get('windows') or {}).get(sid)
+        if isinstance(old, dict) and str(old.get('epoch') or '') == str(cfg.get('epoch') or '') \
+                and str(old.get('pid')) == str(pid_i):
+            # 同一进程重复登记：幂等，保留登记时间（启动宽限起点不刷新）与槽位/代次
+            return True
         now = time.time()
         cfg['windows'][sid] = {
             'pid': pid_i, 'term': bool(term), 'epoch': cfg['epoch'],
@@ -8823,6 +8806,11 @@ def _auto_eval_window(w, rec, cfg, now, live_by_sid):
     act_ts = w.get('activity_ts')
     if act_ts is not None and (now - float(act_ts)) < AUTO_QUIET_SECONDS:
         return False, 'quiet', '回合刚结束，等待状态稳定'
+    if w.get('term') and not _claude_dir_trusted(w.get('cwd')):
+        # 未信任目录：新的原生终端窗口会停在 CLI「Quick safety check」确认页等按键（无人值守会一直卡住），
+        # 不自动投递/不代按（信任授权由用户本人做）；旧窗口保留，用户手动信任或改用视图窗口后重试。
+        return False, 'workspace_untrusted', ('原生终端目录未在 Claude CLI 中信任（新窗口会停在「Quick safety check」确认页，'
+                                              '无人按键无法继续）；请先在该目录手动信任，或改用视图窗口')
     return True, 'ready', '达到阈值，准备自动接续'
 
 
@@ -9460,13 +9448,17 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
     pre = _spawn_preflight(cwd, via)
     if pre:
         return {'ok': False, 'code': 'preflight_failed', 'error': pre, 'stage': 'preflight'}
+    if term and auto and not _claude_dir_trusted(cwd):
+        # 防御：未信任目录的原生终端新窗口会停在 CLI 信任确认页（无人按键），不得白起窗口后卡死到超时
+        return {'ok': False, 'code': 'workspace_untrusted',
+                'error': '原生终端目录未在 Claude CLI 中信任（新窗口会停在信任确认页），已取消自动替换；旧窗口保留'}
     spawn_started = time.time()
     if term:
         spawn_prompt = prompt
         if spawn_prompt.startswith('-'):
             spawn_prompt = '接续任务：\n' + spawn_prompt
         res = _term_spawn(text=spawn_prompt, cwd=cwd, model=model, name=name,
-                          via_router=via, skip_perms=skip, auto_trust=True)
+                          via_router=via, skip_perms=skip)
         if not res.get('ok'):
             return res
     else:
@@ -9524,7 +9516,18 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
         return {'ok': False, 'code': 'close_conflict', 'sessionId': new_sid, 'pid': new_pid,
                 'error': '接续提示词已送达到新窗口，但旧窗口关闭失败（' + str(cr.get('error') or cr.get('code')) + '）；新旧窗口均保留'}
     base_user_ts = prompt_ts if prompt_ts > 0 else spawn_started - 0.001
-    _auto_transfer_slot(sid, old_pid, new_sid, new_pid, term, is_auto=bool(auto), user_ts=base_user_ts)
+    tr = _auto_transfer_slot(sid, old_pid, new_sid, new_pid, term, is_auto=bool(auto), user_ts=base_user_ts)
+    if tr is None:
+        # 旧窗口已关闭、但槽位继承失败（旧登记缺失/PID 变更/写盘失败）：不能静默丢链。
+        # 新窗口已收到提示词在运行 → 为它重建本批次登记并暂停（自动接续页可见、可点「重试」继续）。
+        try:
+            if _auto_register_new_window(new_sid, new_pid, term=term, origin='replace_recover'):
+                _auto_pause_slot(new_sid, new_pid, 'slot_transfer_failed',
+                                 '窗口已替换（旧窗已关闭）但槽位继承失败：已为新窗口重建登记并暂停，'
+                                 '请在自动接续页确认后点「重试」', event_status='failed',
+                                 term=term, label=str(res.get('label') or ''))
+        except Exception as e:
+            _log_err('auto transfer recover', e)
     # 定时任务绑定跟随新窗口（自定义任务迁移；原生任务由延续上下文在接续提示词中携带）
     mig = _auto_migrate_custom_tasks(sid, old_pid, new_sid, new_pid)
     if not mig.get('ok'):
@@ -9601,7 +9604,7 @@ def _auto_worker(snapshot):
         if not res.get('ok'):
             code = str(res.get('code') or 'replace_failed')
             err = str(res.get('error') or code)
-            if code in ('delivery_unknown', 'close_conflict', 'conflict', 'routed'):
+            if code in ('delivery_unknown', 'close_conflict', 'conflict', 'routed', 'workspace_untrusted'):
                 _auto_pause_slot(sid, pid, code, err,
                                  event_status='conflict' if code in ('close_conflict', 'conflict', 'delivery_unknown') else 'failed',
                                  new_sid=res.get('sessionId'), new_pid=res.get('pid'), label=label,
@@ -9670,14 +9673,19 @@ def _auto_continue_tick(now=None):
                        and w.get('managed')]
             if not matches:
                 # 刚 spawn 的受管窗口（/api/term/new、/api/session/new、自动替换后的新窗）：
-                # Claude CLI 启动并写出 ~/.claude/sessions/<pid>.json 实测可能需数十秒（真机 ~68s），
-                # 期间 list_windows() 还看不到它——只要 MANAGED 里的进程仍存活、PID 一致，
-                # 就在有界宽限内保留登记，等窗口出现在列表后再正常参与判定（2026-12-23 修复误清理竞态）。
+                # 在写出 ~/.claude/sessions/<pid>.json 前 list_windows() 看不到它（真机：原生终端停在家目录
+                # 信任确认页时 68 秒）；只要 MANAGED 里的进程仍存活、PID 一致，就在有界宽限内保留登记，
+                # 等窗口出现在列表后再正常参与判定（2026-12-23 修复误清理竞态）。
                 try:
                     minfo = _managed_lookup(sid)
                     lookup_err = False
                 except Exception as e:
-                    _log_err('auto continue prune lookup', e)
+                    try:
+                        if now - _AUTO_LOOKUP_ERR_TS[0] >= 60.0:   # 持续异常限频写日志（≥60s 一条）
+                            _AUTO_LOOKUP_ERR_TS[0] = now
+                            _log_err('auto continue prune lookup', e)
+                    except Exception:
+                        pass
                     minfo, lookup_err = None, True
                 if lookup_err:
                     continue    # 查询临时异常不能当作“窗口消失”：保留登记，下个周期再判
