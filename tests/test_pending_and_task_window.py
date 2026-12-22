@@ -405,6 +405,212 @@ class ScheduledLabelTests(unittest.TestCase):
             self.assertEqual(server._scheduled_active_label('SX', 1, act, 'waiting'), '')
 
 
+class BoundScheduledTasksTests(unittest.TestCase):
+    def test_bound_scheduled_tasks_native_and_custom(self):
+        native = [
+            {'id': 't1', 'createdBySessionId': 'S1', 'createdByPid': 100, 'cron': '3,13,23,33,43,53 * * * *',
+             'prompt': '【定时任务·双线论文2·2小时】读状态文件', 'createdInProject': '/proj'},
+            {'id': 't2', 'createdBySessionId': 'OLD', 'createdByPid': 9, 'cron': '37 8 * * *',
+             'prompt': '执行每日情报任务', 'createdInProject': '/proj'},
+            {'id': 't3', 'createdBySessionId': 'X', 'createdByPid': 7, 'cron': '0 9 * * *',
+             'prompt': '别的项目任务', 'createdInProject': '/other'},
+        ]
+        custom = [
+            {'id': 'c1', 'title': '自定义任务', 'description': 'desc', 'cron': '*/5 * * * *',
+             'windowSessionId': 'S1', 'windowPid': 100, 'enabled': True},
+            {'id': 'c2', 'title': '停用任务', 'description': 'desc', 'cron': '* * * * *',
+             'windowSessionId': 'S1', 'windowPid': 100, 'enabled': False},
+        ]
+        orig = (server._native_scheduled_tasks, server._custom_tasks_load, server._load_task_titles)
+        server._native_scheduled_tasks = lambda: native
+        server._custom_tasks_load = lambda: custom
+        server._load_task_titles = lambda: {'t1': '双线论文2'}
+        try:
+            out = server._bound_scheduled_tasks('S1', 100, '/proj')
+            ids = [x['id'] for x in out]
+            self.assertEqual(set(ids), {'t1', 't2', 'c1'})
+            self.assertNotIn('t3', ids)
+            self.assertNotIn('c2', ids)
+            d = {x['id']: x for x in out}
+            self.assertTrue(d['t1']['direct'])
+            self.assertEqual(d['t1']['label'], '双线论文2')
+            self.assertEqual(d['t1']['kind_label'], '定时任务')
+            self.assertFalse(d['t2']['direct'])
+            self.assertEqual(d['t2']['kind_label'], '每日任务')
+            self.assertEqual(d['c1']['source'], 'custom')
+            self.assertEqual(out[0]['id'], 't1')
+        finally:
+            (server._native_scheduled_tasks, server._custom_tasks_load,
+             server._load_task_titles) = orig
+
+    def test_pid_reuse_guard_does_not_direct_bind_conflicting_session(self):
+        native = [{'id': 't1', 'createdBySessionId': 'OTHER', 'createdByPid': 100,
+                   'cron': '0 9 * * *', 'prompt': '别的会话任务', 'createdInProject': '/proj'}]
+        orig = (server._native_scheduled_tasks, server._custom_tasks_load, server._load_task_titles)
+        server._native_scheduled_tasks = lambda: native
+        server._custom_tasks_load = lambda: []
+        server._load_task_titles = lambda: {}
+        try:
+            out = server._bound_scheduled_tasks('S1', 100, '/other')
+            self.assertEqual(out, [])
+            # 同项目内仍作为项目关联出现，但 direct=False
+            out2 = server._bound_scheduled_tasks('S1', 100, '/proj')
+            self.assertEqual(len(out2), 1)
+            self.assertFalse(out2[0]['direct'])
+            self.assertFalse(server._native_task_in_scope(native[0], 'S1', '100'))
+        finally:
+            (server._native_scheduled_tasks, server._custom_tasks_load,
+             server._load_task_titles) = orig
+
+    def test_manual_scheduled_summary_direct_only_and_deadlines(self):
+        native = [
+            {'id': 't1', 'createdBySessionId': 'S1', 'createdByPid': 100, 'cron': '3,13,23,33,43,53 * * * *',
+             'prompt': '【定时任务·双线论文2】硬停=2026-12-23 00:00 CST，D−R=2026-12-22 23:45 CST，按状态文件推进',
+             'lastFiredAt': 1797950030000, 'createdAt': 1797948204000, 'maxAgeMs': 86400000},
+            {'id': 't2', 'createdBySessionId': 'OTHER', 'createdByPid': 9, 'cron': '37 8 * * *',
+             'prompt': '项目内别的任务', 'createdInProject': '/proj'},
+        ]
+        orig = (server._native_scheduled_tasks, server._load_task_titles, server._custom_tasks_load)
+        server._native_scheduled_tasks = lambda: native
+        server._load_task_titles = lambda: {'t1': '双线论文2'}
+        server._custom_tasks_load = lambda: []
+        try:
+            sm = server._manual_scheduled_summary('S1', 100, '/proj')
+            self.assertIn('任务ID=t1', sm)
+            self.assertIn('双线论文2', sm)
+            self.assertIn('D−R=2026-12-22 23:45', sm)
+            self.assertIn('硬停=2026-12-23 00:00', sm)
+            self.assertIn('不重复投递', sm)
+            self.assertIn('不删除或重建 cron', sm)
+            self.assertNotIn('t2', sm)
+            self.assertNotIn('项目内别的任务', sm)
+            self.assertLessEqual(len(sm), 1200)
+            self.assertEqual(server._manual_scheduled_summary('S_NONE', 1, '/x'), '')
+        finally:
+            (server._native_scheduled_tasks, server._load_task_titles,
+             server._custom_tasks_load) = orig
+
+    def test_manual_scheduled_summary_over_limit_is_explicit(self):
+        many = [{'id': 't%d' % i, 'createdBySessionId': 'S1', 'createdByPid': 100,
+                 'cron': '0 9 * * *', 'prompt': '任务%02d ' % i + '很长说明' * 60} for i in range(20)]
+        orig = (server._native_scheduled_tasks, server._load_task_titles, server._custom_tasks_load)
+        server._native_scheduled_tasks = lambda: many
+        server._load_task_titles = lambda: {}
+        server._custom_tasks_load = lambda: []
+        try:
+            sm = server._manual_scheduled_summary('S1', 100, '/proj')
+            self.assertIn('未展开', sm)
+            self.assertLessEqual(len(sm), 1200)
+        finally:
+            (server._native_scheduled_tasks, server._load_task_titles,
+             server._custom_tasks_load) = orig
+
+    def test_bound_scheduled_tasks_survives_native_read_failure(self):
+        orig_n, orig_c = server._native_scheduled_tasks, server._custom_tasks_load
+        server._native_scheduled_tasks = lambda: (_ for _ in ()).throw(RuntimeError('boom'))
+        server._custom_tasks_load = lambda: []
+        try:
+            self.assertEqual(server._bound_scheduled_tasks('S1', 100, '/proj'), [])
+        finally:
+            server._native_scheduled_tasks, server._custom_tasks_load = orig_n, orig_c
+
+
+class ContinuationTruncationTests(unittest.TestCase):
+    def _run(self, fake):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / 'S1.jsonl'
+            f.write_text('{}\n', encoding='utf-8')
+            orig = (server._find_session_file, server._parse_events,
+                    server._llm_anthropic_call, server.list_windows)
+            server._find_session_file = lambda sid: f
+            server._parse_events = lambda path: {
+                'events': [{'kind': 'text', 'role': 'user', 'text': '继续任务'}],
+                'session': {'cwd': td, 'title': 't'}}
+            server._llm_anthropic_call = fake
+            server.list_windows = lambda: {'windows': []}
+            try:
+                return server._session_continuation('S1')
+            finally:
+                (server._find_session_file, server._parse_events,
+                 server._llm_anthropic_call, server.list_windows) = orig
+
+    def test_truncated_first_call_retries_with_larger_budget(self):
+        calls = []
+
+        def fake(messages, max_tokens=1200, timeout=60):
+            calls.append(max_tokens)
+            if max_tokens == 4000:
+                return {'ok': True, 'text': '前半段被截', 'model': 'm', 'stop_reason': 'max_tokens'}
+            return {'ok': True, 'text': '完整的提示词正文。', 'model': 'm', 'stop_reason': 'end_turn'}
+        r = self._run(fake)
+        self.assertTrue(r.get('ok'))
+        self.assertEqual(r.get('source'), 'model')
+        self.assertEqual(r.get('prompt'), '完整的提示词正文。')
+        self.assertEqual(calls, [4000, 8000])
+
+    def test_still_truncated_marks_warning_and_not_auto_source(self):
+        def fake(messages, max_tokens=1200, timeout=60):
+            txt = '短截断' if max_tokens == 4000 else '更长但仍被截断的正文'
+            return {'ok': True, 'text': txt, 'model': 'm', 'stop_reason': 'max_tokens'}
+        r = self._run(fake)
+        self.assertEqual(r.get('source'), 'model_truncated')
+        self.assertTrue(r.get('truncated'))
+        self.assertTrue(r.get('warning'))
+        self.assertIn('更长', r.get('prompt'))
+
+
+    def test_unknown_or_missing_stop_reason_marks_unverified(self):
+        for sr in ('', 'tool_use', 'weird_reason', None):
+            def fake(messages, max_tokens=1200, timeout=60, _sr=sr):
+                return {'ok': True, 'text': '一段正文', 'model': 'm', 'stop_reason': _sr}
+            r = self._run(fake)
+            self.assertEqual(r.get('source'), 'model_unverified', sr)
+            self.assertTrue(r.get('unverified'))
+            self.assertTrue(r.get('warning'))
+
+    def test_empty_text_with_upgrade_retries(self):
+        calls = []
+        def fake(messages, max_tokens=1200, timeout=60):
+            calls.append(max_tokens)
+            if max_tokens == 4000:
+                return {'ok': True, 'text': '', 'model': 'm', 'stop_reason': 'max_tokens'}
+            return {'ok': True, 'text': '完整正文。', 'model': 'm', 'stop_reason': 'end_turn'}
+        r = self._run(fake)
+        self.assertEqual(r.get('source'), 'model')
+        self.assertEqual(r.get('prompt'), '完整正文。')
+        self.assertEqual(calls, [4000, 8000])
+
+    def test_manual_include_sched_appends_summary_once(self):
+        with tempfile.TemporaryDirectory() as td:
+            f = Path(td) / 'S1.jsonl'
+            f.write_text('{}\n', encoding='utf-8')
+            native = [{'id': 't1', 'createdBySessionId': 'S1', 'createdByPid': 100,
+                       'cron': '0 9 * * *', 'prompt': 'D−R=2026-12-22 23:45 CST，硬停=2026-12-23 00:00 CST'}]
+            orig = (server._find_session_file, server._parse_events, server._llm_anthropic_call,
+                    server.list_windows, server._native_scheduled_tasks, server._load_task_titles,
+                    server._custom_tasks_load)
+            server._find_session_file = lambda sid: f
+            server._parse_events = lambda path: {'events': [{'kind': 'text', 'role': 'user', 'text': '任务'}],
+                                                 'session': {'cwd': td, 'title': 't'}}
+            server._llm_anthropic_call = lambda messages, max_tokens=1200, timeout=60: {
+                'ok': True, 'text': '请接续原任务。', 'model': 'm', 'stop_reason': 'end_turn'}
+            server.list_windows = lambda: {'windows': [{'sessionId': 'S1', 'pid': 100, 'cwd': td}]}
+            server._native_scheduled_tasks = lambda: native
+            server._load_task_titles = lambda: {}
+            server._custom_tasks_load = lambda: []
+            try:
+                r1 = server._session_continuation('S1', include_sched=True)
+                self.assertIn('请接续原任务。', r1['prompt'])
+                self.assertEqual(r1['prompt'].count('【定时任务接续约束'), 1)
+                self.assertIn('D−R=2026-12-22 23:45', r1['prompt'])
+                r2 = server._session_continuation('S1', include_sched=False)
+                self.assertNotIn('【定时任务接续约束', r2['prompt'])
+            finally:
+                (server._find_session_file, server._parse_events, server._llm_anthropic_call,
+                 server.list_windows, server._native_scheduled_tasks, server._load_task_titles,
+                 server._custom_tasks_load) = orig
+
+
 class CustomTaskKindTests(unittest.TestCase):
     def setUp(self):
         self._orig = (server.list_windows, server._custom_tasks_load, server._custom_tasks_save,

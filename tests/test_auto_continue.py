@@ -226,6 +226,63 @@ class ConfigTests(AutoTestBase):
         self.assertEqual(rec['epoch'], server._auto_cfg_read()['epoch'])
 
 
+class EnrollManualTests(AutoTestBase):
+    def test_enroll_after_spawn_preserves_slot_on_resume(self):
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+        old = server._auto_cfg_read()['windows']['s1']
+        self.assertTrue(server._auto_enroll_after_spawn('s1', 200, term=True, origin='term_resume'))
+        new = server._auto_cfg_read()['windows']['s1']
+        self.assertEqual(new['pid'], 200)
+        self.assertEqual(new['slot_id'], old['slot_id'])
+        self.assertEqual(new['generation'], old['generation'])
+        self.assertEqual(new['origin'], 'term_resume')
+
+    def test_enroll_after_spawn_same_pid_is_idempotent(self):
+        self.enable(80)
+        self.assertTrue(server._auto_register_new_window('s1', 100, term=True, origin='term_new'))
+        before = server._auto_cfg_read()['windows']['s1']['enrolled_at']
+        time.sleep(0.02)
+        self.assertTrue(server._auto_enroll_after_spawn('s1', 100, term=True, origin='term_resume'))
+        after = server._auto_cfg_read()['windows']['s1']['enrolled_at']
+        self.assertEqual(before, after)
+        self.assertEqual(server._auto_cfg_read()['windows']['s1']['origin'], 'term_new')
+
+    def test_enroll_after_spawn_requires_enabled(self):
+        self.assertFalse(server._auto_enroll_after_spawn('s1', 100, term=True, origin='term_resume'))
+
+    def test_manual_enroll_managed_window_and_reject_external(self):
+        self.enable(80)
+        win = {'kind': 'interactive', 'managed': True, 'sessionId': 's1', 'pid': 100,
+               'term': True, 'via_router': False, 'label': 'w1'}
+        orig_lw = server.list_windows
+        server.list_windows = lambda: {'windows': [win]}
+        try:
+            d = server._auto_continue_enroll('s1', 100)
+            self.assertTrue(d.get('ok'), d)
+            self.assertEqual(server._auto_cfg_read()['windows']['s1']['pid'], 100)
+            self.assertEqual(server._auto_cfg_read()['windows']['s1']['origin'], 'manual_enroll')
+            row = next(r for r in d['windows'] if r['sessionId'] == 's1')
+            self.assertTrue(row['enrolled'])
+            server.list_windows = lambda: {'windows': [dict(win, managed=False)]}
+            r2 = server._auto_continue_enroll('s1', 100)
+            self.assertFalse(r2.get('ok'))
+        finally:
+            server.list_windows = orig_lw
+
+    def test_manual_enroll_rejected_when_disabled(self):
+        win = {'kind': 'interactive', 'managed': True, 'sessionId': 's1', 'pid': 100,
+               'term': True, 'via_router': False, 'label': 'w1'}
+        orig_lw = server.list_windows
+        server.list_windows = lambda: {'windows': [win]}
+        try:
+            r = server._auto_continue_enroll('s1', 100)
+            self.assertFalse(r.get('ok'))
+            self.assertIn('开启', r.get('error') or '')
+        finally:
+            server.list_windows = orig_lw
+
+
 class EvalTests(AutoTestBase):
     def _env(self, w, act=None, threshold=80):
         cfg = self.enable(threshold)

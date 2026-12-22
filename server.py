@@ -1198,6 +1198,11 @@ def list_windows():
             limit = _context_limit(model)
             used = (act or {}).get('context_used')
             pct = round(min(100.0, used * 100.0 / limit), 1) if (used and limit) else None
+            try:
+                sched_tasks = _bound_scheduled_tasks(sid, pid, d.get('cwd') or '')
+            except Exception as e:
+                sched_tasks = []
+                _log_err('bound scheduled tasks', e)
             wins.append({
                 'kind': 'interactive', 'label': d.get('name') or sid[:8],
                 'key': (str(sid) + ':' + str(pid)) if sid else str(pid),
@@ -1219,6 +1224,7 @@ def list_windows():
                 'model': model, 'context_used': used, 'context_limit': limit, 'context_pct': pct,
                 'hooks': dict(hooks_check),
                 'subagents': subs,
+                'sched_tasks': sched_tasks,
             })
     if JOBS_DIR.is_dir():
         for jd in sorted(JOBS_DIR.iterdir()):
@@ -2251,6 +2257,10 @@ def _term_resume(sid, pid=None):
     res = _term_spawn(resume_sid=sid, cwd=cwd)
     if res.get('ok'):
         res['resumed'] = sid
+        try:
+            _auto_enroll_after_spawn(res.get('sessionId'), res.get('pid'), term=True, origin='term_resume')
+        except Exception as e:
+            _log_err('auto enroll term resume', e)
     return res
 
 
@@ -7868,7 +7878,8 @@ def _llm_anthropic_call(messages, max_tokens=1200, timeout=60):
         txt = ''.join(b.get('text', '') for b in (d.get('content') or []) if isinstance(b, dict) and b.get('type') == 'text').strip()
         if not txt:
             return {'ok': False, 'error': '模型返回空内容'}
-        return {'ok': True, 'text': txt, 'model': d.get('model') or model}
+        return {'ok': True, 'text': txt, 'model': d.get('model') or model,
+                'stop_reason': str(d.get('stop_reason') or ''), 'usage': d.get('usage') or {}}
     except Exception as e:
         detail = ''
         try:
@@ -8042,7 +8053,8 @@ def _native_task_in_scope(t, sid, pid_s, cwd_n=''):
     tpid = str(t.get('createdByPid') or '')
     if sid and tsid and tsid == sid:
         return True
-    if pid_s and tpid and tpid == pid_s:
+    # PID 复用护栏：任务已有明确的创建者会话且与当前窗口冲突时，不能只凭 PID 判归属
+    if pid_s and tpid and tpid == pid_s and not (sid and tsid and tsid != sid):
         return True
     if cwd_n and _norm_task_cwd(t.get('createdInProject')) == cwd_n:
         return True
@@ -8062,6 +8074,62 @@ def _native_tasks_for_window(sid, pid_s, cwd=''):
     for t in (tasks if isinstance(tasks, list) else []):
         if isinstance(t, dict) and _native_task_in_scope(t, sid, pid_s, cwd_n):
             out.append(t)
+    return out
+
+
+def _bound_scheduled_tasks(sid, pid_s, cwd=''):
+    """窗口当前绑定的定时任务（常驻指示用：不要求正在执行）。
+    原生任务按创建者 sid/pid 或项目 cwd（createdInProject）匹配；自定义任务按 windowSessionId/windowPid。
+    direct=True 表示创建者身份直接绑定；False 表示同项目继承。"""
+    sid = str(sid or '')
+    pid_s = '' if pid_s in (None, '') else str(pid_s)
+    cwd_n = _norm_task_cwd(cwd)
+    out = []
+    try:
+        titles = _load_task_titles()
+    except Exception:
+        titles = {}
+    try:
+        nts = _native_scheduled_tasks()
+    except Exception:
+        nts = []
+    for t in (nts if isinstance(nts, list) else []):
+        if not isinstance(t, dict) or not _native_task_in_scope(t, sid, pid_s, cwd_n):
+            continue
+        tid = str(t.get('id') or '')
+        tsid = str(t.get('createdBySessionId') or '')
+        tpid = str(t.get('createdByPid') or '')
+        direct = bool((sid and tsid and tsid == sid) or
+                      (pid_s and tpid and tpid == pid_s and not (sid and tsid and tsid != sid)))
+        if t.get('recurring') is False:
+            kind_label = '一次性任务'
+        else:
+            try:
+                _, kind_label = _native_task_kind(t.get('cron'))
+            except Exception:
+                kind_label = '定时任务'
+        label = titles.get(tid) or _native_task_title(t.get('prompt') or '') or '定时任务'
+        out.append({'source': 'native', 'id': tid, 'label': str(label)[:60],
+                    'cron': str(t.get('cron') or ''), 'kind_label': kind_label,
+                    'direct': direct})
+    try:
+        ctasks = _custom_tasks_load()
+    except Exception:
+        ctasks = []
+    for t in (ctasks if isinstance(ctasks, list) else []):
+        if not isinstance(t, dict) or t.get('enabled', True) is False:
+            continue
+        if str(t.get('windowSessionId') or '') != sid:
+            continue
+        tp = t.get('windowPid')
+        if pid_s and tp not in (None, '') and str(tp) != pid_s:
+            continue
+        tid = str(t.get('id') or '')
+        label = str(t.get('title') or _task_short_label(t.get('description') or tid or '') or '定时任务')[:60]
+        out.append({'source': 'custom', 'id': tid, 'label': label,
+                    'cron': str(t.get('cron') or ''), 'kind_label': '自定义任务',
+                    'direct': True})
+    out.sort(key=lambda x: (0 if x.get('direct') else 1, str(x.get('label') or '')))
     return out
 
 
@@ -8391,6 +8459,50 @@ def _auto_register_new_window(sid, pid, term=False, origin='new_window'):
             'last_attempt_at': 0.0, 'last_trigger_pct': None, 'last_trigger_turn_ts': 0.0,
             'recent_continues': [], 'paused_reason': '', 'in_flight': None,
         }
+        return _auto_cfg_write_locked(cfg)
+
+
+def _auto_enroll_after_spawn(sid, pid, term=False, origin='new_window'):
+    """新建/原生终端接续窗口登记自动接续：同一 sid 已有本批次记录时保留槽位与代次（手动替换语义）。"""
+    sid = str(sid or '').strip()
+    if not sid or pid in (None, ''):
+        return False
+    try:
+        pid_i = int(pid)
+    except Exception:
+        return False
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        if not cfg.get('enabled') or not cfg.get('epoch'):
+            return False
+        now = time.time()
+        old = (cfg.get('windows') or {}).get(sid)
+        if isinstance(old, dict) and str(old.get('epoch') or '') == str(cfg.get('epoch') or '') \
+                and str(old.get('pid')) == str(pid_i):
+            return True  # 幂等：同 pid 重复登记不重置 enrolled_at/限频
+        if isinstance(old, dict) and str(old.get('epoch') or '') == str(cfg.get('epoch') or ''):
+            rec = {
+                'pid': pid_i, 'term': bool(term), 'epoch': cfg['epoch'],
+                'slot_id': old.get('slot_id') or uuid.uuid4().hex[:16],
+                'generation': int(old.get('generation') or 0),
+                'origin': str(origin or 'manual_replace')[:32], 'enrolled_at': now,
+                'initial_user_ts': 0.0, 'lineage': old.get('lineage') or sid,
+                'attempts': 0, 'next_retry_at': 0.0, 'last_error': '',
+                'last_attempt_at': 0.0, 'last_trigger_pct': None, 'last_trigger_turn_ts': 0.0,
+                'recent_continues': [float(t) for t in (old.get('recent_continues') or [])],
+                'paused_reason': '', 'in_flight': None,
+            }
+        else:
+            rec = {
+                'pid': pid_i, 'term': bool(term), 'epoch': cfg['epoch'],
+                'slot_id': uuid.uuid4().hex[:16], 'generation': 0,
+                'origin': str(origin or 'new_window')[:32], 'enrolled_at': now,
+                'initial_user_ts': 0.0, 'lineage': sid,
+                'attempts': 0, 'next_retry_at': 0.0, 'last_error': '',
+                'last_attempt_at': 0.0, 'last_trigger_pct': None, 'last_trigger_turn_ts': 0.0,
+                'recent_continues': [], 'paused_reason': '', 'in_flight': None,
+            }
+        cfg['windows'][sid] = rec
         return _auto_cfg_write_locked(cfg)
 
 
@@ -9408,8 +9520,9 @@ def _auto_worker(snapshot):
                                  generation=snapshot.get('gen'))
             return {'ok': False, 'code': 'continuation_failed', 'error': cont.get('error') or '生成失败'}
         if cont.get('source') != 'model':
-            # 本地摘要兜底不自动替换（保留旧窗；提示词可由用户手动使用）
-            _auto_record_failure(sid, pid, label, '模型生成失败（已退到本地摘要兜底，不自动接续）：' +
+            # 非 model 来源（本地摘要兜底 / model_truncated / model_unverified）不自动替换
+            _auto_record_failure(sid, pid, label, '接续提示词未通过完整性校验（%s，不自动接续）：' %
+                                 str(cont.get('source') or '未知') +
                                  str(cont.get('warning') or '模型未返回'),
                                  pct=snapshot.get('pct'), threshold=snapshot.get('threshold'),
                                  term=snapshot.get('term'), slot_id=snapshot.get('slot_id'),
@@ -9709,7 +9822,181 @@ def _auto_continue_retry(sid, pid=None):
     return _auto_continue_state()
 
 
-def _session_continuation(sid):
+def _auto_continue_enroll(sid, pid=None):
+    """POST /api/auto_continue/enroll：手动把当前 Helm 托管窗口纳入本次自动接续批次。"""
+    sid = str(sid or '').strip()
+    if not sid:
+        return {'ok': False, 'error': '缺少 sessionId'}
+    wins = list_windows().get('windows') or []
+    cands = [w for w in wins if w.get('kind') == 'interactive' and str(w.get('sessionId') or '') == sid]
+    if pid not in (None, ''):
+        cands = [w for w in cands if str(w.get('pid')) == str(pid)]
+    if len(cands) != 1:
+        return {'ok': False, 'error': '窗口不存在或不唯一'}
+    w = cands[0]
+    if not w.get('managed'):
+        return {'ok': False, 'error': '外部 CLI 窗口不参与自动接续（仅 Helm 创建/托管的窗口）'}
+    if w.get('via_router'):
+        return {'ok': False, 'error': '经双层路由的窗口不自动接续'}
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        if not cfg.get('enabled') or not cfg.get('epoch'):
+            return {'ok': False, 'error': '请先开启自动接续开关'}
+        old = (cfg.get('windows') or {}).get(sid)
+        if isinstance(old, dict) and str(old.get('pid')) == str(w.get('pid')):
+            already = True
+        else:
+            already = False
+        now = time.time()
+        if not already:
+            cfg['windows'][sid] = {
+                'pid': int(w.get('pid')), 'term': bool(w.get('term')), 'epoch': cfg['epoch'],
+                'slot_id': (old or {}).get('slot_id') or uuid.uuid4().hex[:16],
+                'generation': int((old or {}).get('generation') or 0),
+                'origin': 'manual_enroll', 'enrolled_at': now,
+                'initial_user_ts': 0.0, 'lineage': (old or {}).get('lineage') or sid,
+                'attempts': 0, 'next_retry_at': 0.0, 'last_error': '',
+                'last_attempt_at': 0.0, 'last_trigger_pct': None, 'last_trigger_turn_ts': 0.0,
+                'recent_continues': [], 'paused_reason': '', 'in_flight': None,
+            }
+            _auto_add_event_locked(cfg, 'enrolled', '手动纳入自动接续：' + str(w.get('label') or sid[:8]),
+                                   old_sid=sid, old_pid=w.get('pid'), label=w.get('label'),
+                                   term=bool(w.get('term')))
+            cfg['revision'] = int(cfg.get('revision') or 0) + 1
+            if not _auto_cfg_write_locked(cfg):
+                return {'ok': False, 'error': '保存自动接续状态失败'}
+    return _auto_continue_state()
+
+
+def _parse_deadline_points(prompt):
+    """从定时任务要求原文提取 D−R / 硬停 时间点（只做确定性正则提取，不猜测）。"""
+    txt = str(prompt or '')
+    out = []
+    for key, pat in (('D−R', r'D[−—\-–]R'), ('硬停', r'硬停')):
+        m = re.search(pat + r'\s*[=：:]?\s*(?:为|是|在)?\s*([0-9]{4}-[0-9]{2}-[0-9]{2}\s+[0-9]{1,2}:[0-9]{2})', txt)
+        if not m:
+            m = re.search(pat + r'\s*[=：:]?\s*(?:为|是|在)?\s*([0-9]{1,2}:[0-9]{2})', txt)
+        if m:
+            out.append(key + '=' + re.sub(r'\s+', ' ', m.group(1).strip()))
+    return out
+
+
+def _manual_scheduled_summary(sid, pid_s, cwd='', limit=1200):
+    """手动接续提示词追加的精简定时任务摘要（后端按可信任务记录生成，≤limit 字，超出显式说明不静默截断）。
+    仅列直接绑定本窗口的任务（createdBySessionId/Pid 或自定义窗口 sid/pid）；不注入同项目继承任务。"""
+    sid = str(sid or '').strip()
+    if not sid:
+        return ''
+    pid_s = '' if pid_s in (None, '') else str(pid_s)
+    now = time.time()
+    try:
+        titles = _load_task_titles()
+    except Exception:
+        titles = {}
+    try:
+        tasks = _native_scheduled_tasks()
+    except Exception:
+        tasks = []
+    items = []
+    for t in (tasks if isinstance(tasks, list) else []):
+        if not isinstance(t, dict):
+            continue
+        tsid = str(t.get('createdBySessionId') or '')
+        tpid = str(t.get('createdByPid') or '')
+        is_sid = bool(tsid and tsid == sid)
+        is_pid = bool(pid_s and tpid and tpid == pid_s and not (tsid and tsid != sid))
+        if not (is_sid or is_pid):
+            continue
+        tid = str(t.get('id') or '?')
+        body = str(t.get('prompt') or '')
+        cron = str(t.get('cron') or '')
+        if t.get('recurring') is False:
+            klabel = '一次性任务'
+        else:
+            try:
+                _, klabel = _native_task_kind(cron)
+            except Exception:
+                klabel = '定时任务'
+        title = str((titles if isinstance(titles, dict) else {}).get(tid)
+                    or _native_task_title(body) or tid)[:60]
+        parts = ['任务ID=' + tid, '类型=' + str(klabel or '定时任务'), '标题=' + title, '归属=直接绑定']
+        if cron:
+            try:
+                plan = _cron_fmt_plan(cron)
+            except Exception:
+                plan = ''
+            parts.append('cron=' + cron + (('（' + plan + '）') if plan else ''))
+        dl = _parse_deadline_points(body)
+        if dl:
+            parts.append('关键时间点=' + '，'.join(dl) + '（来自任务要求原文）')
+        else:
+            parts.append('关键时间点=未知（任务要求原文未写明具体时间）')
+        fired = _epoch_any(t.get('lastFiredAt'))
+        parts.append('上次触发=' + (time.strftime('%Y-%m-%d %H:%M', time.localtime(fired)) if fired else '无记录'))
+        if cron:
+            try:
+                nxt = _cron_next_after(cron, datetime.fromtimestamp(now))
+            except Exception:
+                nxt = None
+            if nxt:
+                parts.append('下次计划=' + nxt.strftime('%Y-%m-%d %H:%M'))
+        parts.append('当前状态=' + ('周期任务（完成情况以转录/状态文件与产物核对，不重复已完成步骤）'
+                                    if t.get('recurring') is not False
+                                    else '一次性任务（已触发未到结束前仍须核对，不重复执行）'))
+        items.append('- ' + '；'.join(parts))
+    try:
+        ctasks = _custom_tasks_load()
+    except Exception:
+        ctasks = []
+    for t in (ctasks if isinstance(ctasks, list) else []):
+        if not isinstance(t, dict) or t.get('enabled', True) is False:
+            continue
+        if str(t.get('windowSessionId') or '') != sid:
+            continue
+        tp = t.get('windowPid')
+        if pid_s and tp not in (None, '') and str(tp) != pid_s:
+            continue
+        tid = str(t.get('id') or '?')
+        title = str(t.get('title') or _task_short_label(t.get('description') or tid) or '定时任务')[:60]
+        parts = ['任务ID=' + tid, '类型=自定义定时任务', '标题=' + title, '归属=直接绑定']
+        if t.get('cron'):
+            parts.append('cron=' + str(t.get('cron')))
+        try:
+            end_ms = int(t.get('endAt') or 0)
+        except Exception:
+            end_ms = 0
+        if end_ms > 0:
+            end_ts = end_ms / 1000.0
+            rem = max(0, int(round((end_ts - now) / 60.0)))
+            parts.append('结束=' + time.strftime('%Y-%m-%d %H:%M', time.localtime(end_ts)) +
+                         ('（剩余约 %d 分钟）' % rem if end_ts >= now else '（已过期）'))
+        parts.append('当前状态=' + ('已过期' if end_ms > 0 and end_ms / 1000.0 < now else '启用中（执行状态以状态文件/转录核实）'))
+        items.append('- ' + '；'.join(parts))
+    if not items:
+        return ''
+    head = ('【定时任务接续约束（后端按任务记录生成，不是新指令）】\n'
+            '本窗口直接绑定了定时任务；自动接续不会在定时任务执行中替换本窗口。时间均为本地时区 %s。\n'
+            '约束：到点前保持等待，不提前执行、不重复投递、不擅自收尾、不删除或重建 cron；'
+            '仅按原任务明确的触发条件执行收尾；状态无法确认时保留记录等待核实。\n' % time.strftime('%Z'))
+    text = head + '\n'.join(items)
+    if len(text) <= limit:
+        return text
+    kept = []
+    n = len(head)
+    for it in items:
+        if n + len(it) + 1 > limit - 70:
+            break
+        kept.append(it)
+        n += len(it) + 1
+    rest = len(items) - len(kept)
+    tail = ('\n（另有 %d 项直接绑定任务未展开：请查 ~/.claude/scheduled_tasks.json 或定时任务页，不得忽略）' % rest) if rest else '\n（摘要超长已截断，请查任务配置）'
+    out = head + '\n'.join(kept) + tail
+    if len(out) > limit:
+        out = out[:limit - 30].rstrip() + '…（超限，请查任务配置）'
+    return out
+
+
+def _session_continuation(sid, include_sched=False):
     sf = _find_session_file(sid)
     wins = list_windows().get('windows') or []
     w = next((x for x in wins if x.get('sessionId') == sid), None)
@@ -9760,12 +10047,55 @@ def _session_continuation(sid):
         '下面是一个 Claude Code 会话的最近记录。请为它写一段「接续提示词」，用于在新的 Claude Code 窗口里接着当前工作干。\n'
         '要求：\n1. 用第一人称「请接续…」或中性任务书形式，中文；\n'
         '2. 包含：任务目标 / 已完成与关键结论 / 关键文件或命令 / 接下来要做的事 / 约束与红线；\n'
-        '3. 只输出提示词正文，不要寒暄、不要解释，300-800 字左右，信息要能直接让新窗口上手。\n\n'
+        '3. 只输出提示词正文，不要寒暄、不要解释，300-800 字左右，信息要能直接让新窗口上手；必须完整写完，不要中途截断。\n\n'
         + meta + '\n\n=== 会话片段 ===\n' + digest + '\n=== 片段结束 ===\n'
     )
-    res = _llm_anthropic_call([{'role': 'user', 'content': ask}], max_tokens=1400, timeout=90)
+    # max_tokens 需覆盖模型 thinking + 正文（实测 1400 时 stop_reason=max_tokens 正文被截断）
+    LLM_OK_STOP = ('end_turn', 'stop_sequence', 'stop')
+
+    def _retry_needed(r):
+        if not isinstance(r, dict) or not r.get('ok'):
+            return False
+        if not str(r.get('text') or '').strip():
+            return True  # 成功但无正文（例如只出 thinking）也要加预算重试
+        return str(r.get('stop_reason') or '').strip().lower() == 'max_tokens'
+
+    def _finish_cont(out):
+        if include_sched and isinstance(out, dict) and out.get('ok') and str(out.get('prompt') or '').strip():
+            try:
+                sm = _manual_scheduled_summary(sid, (w or {}).get('pid'), cwd)
+            except Exception as e:
+                _log_err('manual scheduled summary', e)
+                sm = ''
+            if sm:
+                out = dict(out)
+                out['prompt'] = str(out['prompt']).rstrip() + '\n\n' + sm
+                out['sched_summary'] = True
+        return out
+
+    res = _llm_anthropic_call([{'role': 'user', 'content': ask}], max_tokens=4000, timeout=120)
+    if _retry_needed(res):
+        res2 = _llm_anthropic_call([{'role': 'user', 'content': ask}], max_tokens=8000, timeout=180)
+        if res2.get('ok') and str(res2.get('text') or '').strip():
+            sr1 = str(res.get('stop_reason') or '').strip().lower() if res.get('ok') else ''
+            sr2 = str(res2.get('stop_reason') or '').strip().lower()
+            if sr2 in LLM_OK_STOP:
+                res = res2
+            elif sr1 not in LLM_OK_STOP and len(res2['text']) >= len(str(res.get('text') or '')):
+                res = res2
     if res.get('ok') and res.get('text'):
-        return {'ok': True, 'prompt': res['text'].strip(), 'source': 'model', 'model': res.get('model'), 'context_pct': ctx_pct}
+        sr = str(res.get('stop_reason') or '').strip().lower()
+        out = {'ok': True, 'prompt': res['text'].strip(), 'source': 'model',
+               'model': res.get('model'), 'context_pct': ctx_pct, 'stop_reason': sr}
+        if sr == 'max_tokens':
+            out['source'] = 'model_truncated'
+            out['truncated'] = True
+            out['warning'] = '模型输出达到上限仍被截断，提示词可能不完整，请重试'
+        elif sr not in LLM_OK_STOP:
+            out['source'] = 'model_unverified'
+            out['unverified'] = True
+            out['warning'] = '模型结束原因未核实（stop_reason=%s），提示词可能不完整，请人工核对' % (sr or '缺失')
+        return _finish_cont(out)
     # 本地兜底：抽取最近用户请求与助手结论拼成接续提示词
     last_user = next((re.sub(r'\s+', ' ', str(e.get('text') or ''))[:400] for e in reversed(evs) if e.get('kind') == 'text' and e.get('role') == 'user'), '')
     last_asst = next((re.sub(r'\s+', ' ', str(e.get('text') or ''))[:500] for e in reversed(evs) if e.get('kind') == 'text' and e.get('role') == 'assistant'), '')
@@ -9782,8 +10112,8 @@ def _session_continuation(sid):
                 f'【最近助手进展】\n{last_asst or "（无文本回复）"}\n\n'
                 + (('【涉及的文件】\n' + '\n'.join('- ' + f for f in files[:12]) + '\n\n') if files else '')
                 + '请在此基础上继续推进，不要重复已完成的工作；先核对当前状态，再继续执行。')
-    return {'ok': True, 'prompt': fallback, 'source': 'local', 'warning': res.get('error'),
-            'context_pct': ctx_pct}
+    return _finish_cont({'ok': True, 'prompt': fallback, 'source': 'local', 'warning': res.get('error'),
+            'context_pct': ctx_pct})
 
 
 def _list_dirs(path):
@@ -10190,9 +10520,12 @@ class Handler(BaseHTTPRequestHandler):
                                   name=d.get('name'), via_router=bool(d.get('via_router')),
                                   skip_perms=(bool(_sp) if _sp is not None else None),
                                   resume_sid=d.get('resume'))
-                if res.get('ok') and not d.get('resume'):
+                if res.get('ok'):
                     try:
-                        _auto_register_new_window(res.get('sessionId'), res.get('pid'), term=True, origin='term_new')
+                        if d.get('resume'):
+                            _auto_enroll_after_spawn(res.get('sessionId'), res.get('pid'), term=True, origin='term_resume')
+                        else:
+                            _auto_register_new_window(res.get('sessionId'), res.get('pid'), term=True, origin='term_new')
                     except Exception as e:
                         _log_err('auto register term new', e)
                 self._send(200, res)
@@ -10241,7 +10574,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, _app_quit())
                 return
             if path == '/api/session/continuation':
-                self._send(200, _session_continuation(d.get('sessionId') or ''))
+                self._send(200, _session_continuation(d.get('sessionId') or '', include_sched=True))
                 return
             if path == '/api/session/continuation/apply':
                 self._send(200, _continuation_apply(d))
@@ -10257,6 +10590,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/auto_continue/retry':
                 self._send(200, _auto_continue_retry(d.get('sessionId') or '', d.get('pid')))
+                return
+            if path == '/api/auto_continue/enroll':
+                self._send(200, _auto_continue_enroll(d.get('sessionId') or '', d.get('pid')))
                 return
             if path == '/api/auto_continue/draft':
                 self._send(200, _auto_set_draft(d))

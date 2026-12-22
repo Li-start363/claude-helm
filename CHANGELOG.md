@@ -1,5 +1,18 @@
 # 更新日志
 
+## v1.3.3（2026-12-22 · 定时任务常驻标记 + 自动接续纳入 + 接续提示词截断修复 + GPT 评审加固）
+
+- 新增：**窗口常驻定时任务标记**——`list_windows()` 新增 `sched_tasks`（`_bound_scheduled_tasks`：原生任务按创建者 sid/pid 或项目 cwd 匹配、自定义任务按 windowSessionId/Pid 匹配，带 `direct` 直接/项目内区分）；左侧窗口项与总览窗口卡显示 `⏱ 定时任务` 常驻标签（hover 列出任务短名/类型/cron；有直接绑定显示直接任务数）——此前只有**正在执行**定时任务时状态 chip 才变蓝，空闲等待时看不到，用户无法确认该窗口已被识别为定时任务窗口。执行中的蓝色「定时任务」状态 chip 仍保留。
+- 新增：**原生终端接续/resume 窗口也登记自动接续**——新增 `_auto_enroll_after_spawn`：`/api/term/new` 带 resume 与 `/api/term/resume` 成功后也登记（同一 sid 已登记则保留 slot_id/generation/recent_continues，仅换 pid/enrolled_at）；修复此前 resume 路径跳过登记导致 `enrolled=false`、整扇窗不参与自动接续的问题。
+- 新增：**自动接续页手动「纳入自动接续」**——`POST /api/auto_continue/enroll`（`_auto_continue_enroll`，仅 Helm 托管窗口、经路由窗口拒绝、须开关已开启）+ 自动接续页未纳入窗口行按钮；旧窗口（如开关开启前的窗口）可手动登记。
+- 修复：**接续提示词生成被截断（写到一半断句）**——`_llm_anthropic_call` 原先 `max_tokens=1400` 且丢弃 `stop_reason`；实测该模型返回 `content` 含 `thinking` 块、思考与正文共用 max_tokens 预算，1400 时 `stop_reason=max_tokens`、`output_tokens=1400`、正文在「计算机工程与应用（25–40%/」处断句，前端却当成功展示。现改为首次 `max_tokens=4000`，若 `stop_reason=='max_tokens'` 自动用 8000 重生成一次；仍截断则返回 `source='model_truncated'` + `truncated=True` + `warning`（自动接续不会使用非 `model` 来源；手动脉窗把 warning 显示在来源行）；`_llm_anthropic_call` 返回 `stop_reason/usage` 供判断；提示词要求补「必须完整写完，不要中途截断」。实测 4000 生成 1,551 字完整收尾、`stop_reason` 非 max_tokens。
+- 加固（GPT 评审回执 `回执_20261222_ClaudeHelm接续提示词与定时任务保护.md` 7,885 B）：
+  - 常驻标记区分**直接绑定**与**同项目继承**分别计数（`⏱ 定时任务·已绑定 N·同项目 M`，hover 分组）；`createdByPid` 增加 PID 复用护栏（任务已有明确 `createdBySessionId` 且与窗口冲突时不得只凭 PID 判直接绑定，涉及 `_native_task_in_scope` 与 `_bound_scheduled_tasks`）。
+  - 接续提示词完整性收紧：`stop_reason` 正常结束白名单 `end_turn/stop_sequence/stop`，其余（缺失/未知/tool_use）标 `source='model_unverified'`+warning；仍截断标 `model_truncated`；空正文即使 `ok` 也升级预算重试；自动接续只接受 `source=='model'`（不通过完整性校验的提示词记失败不替换），手动弹窗显示 warning、复制需确认。
+  - **手动接续提示词注入定时任务精简摘要**：`_manual_scheduled_summary(sid,pid,cwd)`（≤1200 字，后端按任务记录生成、直接绑定本窗口的任务才注入、同项目任务不串入；含任务ID/类型/归属/cron/`D−R`/`硬停`（从要求原文正则提取，缺失写未知）/上次触发/下次计划/状态 + 「到点前等待、不提前执行、不重复投递、不擅自收尾、不删或重建 cron」约束；超长显式列「未展开」不静默截断）；`/api/session/continuation` 传 `include_sched=True`，自动接续仍用完整版 `_auto_scheduled_context`，两处不重复。
+  - 自动接续登记幂等：同 pid 重复 `_auto_enroll_after_spawn` 不再重置 `enrolled_at`；自动接续页自称「已纳入·待新回合」区分未满足新回合窗口。
+- 测试：`tests/test_pending_and_task_window.py` 共 38 项、`tests/test_auto_continue.py` 共 82 项；全量 13 个测试文件通过。
+
 ## v1.3.2 Windows 预览版（2026-12-22 · x64 交叉构建 + 服务端跨平台适配）
 - 隔离：**Windows 版与 macOS 版更新通道独立**——Windows 发布用单独 tag `windows-v*` 并标为 Pre-release（不占 macOS 的 `v*`、不进 `releases/latest`）；Windows 端 `/api/app/version` 不再请求 GitHub 发布接口，`/api/app/update/start|apply` 直接拒绝并提示到 Windows 专用发布页；前端 Contact 页显示 Windows 独立发布说明。
 

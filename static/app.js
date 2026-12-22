@@ -599,7 +599,7 @@
     if (src) {
       if (state.contLoading) src.textContent = '正在生成接续提示词…';
       else if (state.contSource === 'local') src.textContent = '模型生成失败，已用本地摘要兜底' + (state.contErr ? '：' + state.contErr : '');
-      else src.textContent = '由当前通道模型生成，可编辑后使用';
+      else src.textContent = '由当前通道模型生成' + (state.contErr ? '（' + state.contErr + '）' : '') + '，可编辑后使用';
     }
     if (btnNew) btnNew.disabled = state.contLoading || !state.contPrompt;
     if (btnRep) {
@@ -663,7 +663,7 @@
     external: '外部 CLI 窗口不参与', background: '后台任务不参与', interrupted: '上次接续中断，已暂停待确认',
     delivery_unknown: '接续提示词交付不确定，已暂停', close_conflict: '旧窗口关闭冲突，已暂停', conflict: '接续冲突，已暂停',
   };
-  const AUTO_STATUS_LABEL = { ok: '已接续', failed: '失败', conflict: '冲突 / 暂停', interrupted: '中断' };
+  const AUTO_STATUS_LABEL = { ok: '已接续', failed: '失败', conflict: '冲突 / 暂停', interrupted: '中断', enrolled: '已纳入' };
   const AUTO_PHASE_LABEL = { generating: '正在生成接续提示词…', replacing: '正在替换窗口…' };
 
   function _autoShowMsg(msg, isErr) {
@@ -716,6 +716,17 @@
     }
     const winsEl = el.querySelector('#auto-wins');
     if (winsEl) winsEl.addEventListener('click', async (e) => {
+      const eb = e.target.closest('[data-auto-enroll]');
+      if (eb) {
+        eb.disabled = true;
+        try {
+          const d = await postJson('/api/auto_continue/enroll', { sessionId: eb.dataset.sid, pid: Number(eb.dataset.pid) });
+          if (!d.ok) { _autoShowMsg(d.error || '纳入失败', true); }
+          else { state.auto = d; renderAuto(); _autoShowMsg('已纳入自动接续（下个扫描周期起按阈值判断）', false); }
+        } catch (err) { _autoShowMsg('纳入失败：' + err.message, true); }
+        finally { eb.disabled = false; }
+        return;
+      }
       const b = e.target.closest('[data-auto-retry]');
       if (!b) return;
       b.disabled = true;
@@ -816,7 +827,7 @@
     const lab = document.getElementById('auto-thr-val'); if (lab) lab.textContent = thr + '%';
     const hint = document.getElementById('auto-hint');
     if (hint) hint.textContent = cfg.enabled
-      ? `开启中（批次 ${String(cfg.epoch || '').slice(0, 6)}）：之后新建的窗口在上下文 ≥ ${cfg.threshold}% 且回合安全结束后自动接续；阈值可随时拖动，立即对已登记窗口生效。`
+      ? `开启中（批次 ${String(cfg.epoch || '').slice(0, 6)}）：新建窗口与原生终端接续窗口自动登记；上下文 ≥ ${cfg.threshold}% 且回合安全结束后自动接续；旧窗口可点行内「纳入自动接续」，阈值可随时拖动。`
       : `未开启：打开开关后再新建窗口；阈值（当前 ${cfg.threshold}%）可先拖好。开启前已存在的窗口不会追溯纳入。`;
     const rows = Array.isArray(d.windows) ? d.windows : [];
     const watchN = rows.filter((r) => r.enrolled).length;
@@ -833,9 +844,10 @@
         const phase = AUTO_PHASE_LABEL[r.phase] || '';
         const reason = phase || AUTO_REASON[r.reason] || r.reason_text || '';
         const retryable = !!(r.attempts > 0 || r.paused_reason || ['failed', 'chain_paused', 'rate_limited', 'delivery_unknown', 'close_conflict', 'conflict', 'interrupted'].includes(r.reason));
-        const tags = `${r.term ? '<span class="auto-tag term">原生终端</span>' : '<span class="auto-tag">视图托管</span>'}${r.enrolled ? '<span class="auto-tag on">已纳入</span>' : '<span class="auto-tag off">未纳入</span>'}${r.generation ? `<span class="auto-tag">第 ${r.generation} 次接续</span>` : ''}`;
+        const tags = `${r.term ? '<span class="auto-tag term">原生终端</span>' : '<span class="auto-tag">视图托管</span>'}${r.enrolled ? `<span class="auto-tag on">${r.reason === 'no_new_turn' ? '已纳入·待新回合' : '已纳入'}</span>` : '<span class="auto-tag off">未纳入</span>'}${r.generation ? `<span class="auto-tag">第 ${r.generation} 次接续</span>` : ''}`;
         const err = r.last_error ? `<div class="auto-row-err">${esc(r.last_error)}</div>` : '';
         const phaseCls = (r.phase || r.eligible) ? ' hot' : (r.paused_reason || ['failed', 'conflict', 'delivery_unknown', 'close_conflict', 'interrupted'].includes(r.reason) ? ' bad' : '');
+        const enrollBtn = !r.enrolled ? `<button type="button" class="btn-ghost sm" data-auto-enroll data-sid="${esc(r.sessionId)}" data-pid="${esc(r.pid)}" title="把该窗口纳入本次自动接续批次（下个扫描周期起生效）">纳入自动接续</button>` : '';
         const retryBtn = retryable ? `<button type="button" class="btn-ghost sm" data-auto-retry data-sid="${esc(r.sessionId)}" data-pid="${esc(r.pid)}" title="解除暂停/清零失败计数，下个扫描周期重新评估">重试</button>` : '';
         return `<div class="auto-row${phaseCls}">
           <div class="auto-row-main">
@@ -844,7 +856,7 @@
           </div>
           <div class="auto-row-pct${pctHot ? ' hot' : ''}">${esc(pct)}</div>
           <div class="auto-row-reason">${esc(reason)}${err}</div>
-          <div class="auto-row-act">${retryBtn}</div>
+          <div class="auto-row-act">${enrollBtn}${retryBtn}</div>
         </div>`;
       }).join('');
     }
@@ -1057,7 +1069,7 @@
           <span class="state-chip ${esc(w.state)}">${esc(smLabel(w))}</span>
         </div>
         <div class="witem-resp">${esc(isBg && String(w.status || '') === 'stopped' ? 'Claude Code 后台任务记录（已停止）' : title)}</div>
-        <div class="witem-meta">${model ? `<span class="w-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}${w.kind === 'background' ? '' : (w.term ? '<span class="tag-managed tag-term">原生终端</span>' : (w.managed ? `<span class="tag-managed">${w.via_router ? '视图·路由' : '视图·直连'}</span>` : '<span class="tag-ext">外部</span>'))}${link}</div>
+        <div class="witem-meta">${model ? `<span class="w-model">${esc(model)}</span>` : ''}${ctxBar(w)}${ctxWarnHtml(w)}${w.kind === 'background' ? '' : (w.term ? '<span class="tag-managed tag-term">原生终端</span>' : (w.managed ? `<span class="tag-managed">${w.via_router ? '视图·路由' : '视图·直连'}</span>` : '<span class="tag-ext">外部</span>'))}${schedBoundHtml(w)}${link}</div>
         ${hookBadgeHtml(w)}
         ${subBlockHtml(w, 'side:' + key, false)}
         ${menuHtml}
@@ -1116,6 +1128,20 @@
   }
 
   /* ---------- overview ---------- */
+  function schedBoundHtml(w) {
+    const ts = Array.isArray(w && w.sched_tasks) ? w.sched_tasks : [];
+    if (!ts.length) return '';
+    const direct = ts.filter((t) => t.direct);
+    const proj = ts.filter((t) => !t.direct);
+    const fmt = (t) => `${t.label || t.id || '定时任务'}${t.kind_label ? '（' + t.kind_label + '）' : ''}${t.cron ? ' · ' + t.cron : ''}`;
+    const groups = [];
+    if (direct.length) groups.push('直接绑定：\n' + direct.map((t) => '★ ' + fmt(t)).join('\n'));
+    if (proj.length) groups.push('同项目关联（非本窗口专属）：\n' + proj.map((t) => '· ' + fmt(t)).join('\n'));
+    const bits = [];
+    if (direct.length) bits.push('已绑定 ' + direct.length);
+    if (proj.length) bits.push('同项目 ' + proj.length);
+    return `<span class="tag-sched-bound" title="${esc('定时任务\n' + groups.join('\n'))}">⏱ 定时任务·${esc(bits.join('·'))}</span>`;
+  }
   function windowCardHtml(w) {
     const key = winKey(w);
     const m = sm(w);
@@ -1137,7 +1163,7 @@
         <span class="state-dot big ${esc(w.state)}"></span>
         <div class="wc-titles">
           <div class="wc-label">${esc(w.label)}${shell}</div>
-          <div class="wc-kind">${kind}${idShort ? ' · #' + esc(idShort) : ''}${when ? ' · ' + esc(when) : ''}</div>
+          <div class="wc-kind">${kind}${idShort ? ' · #' + esc(idShort) : ''}${when ? ' · ' + esc(when) : ''}${schedBoundHtml(w) ? ' ' + schedBoundHtml(w) : ''}</div>
         </div>
         <span class="state-chip ${esc(w.state)}">${esc(smLabel(w))}</span>
       </div>
@@ -4556,6 +4582,9 @@
       if (e.target.closest('#pf-autofill')) { autofillProviderModel(); return; }
       if (e.target.closest('#cont-close') || e.target.closest('#cont-cancel') || e.target === document.getElementById('cont-modal')) { closeContModal(); return; }
       if (e.target.closest('#cont-copy')) {
+        if (['model_truncated', 'model_unverified'].includes(state.contSource)) {
+          if (!confirm('当前接续提示词被标记为可能不完整/未核实，仍要复制吗？')) return;
+        }
         const t = document.getElementById('cont-text');
         try { navigator.clipboard.writeText(t ? t.value : ''); } catch (err) {}
         const b = e.target.closest('#cont-copy'); b.textContent = '✓ 已复制'; setTimeout(() => { b.textContent = '复制'; }, 1200);
