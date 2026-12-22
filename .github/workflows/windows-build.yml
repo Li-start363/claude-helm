@@ -7,7 +7,7 @@ on:
       - 'windows-v*'
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -48,10 +48,39 @@ jobs:
           Remove-Item "$pkg\Microsoft.Web.WebView2*.xml" -ErrorAction SilentlyContinue
           $zip = "build\windows\Claude-Helm-$ver-win-x64.zip"
           Compress-Archive -Path $pkg -DestinationPath $zip -Force
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path "build\windows\SHA256SUMS-windows.txt" -Value "$sha *Claude-Helm-$ver-win-x64.zip" -Encoding ascii
           Get-ChildItem $pkg | Select-Object Name, Length
-          Get-FileHash $zip -Algorithm SHA256 | Format-List
+          Write-Output "ZIP_SHA256=$sha"
 
       - uses: actions/upload-artifact@v4
         with:
           name: windows-build
           path: build/windows/Claude-Helm-*-win-x64.zip
+
+      - name: Create pre-release (tag windows-v*)
+        if: startsWith(github.ref, 'refs/tags/windows-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = $env:GITHUB_REF_NAME -replace '^windows-v', ''
+          $zip = "build\windows\Claude-Helm-$ver-win-x64.zip"
+          $sum = "build\windows\SHA256SUMS-windows.txt"
+          $sha = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $notes = @"
+          Claude Helm Windows v$ver（预览版 · x64）
+
+          Claude Helm 的 Windows 预览版，**独立发布通道**（tag 前缀 windows-v，Pre-release；不占 macOS 的 v*、不进 releases/latest）。
+
+          包内容：Claude Helm.exe（WinForms + WebView2 外壳）、ccview-server.exe（服务端单文件）、VERSION。
+          用法：解压后双击 Claude Helm.exe（Win10/11 x64，需 Edge WebView2 Runtime，一般自带）；本机需已装 Claude Code CLI（%USERPROFILE%\.local\bin\claude.exe 或 %APPDATA%\npm\claude.cmd）。
+
+          与 macOS 隔离：Windows 端 /api/app/version 不请求 GitHub 发布接口，应用内更新入口关闭；macOS App 的 releases/latest 不会看到本 Pre-release。
+
+          当前限制：原生终端窗口（PTY，暂缺 ConPTY）不可用；外部既有 CLI 窗口可只读，关闭/中断/替换暂拒；跨会话 UDS 消息不可用；不支持应用内自动更新（请到 windows-v* 发布页下载）。真实 Windows 上 WebView2 渲染与真 CLI 交互待实机确认。
+
+          校验：SHA256SUMS-windows.txt（与 macOS 的 SHA256SUMS.txt 分开命名）。
+          "@
+          gh release create $tag $zip $sum --prerelease --title "Claude Helm Windows v$ver（预览版）" --notes $notes --verify-tag
