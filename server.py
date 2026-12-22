@@ -8,18 +8,15 @@
 import argparse
 import base64
 import errno
-import fcntl
 import hashlib
 import json
 import os
 import platform
 import plistlib
-import pty
 import re
 import struct
 import sys
 import tempfile
-import termios
 import time
 import threading
 import subprocess
@@ -34,6 +31,20 @@ from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, unquote, parse_qs
+
+IS_WIN = sys.platform.startswith('win')
+try:
+    import fcntl
+except ImportError:            # Windows 无 fcntl（PTY 终端与 macOS 更新锁只在 POSIX 用）
+    fcntl = None
+try:
+    import pty
+except ImportError:            # Windows 原生终端窗口需 ConPTY，本轮暂不提供
+    pty = None
+try:
+    import termios
+except ImportError:
+    termios = None
 
 HOME = Path.home()
 PROJECTS = HOME / '.claude' / 'projects'
@@ -53,6 +64,20 @@ def _find_claude_bin():
         HOME / '.npm-global' / 'bin' / 'claude',
         HOME / '.local' / 'share' / 'claude' / 'bin' / 'claude',
     ]
+    if IS_WIN:
+        # 原生安装器：%USERPROFILE%\.local\bin\claude.exe；npm 全局：%APPDATA%\npm\claude.cmd
+        cands = [
+            HOME / '.local' / 'bin' / 'claude.exe',
+            HOME / '.local' / 'bin' / 'claude.cmd',
+            HOME / '.npm-global' / 'claude.cmd',
+        ]
+        appdata = os.environ.get('APPDATA') or ''
+        if appdata:
+            cands.append(Path(appdata) / 'npm' / 'claude.cmd')
+            cands.append(Path(appdata) / 'npm' / 'claude.exe')
+        localappdata = os.environ.get('LOCALAPPDATA') or ''
+        if localappdata:
+            cands.append(Path(localappdata) / 'Programs' / 'claude' / 'claude.exe')
     try:
         nvm = HOME / '.nvm' / 'versions' / 'node'
         if nvm.is_dir():
@@ -73,7 +98,36 @@ def _find_claude_bin():
 
 
 CLAUDE_BIN = _find_claude_bin()
-HOME_PROJECT_KEY = '-' + re.sub(r'[^A-Za-z0-9]+', '-', str(HOME).strip('/')).strip('-')
+
+
+def _cli_popen_kwargs():
+    """Windows 下子进程不弹控制台窗口（Linux/macOS 返回空）。"""
+    if IS_WIN:
+        return {'creationflags': getattr(subprocess, 'CREATE_NO_WINDOW', 0)}
+    return {}
+
+
+def _cli_run(args, **kw):
+    """统一执行 claude 命令（兼容 Windows 下 .cmd 包装脚本）。"""
+    kw.setdefault('capture_output', True)
+    kw.setdefault('text', True)
+    kw.update(_cli_popen_kwargs())
+    return subprocess.run(args, **kw)
+
+
+def _proc_terminate(proc):
+    """结束子进程。Windows 下用 taskkill /T /F 连子进程树一起结束（cmd.exe 包装的 claude.cmd 需要）。"""
+    if IS_WIN:
+        try:
+            subprocess.run(['taskkill', '/PID', str(int(proc.pid)), '/T', '/F'],
+                           capture_output=True, timeout=10, **_cli_popen_kwargs())
+            return
+        except Exception:
+            pass
+    proc.terminate()
+
+
+HOME_PROJECT_KEY = re.sub(r'[^A-Za-z0-9]', '-', str(HOME))
 MEMORY_DIR = PROJECTS / HOME_PROJECT_KEY / 'memory'
 try:
     SWITCHKIT_PORT = int(os.environ.get('CLAUDE_HELM_PROXY_PORT') or 8787)
@@ -428,6 +482,26 @@ def _parse_events(path):
 
 
 def _pid_alive(pid):
+    if IS_WIN:
+        # 注意：Windows 上 os.kill(pid, 0) 会直接终止进程，不能用；改用 OpenProcess + 退出码判断
+        try:
+            pid = int(pid)
+            if pid <= 0:
+                return False
+            import ctypes
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+            if not h:
+                return ctypes.get_last_error() == 5    # ACCESS_DENIED：进程存在但无权打开
+            try:
+                code = ctypes.c_ulong(0)
+                if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return True
+                return code.value == 259               # STILL_ACTIVE
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
     try:
         os.kill(int(pid), 0)
         return True
@@ -1722,7 +1796,7 @@ def _reap_proc(proc, timeout=2.0):
                 pass
             return {'ok': True}
         try:
-            proc.terminate()
+            _proc_terminate(proc)
         except Exception as e:
             return {'ok': False, 'error': f'终止信号发送失败: {e}'}
         try:
@@ -1807,6 +1881,8 @@ def _proc_is_claude(pid):
 
 def _verify_external_pid(rec, sid, pid_s, expected_start=None):
     """终止外部 CLI 进程前复核身份；返回空串=通过，否则返回拒绝原因。"""
+    if IS_WIN:
+        return 'Windows 版暂不支持对外部终端窗口执行关闭/中断/替换（视图内窗口不受影响）'
     try:
         pid = int(str(pid_s))
     except Exception:
@@ -1866,7 +1942,8 @@ def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False,
         cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True, bufsize=1, encoding='utf-8', errors='replace')
+                                stderr=subprocess.PIPE, text=True, bufsize=1, encoding='utf-8', errors='replace',
+                                **_cli_popen_kwargs())
     except Exception as e:
         return {'ok': False, 'error': f'启动 CLI 失败: {e}'}
     info = {'sid': sid, 'proc': proc, 'pid': proc.pid, 'cwd': cwd, 'model': model or '',
@@ -2050,6 +2127,11 @@ def _term_get(sid):
         return TERMS.get(sid)
 
 
+def _term_supported():
+    """原生终端窗口用 PTY：macOS/Linux 可用，Windows 需另做 ConPTY。"""
+    return (sys.platform == 'darwin' or sys.platform.startswith('linux')) and pty is not None and termios is not None and fcntl is not None
+
+
 def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None):
     """在 PTY 里起真 claude（交互式）：新会话用 --session-id，接续用 --resume。"""
     if text is not None and not isinstance(text, str):
@@ -2058,7 +2140,7 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
         return {'ok': False, 'error': '模型参数类型不合法'}
     if name is not None and not isinstance(name, str):
         return {'ok': False, 'error': '窗口名称类型不合法'}
-    if not (sys.platform == 'darwin' or sys.platform.startswith('linux')):
+    if not _term_supported():
         return {'ok': False, 'error': '原生终端窗口暂只支持 macOS / Linux（Windows 需另做 ConPTY）'}
     resume_sid = str(resume_sid or '').strip() or None
     if resume_sid and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,80}', resume_sid):
@@ -2148,6 +2230,8 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
 
 def _term_resume(sid, pid=None):
     """把现有会话接续到原生终端窗口：先结束当前窗口进程（若有），再 claude --resume 起 PTY。"""
+    if not _term_supported():
+        return {'ok': False, 'error': '原生终端窗口暂只支持 macOS / Linux（Windows 需另做 ConPTY）'}
     sid = str(sid or '').strip()
     if not sid:
         return {'ok': False, 'error': '缺少会话 ID'}
@@ -2303,9 +2387,11 @@ def _uds_send(rec, text):
            'message': {'role': 'user', 'content': content}, 'priority': 'next'}
     auth_line = json.dumps({'type': 'auth', 'token': token}, separators=(',', ':')) + '\n'
     data = (auth_line + json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8')
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    s.settimeout(3)
+    if not hasattr(socket, 'AF_UNIX'):
+        return {'ok': False, 'code': 'no_socket', 'error': '当前平台不支持跨会话消息套接字'}
     try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(3)
         s.connect(sock_path)
         s.sendall(data)
         time.sleep(0.08)
@@ -3601,7 +3687,7 @@ def _cli_detect():
     ver = ''
     if ok:
         try:
-            r = subprocess.run([b, '--version'], capture_output=True, text=True, timeout=8)
+            r = _cli_run([b, '--version'], timeout=8)
             lines = (r.stdout or r.stderr or '').strip().splitlines()
             ver = lines[0][:80] if lines else ''
         except Exception:
@@ -3614,7 +3700,7 @@ def _cmd_ver(cmd):
     ver = ''
     if path:
         try:
-            r = subprocess.run([path, '--version'], capture_output=True, text=True, timeout=6)
+            r = _cli_run([path, '--version'], timeout=6)
             lines = (r.stdout or r.stderr or '').strip().splitlines()
             ver = lines[0][:80] if lines else ''
         except Exception:
@@ -3714,7 +3800,7 @@ def _cli_update():
             return {'ok': False, 'error': '未检测到 Claude Code CLI'}
         before = _cli_installed_version(force=True)
         try:
-            r = subprocess.run([b, 'update'], capture_output=True, text=True, timeout=CLI_UPDATE_TIMEOUT)
+            r = _cli_run([b, 'update'], timeout=CLI_UPDATE_TIMEOUT)
         except subprocess.TimeoutExpired:
             return {'ok': False, 'error': f'更新超时（超过 {CLI_UPDATE_TIMEOUT} 秒）', 'before': before}
         except Exception as e:
@@ -3738,6 +3824,8 @@ def _cli_update():
 APP_VERSION_FALLBACK = '1.0.0'
 APP_REPO = 'Li-start363/claude-helm'
 APP_RELEASES_PAGE = 'https://github.com/Li-start363/claude-helm/releases'
+# Windows 版独立发布通道（tag 前缀 windows-v，GitHub 上标为 pre-release，不进 macOS 的 releases/latest）
+APP_WINDOWS_RELEASES_PAGE = 'https://github.com/Li-start363/claude-helm/releases?q=windows-v'
 APP_RELEASE_API = os.environ.get('CLAUDE_HELM_RELEASE_API_URL') or (
     'https://api.github.com/repos/Li-start363/claude-helm/releases/latest')
 APP_VER_TTL = 6 * 3600
@@ -4525,6 +4613,24 @@ def _app_version_state(force=False):
         _APP_CHECKSUM_CACHE.clear()
     cur = _app_version()
     mode = 'app' if _app_bundle_path() else 'source'
+    if IS_WIN:
+        # Windows 版与 macOS 版独立发布：不读 macOS 发布通道（避免两边更新互相串台），不提供应用内自动更新
+        return {
+            'ok': True, 'app_version': cur, 'current_version': cur,
+            'latest_version': '', 'latest': '',
+            'has_update': False, 'channel_ahead': False,
+            'tag': '', 'release_url': APP_WINDOWS_RELEASES_PAGE,
+            'release_name': '', 'published_at': '',
+            'asset_name': '', 'asset_size': 0, 'sha256': '',
+            'mode': 'app' if getattr(sys, 'frozen', False) else 'source',
+            'platform': _app_arch(), 'installed_bundle': '',
+            'can_install': False,
+            'disabled_reason': 'Windows 版独立发布，不支持应用内自动更新；请到 Windows 专用发布页下载新版本',
+            'error': '', 'checked_at': time.time(), 'checked_now': time.time(),
+            'update': _app_update_state(),
+            'last_apply': None,
+            'active_work': _app_active_work_summary(),
+        }
     rel, err = _app_latest_release(force=force)
     latest = (rel or {}).get('version') or ''
     cur_v, lat_v = _semver_tuple(cur), _semver_tuple(latest)
@@ -4538,10 +4644,10 @@ def _app_version_state(force=False):
             sha, asset_err = _app_checksum_for(rel, asset)
             if not sha:
                 reason = asset_err or '发布包缺少 SHA-256 校验值，无法自动更新，请前往发布页手动下载'
-    if not reason and mode != 'app':
-        reason = '源码运行模式不支持应用内整包更新；请 git pull 或前往发布页下载安装包'
     if not reason and sys.platform != 'darwin':
         reason = '仅 macOS 桌面 App 支持应用内更新，请前往发布页下载'
+    if not reason and mode != 'app':
+        reason = '源码运行模式不支持应用内整包更新；请 git pull 或前往发布页下载安装包'
     fresh = bool(rel) and not err
     if not reason and err:
         reason = f'检查更新失败：{err}'
@@ -4829,6 +4935,9 @@ def _app_update_worker(version, asset, sha256_expected):
 
 def _app_update_start(version=None):
     global _APP_UPDATE_THREAD
+    if IS_WIN:
+        return {'ok': False, 'error': 'Windows 版独立发布，不支持应用内更新；请到 Windows 专用发布页下载新版本',
+                'update': _app_update_state()}
     with APP_UPDATE_LOCK:
         if APP_UPDATE.get('phase') in ('downloading', 'staging', 'applying'):
             return {'ok': False, 'error': '已有更新任务正在进行，请稍候', 'update': dict(APP_UPDATE)}
@@ -5154,6 +5263,9 @@ def _app_restore_script_text(swap_tool, app_path, backup_app, old_ver):
 
 
 def _app_update_apply(d=None):
+    if IS_WIN:
+        return {'ok': False, 'error': 'Windows 版独立发布，不支持应用内更新；请到 Windows 专用发布页下载新版本',
+                'update': _app_update_state()}
     d = d if isinstance(d, dict) else {}
     token = str(d.get('token') or '')
     want_ver = str(d.get('version') or '').lstrip('vV')
@@ -5342,7 +5454,7 @@ def _onboarding_status():
         ch = {}
     arch = ''
     try:
-        arch = os.uname().machine
+        arch = platform.machine()
     except Exception:
         pass
     return {'needs_onboarding': not cli['found'], 'cli': cli,
@@ -5371,7 +5483,7 @@ def _onboard_log(msg, progress=None, step_index=None, step=None):
 
 def _onboard_run(cmd, timeout=600):
     p = subprocess.Popen(cmd, cwd=str(HOME), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         text=True, bufsize=1, encoding='utf-8', errors='replace')
+                         text=True, bufsize=1, encoding='utf-8', errors='replace', **_cli_popen_kwargs())
     out = []
     try:
         for line in p.stdout:
@@ -5444,6 +5556,14 @@ def _onboarding_worker(jid, prereqs):
             if npm:
                 _onboard_log('正在通过 npm 安装 @anthropic-ai/claude-code…', 40, 2, ONBOARD_STEPS[2])
                 rc, outp = _onboard_run([npm, 'install', '-g', '@anthropic-ai/claude-code'])
+            elif IS_WIN:
+                ps = shutil.which('powershell') or shutil.which('powershell.exe')
+                if not ps:
+                    fail('未找到 npm 或 PowerShell，无法自动安装 Claude Code CLI，请手动安装后重试')
+                    return
+                _onboard_log('正在运行官方安装脚本（PowerShell）…', 40, 2, ONBOARD_STEPS[2])
+                rc, outp = _onboard_run([ps, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+                                         'irm https://claude.ai/install.ps1 | iex'])
             elif curl:
                 _onboard_log('正在运行官方安装脚本安装 Claude Code CLI…', 40, 2, ONBOARD_STEPS[2])
                 rc, outp = _onboard_run([bashp, '-lc', 'curl -fsSL https://claude.ai/install.sh | bash'])
@@ -5726,7 +5846,7 @@ def _memory_optimize_cancel():
         MEM_OPT_JOB['finished'] = time.time()
         try:
             if proc is not None and proc.poll() is None:
-                proc.terminate()
+                _proc_terminate(proc)
         except Exception:
             pass
     return {'ok': True, 'status': 'cancelled'}
@@ -9088,7 +9208,7 @@ def _auto_close_owned(sid, pid, expected_term_obj=None):
             pass
         return {'ok': True}
     try:
-        proc.terminate()
+        _proc_terminate(proc)
     except Exception as e:
         return {'ok': False, 'code': 'close_failed', 'error': f'终止信号发送失败: {e}'}
     try:
@@ -10011,8 +10131,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(404, {'error': 'not found'})
                 return
-            target = (STATIC / rel).resolve()
-            if not str(target).startswith(str(STATIC.resolve()) + '/') and target != STATIC.resolve():
+            base_static = STATIC.resolve()
+            target = (base_static / rel).resolve()
+            try:
+                inside = target.is_relative_to(base_static)
+            except AttributeError:
+                inside = str(target).startswith(str(base_static) + os.sep)
+            if not inside:
                 self._send(403, {'error': 'forbidden'})
                 return
             if not target.is_file():

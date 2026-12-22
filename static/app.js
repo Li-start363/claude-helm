@@ -1,5 +1,6 @@
 (() => {
   'use strict';
+  const IS_WIN_UI = /Windows/i.test(navigator.userAgent || '');
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => Array.from(document.querySelectorAll(s));
 
@@ -557,7 +558,7 @@
     const pct = w.context_pct != null ? w.context_pct + '%' : '?';
     m.innerHTML = `<div class="ctx-menu-head">${esc(w.label)} · 上下文 ${pct}${w.context_pct >= 80 ? ' · ⚠ 已超过 80%' : ''}</div>
       <button class="ctx-menu-item" data-win-action="open">打开会话</button>
-      ${w.sessionId && w.kind !== 'background' ? '<button class="ctx-menu-item" data-win-action="term-resume">原生终端接续（实验）：结束本窗 → 真终端 claude --resume</button>' : ''}
+      ${w.sessionId && w.kind !== 'background' && !IS_WIN_UI ? '<button class="ctx-menu-item" data-win-action="term-resume">原生终端接续（实验）：结束本窗 → 真终端 claude --resume</button>' : ''}
       <div class="ctx-menu-sep"></div>
       <button class="ctx-menu-item" data-win-action="cont-open">接续：生成提示词（可选发送到新窗口 / 填入本窗口）</button>
       ${w.managed ? '<div class="ctx-menu-sep"></div><button class="ctx-menu-item danger" data-win-action="close-win">关闭窗口</button>' : ''}`;
@@ -1042,7 +1043,7 @@
       const menuHtml = menuOpen ? `<div class="win-menu-inline" data-menu-for="${esc(mkey)}">
           <div class="wim-head">${isBg ? '后台任务' : '窗口功能'}${w.context_pct >= 80 ? ' · <b class="wim-warn">上下文已超 80%</b>' : ''}</div>
           <button class="wim-item" data-win-action="open" data-sid="${esc(w.sessionId || '')}" data-win="${esc(key)}">${isBg ? '查看任务' : '打开会话'}</button>
-          ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="term-resume" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">原生终端接续（实验）</span><span class="wim-d">结束本窗进程 → 在 Helm 里用真终端（claude --resume）打开同一会话</span></button>` : ''}
+          ${!isBg && w.sessionId && !IS_WIN_UI ? `<button class="wim-item" data-win-action="term-resume" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">原生终端接续（实验）</span><span class="wim-d">结束本窗进程 → 在 Helm 里用真终端（claude --resume）打开同一会话</span></button>` : ''}
           ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="cont-open" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">接续（生成提示词）…</span><span class="wim-d">生成后可选：发送到新窗口（保留本窗），或填入本窗口（上下文归零）</span></button>` : ''}
           ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="compact" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">压缩当前会话（compact）</span><span class="wim-d">${w.managed ? '调用 Claude Code 原生 /compact：摘要历史对话、压缩上下文，窗口保留继续运行（不清空、不换窗）' : '外部 CLI 窗口请在对应终端输入 /compact（视图不能代发斜杠命令）'}</span></button>` : ''}
           ${!isBg && w.sessionId ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">关闭窗口</span>${w.managed ? '' : '<span class="wim-d">结束该外部 CLI 窗口进程（会话转录保留）</span>'}</button>` : ''}
@@ -4083,6 +4084,7 @@
       if (!lat && v.error) line = `${cur ? `当前版本 <b>v${esc(cur)}</b> · ` : ''}<span class="err">检查更新失败：${esc(v.error)}</span>`;
       if (v.error) extra += `<div class="cli-ver-time">${esc(v.error)}</div>`;
       if (v.mode === 'source') extra += `<div class="cli-ver-time">源码运行模式：不支持应用内整包更新；可到发布页下载 DMG 或 git pull。</div>`;
+      if (v.disabled_reason && /Windows/.test(v.disabled_reason)) extra += `<div class="cli-ver-time">${esc(v.disabled_reason)}</div>`;
       if (v.last_apply && v.last_apply.ok === '0' && v.last_apply.error) {
         const la = v.last_apply;
         const rb = la.rollback || '';
@@ -4524,7 +4526,12 @@
         return;
       }
       if (e.target.closest('#pf-fetch')) { fetchProviderModels(); return; }
-      if (e.target.closest('#app-ver-recheck')) { fetchAppVersion(true); return; }
+      if (e.target.closest('#app-ver-recheck')) {
+        try { localStorage.removeItem('helm_app_skip_version'); } catch (err) {}
+        updateContactTabBadge();
+        fetchAppVersion(true);
+        return;
+      }
       if (e.target.closest('#app-upd-install')) { startAppUpdate(); return; }
       if (e.target.closest('#app-upd-apply')) { applyAppUpdate(); return; }
       if (e.target.closest('#app-upd-skip')) {
@@ -4533,7 +4540,12 @@
         renderAppVersion();
         return;
       }
-      if (e.target.closest('#cli-ver-recheck')) { fetchCliVersion(true); return; }
+      if (e.target.closest('#cli-ver-recheck')) {
+        try { localStorage.removeItem('helm_cli_skip_version'); } catch (err) {}
+        updateContactTabBadge();
+        fetchCliVersion(true);
+        return;
+      }
       if (e.target.closest('#cli-ver-update')) { updateCliVersion(); return; }
       if (e.target.closest('#cli-ver-skip')) {
         try { localStorage.setItem('helm_cli_skip_version', (state.cliVer && (state.cliVer.latest_version || state.cliVer.latest)) || ''); } catch (err) {}

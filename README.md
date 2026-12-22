@@ -45,7 +45,14 @@ Claude Helm 跑在你自己电脑上（`http://127.0.0.1:8765`；macOS App 原�
 2. 首次打开若提示「无法验证开发者」，右键 App → 打开（或到 系统设置 → 隐私与安全性 允许）；ad-hoc 签名，未公证。
 3. 双击 App 即启动内置服务并打开原生窗口（已内置 Python；需本机已安装并登录 Claude Code CLI）。
 
-> 仅 Apple Silicon（arm64）；Intel Mac 请从源码运行（Python 3.9+）。**Windows 版本制作中。**
+> 仅 Apple Silicon（arm64）；Intel Mac 请从源码运行（Python 3.9+）。
+
+## Windows（预览版，x64）
+
+- 产物：`Claude Helm.exe`（WinForms + WebView2 外壳）+ `ccview-server.exe`（PyInstaller 单文件服务）+ `VERSION`；解压压缩包后双击 `Claude Helm.exe`（需系统自带/已装 Microsoft Edge WebView2 Runtime，Win10/11 一般已具备）。
+- 构建：在 Linux x86_64 + Wine 上交叉构建，见 `windows/build_windows.sh` 与 `windows/README.md`（不需要 Windows 机器）。
+- 独立发布通道：GitHub Release 用独立 tag `windows-v<版本>` 且标为 **Pre-release**（不占 macOS 的 `v<版本>`、不进 `releases/latest`）；Windows 端不查询/不支持应用内自动更新，与 macOS 更新通道完全分开。
+- 当前限制：原生终端窗口（PTY）暂不支持（请用视图内托管窗口）；对外部既有终端窗口的关闭/中断/替换暂不支持（Windows 无法复核进程启动时间）；跨会话消息套接字暂不可用；应用内自动更新仅 macOS。
 
 ## 特性
 
@@ -65,7 +72,7 @@ Claude Helm 跑在你自己电脑上（`http://127.0.0.1:8765`；macOS App 原�
 
 ## 环境要求
 
-- macOS 11+（DMG 为 Apple Silicon / arm64）；Windows 版制作中；未验证 Linux
+- macOS 11+（DMG 为 Apple Silicon / arm64）；Windows 10/11 x64（预览版，见上）；未验证 Linux
 - 源码运行需 Python 3.9+（仅标准库，`certifi` 可选）；DMG 已内置 Python
 - 已安装并登录 Claude Code CLI；可用模型 API（CLI 配置或「路由 → 直通」新增）；可选 CC Switch
 
@@ -108,7 +115,7 @@ python3 -I server.py --port 8765   # 或双击 start.command
 
 ## 已知边界
 
-- DMG 仅 macOS Apple Silicon，ad-hoc 签名未公证；未做 Intel/Windows/Linux 安装包或开机自启。
+- DMG 仅 macOS Apple Silicon，ad-hoc 签名未公证；Windows 预览版走 `windows/build_windows.sh` 交叉构建（未签名）；未做 Intel/Linux 安装包或开机自启。
 - 外部终端窗口的权限弹窗网页里点不了；`/compact` 需在外部终端手动输入；「清理后接续」会结束该 CLI 进程（有二次确认）。
 - 双层路由与自定义定时任务依赖后端进程；进程停止后代理不可用、错过的任务不补跑。App 关窗后留在 Dock（⌘Q 退出）。
 - 钩子徽标只检测脚本存在；心跳只是最近一次触发记录，不代表每次成功。

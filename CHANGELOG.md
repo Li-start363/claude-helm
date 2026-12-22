@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.3.2 Windows 预览版（2026-12-22 · x64 交叉构建 + 服务端跨平台适配）
+- 隔离：**Windows 版与 macOS 版更新通道独立**——Windows 发布用单独 tag `windows-v*` 并标为 Pre-release（不占 macOS 的 `v*`、不进 `releases/latest`）；Windows 端 `/api/app/version` 不再请求 GitHub 发布接口，`/api/app/update/start|apply` 直接拒绝并提示到 Windows 专用发布页；前端 Contact 页显示 Windows 独立发布说明。
+
+- 新增：**Windows 版构建链路与外壳**——`windows/HelmShell.csproj` + `windows/Program.cs`（WinForms + WebView2，拉起 `ccview-server.exe`、校验 `instance_token` 后加载 `http://127.0.0.1:8765`，托管 WebView2 用户数据到 `%LOCALAPPDATA%\ClaudeHelm\WebView2`，关闭时结束本实例服务）；`windows/build_windows.sh` 在 Linux x86_64 + Wine 上一次性构建 `Claude Helm.exe` + `ccview-server.exe` + zip（不需要 Windows 机器）。
+- 修复：**server.py Windows 兼容**——`fcntl`/`pty`/`termios` 可选导入；`_pid_alive` 改用 `OpenProcess` + `GetExitCodeProcess`（Windows 上 `os.kill(pid, 0)` 会直接终止进程）；`_proc_terminate` Windows 走 `taskkill /T /F` 结束进程树（`.cmd` 包装的 CLI）；CLI 查找补 `%USERPROFILE%\.local\bin\claude.exe|cmd`、`%APPDATA%\npm\claude.cmd`；子进程 `CREATE_NO_WINDOW`；初始化引导 Windows 走 npm/PowerShell 安装脚本；`HOME_PROJECT_KEY` 改为逐字符替换以匹配 Windows 项目目录 `C--Users-xxx`；静态文件越界校验改用 `Path.is_relative_to`（原 `/` 前缀在 Windows 下导致首页 403）；`_app_version_state` 非 macOS 优先提示仅 macOS 支持应用内更新。
+- 限制（Windows 预览版）：原生终端窗口（PTY）暂不可用（需另做 ConPTY，`_term_resume` 也会先拒绝避免误关窗口）；外部既有 CLI 窗口的关闭/中断/替换被拒绝（无法按启动时间复核身份）；跨会话 UDS 消息不可用；应用内更新仅 macOS。前端在 Windows 下隐藏「原生终端接续」菜单。
+- 验证：macOS 全量 13 个测试文件通过；L40（Ubuntu 24.04 x86_64 + Wine 9.0）交叉构建成功，并在 Wine 下实测 `ccview-server.exe`：静态页/诊断/路由/任务/MCP/记忆/会话新建·发送·中断·关闭（模拟 CLI）；真实 Windows 上外壳与 WebView2 渲染【待核】。
+
+
 ## v1.3.2 补丁（2026-12-22 · 更新检查在系统代理限流下自动直连重试）
 
 - 修复：**应用内检查更新报「GitHub API 访问受限（可能限流）」**——系统 HTTP 代理的出口 IP 被多用户共享，GitHub API 匿名额度（60 次/小时/IP）用尽时返回 403；同一 API 本机直连正常。现在 `_app_http_get` 在收到 HTTP 403/429 时自动绕过系统代理直连重试一次（`_app_open_url` 新增 `direct` 选项，使用 `ProxyHandler({})`）；其他错误不重试。本机实测更新接口可正常取到 Release 数据（3 个资产）。
