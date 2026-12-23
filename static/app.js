@@ -4314,6 +4314,7 @@
         const edBtn = e.target.closest('[data-edit-title]');
         if (edBtn) { e.stopPropagation(); startEditWindowTitle(edBtn); return; }
         if (e.target.closest('[data-ctx-menu]')) return;
+        if (e.target.closest('[data-hook-win]')) return;   // 钩子徽章交给 document 层：跳机制页（不要同时打开窗口）
         if (e.target.closest('.sub-item[data-aid]')) return;
         if (e.target.closest('.sub-block')) return;
         const item = e.target.closest('.witem, .win-card');
@@ -4327,17 +4328,30 @@
       if (closeBtn) { e.stopPropagation(); closeWindow(closeBtn.dataset.closeSid); return; }
       if (e.target.closest('[data-win-action]')) return;
       if (e.target.closest('[data-ctx-menu]')) return;
+      if (e.target.closest('[data-hook-win]')) return;   // 让 document 层处理器跳到机制页（不要 stopPropagation 吃掉点击）
       if (e.target.closest('.sub-item[data-aid]')) return;
       if (e.target.closest('.sub-block')) return;
       const item = e.target.closest('.witem');
       if (!item) return;
       e.stopPropagation();
+      // 双击：单击首次会重渲染列表（菜单展开），浏览器不会对替换后的 DOM 触发 dblclick；
+      // 因此用「第二次点击 detail>=2」在此直接打开窗口并收起菜单。
+      if (e.detail >= 2) {
+        state.openWinMenus.delete(item.dataset.win);
+        state.lastWinClickKey = ''; state.lastWinClickAt = 0;
+        openWindow(item.dataset.win);
+        return;
+      }
+      state.lastWinClickKey = item.dataset.win;
+      state.lastWinClickAt = Date.now();
       toggleWinMenu(item.dataset.win);
     });
     els.winList.addEventListener('dblclick', (e) => {
-      if (e.target.closest('.sub-block') || e.target.closest('[data-ctx-menu]') || e.target.closest('[data-close-sid]')) return;
+      if (e.target.closest('.sub-block') || e.target.closest('[data-ctx-menu]') || e.target.closest('[data-close-sid]') || e.target.closest('[data-win-action]')) return;
       const item = e.target.closest('.witem');
-      if (item) openWindow(item.dataset.win);
+      const key = item ? item.dataset.win
+        : (state.lastWinClickKey && (Date.now() - (state.lastWinClickAt || 0) < 900) ? state.lastWinClickKey : null);
+      if (key) openWindow(key);
     });
     onWinArea(els.viewOverview);
 

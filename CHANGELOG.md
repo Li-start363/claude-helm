@@ -1,5 +1,10 @@
 # 更新日志
 
+## 未发布（2026-12-23 · 本地界面自测后修复）
+- 修复：**侧栏窗口项的「🪝 钩子」徽章点击无效**——`#win-list` 的单击处理 `stopPropagation()` 把点击吃掉（只弹窗口内联菜单），document 层的「跳机制页」处理器收不到；现侧栏/总览的钩子徽章都会跳到「机制」tab，且不再同时打开窗口。
+- 修复：**侧栏窗口双击打不开会话**——单击首次会把整张列表重渲染（菜单展开），第二次点击落在新 DOM 上，浏览器不再触发 `dblclick`；现第二次点击（`e.detail>=2`）直接打开该窗口并收起菜单。
+- 本地自测：隔离 HOME + 独立端口（65400）+ Playwright/Chrome headless，9 个 tab、侧栏、弹窗、定时任务增改删、自动接续开关/阈值、路由/供应商弹窗、MCP 弹窗、记忆子页、会话字号、发送按钮等 58 项检查全过、0 控制台错误、0 非 2xx。
+
 ## v1.3.4（2026-12-23 · 原生终端自动接续修复 + 定时任务常驻标记移除）
 
 - 修复：**新建窗口（尤其原生终端）刚登记就被自动接续轮询误清**——`_auto_continue_tick` 对 `cfg['windows']` 里在 `list_windows()` 找不到对应窗口的登记直接 pop；但 `list_windows()` 只读 `~/.claude/sessions/*.json`，而原生终端窗口启动时若停在「Quick safety check … trust this folder」确认页（家目录的信任只限当次会话、不落盘），在用户确认前不会写该文件（真机实测 68 秒后才确认）；3 秒轮询的 tick 随即把 `/api/term/new`（以及 `/api/session/new`、自动替换新窗）刚写入的登记清掉 → 窗口永久 `enrolled=false`，该窗口无法进入自动接续。现改为：`list_windows()` 暂未列出、但 `MANAGED` 中仍有 PID 一致的存活受管进程（`_managed_lookup`）时在 `AUTO_SPAWN_GRACE_SECONDS=300` 内保留登记，到点仍不可见则标 `paused_reason='startup_unseen'` 暂停（不静默删登记）；`_managed_lookup` 临时异常也不删登记；受管进程确认退出才清。
