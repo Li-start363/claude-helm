@@ -2152,7 +2152,96 @@ def _claude_dir_trusted(cwd):
         return False
 
 
-def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None):
+TRUST_CONSENT_LOCK = threading.Lock()
+
+
+def _trust_consent_path():
+    return HOME / '.config' / 'claude-local-view' / 'trust_consents.json'
+
+
+def _trust_consents_load():
+    try:
+        p = _trust_consent_path()
+        if p.is_file():
+            d = json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(d, dict):
+                return d
+    except Exception as e:
+        _log_err('trust consents load', e)
+    return {}
+
+
+def _auto_trust_consented(cwd):
+    """用户是否在 Helm 内点过「信任并继续」（按 realpath 记在 trust_consents.json，
+    独立于 Claude CLI 的 ~/.claude.json 信任配置；只在用户显式点击后写入）。"""
+    try:
+        real = os.path.realpath(os.path.expanduser(str(cwd or '')))
+    except Exception:
+        return False
+    if not real:
+        return False
+    with TRUST_CONSENT_LOCK:
+        d = _trust_consents_load()
+    return isinstance(d.get(real), (dict, bool)) and bool(d.get(real))
+
+
+def _auto_trust_consent_add(cwd, label=''):
+    try:
+        real = os.path.realpath(os.path.expanduser(str(cwd or '')))
+    except Exception:
+        return False
+    if not real:
+        return False
+    with TRUST_CONSENT_LOCK:
+        d = _trust_consents_load()
+        d[real] = {'ts': time.time(), 'label': str(label or '')[:80]}
+        p = _trust_consent_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = str(p) + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(d, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, str(p))
+            return True
+        except Exception as e:
+            _log_err('trust consent save', e)
+            return False
+
+
+def _term_plain_tail(ts, limit=131072):
+    """取终端环形缓冲尾部，粗去 ANSI 控制序列并压缩空白，用于终端页面特征匹配。"""
+    try:
+        with ts.cond:
+            raw = bytes(ts.buf[-limit:])
+    except Exception:
+        return ''
+    txt = raw.decode('utf-8', 'ignore')
+    txt = re.sub(r'\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]', '', txt)
+    return re.sub(r'\s+', '', txt)
+
+
+def _term_auto_trust_watcher(ts, timeout=120.0):
+    """用户已在 Helm 内点过「信任并继续」的目录：替换/自动接续起的原生终端窗口若停在
+    Claude CLI 的「Quick safety check … trust this folder」确认页（无人按键会一直卡住），
+    自动选「Yes, I trust this folder」并回车（仅此用户已同意的目录；不写 CLI 持久信任配置）。
+    只认同时出现 quicksafetycheck 与 trustthisfolder 的页面，其他输出不按键。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if getattr(ts, 'closed', False):
+            return
+        low = _term_plain_tail(ts).lower()
+        if 'quicksafetycheck' in low and 'trustthisfolder' in low:
+            try:
+                # 确认页默认高亮第一个选项 “No, exit”：下移一项到 “Yes, I trust this folder” 再回车
+                ts.write(b'\x1b[B\r')
+            except Exception as e:
+                _log_err('term auto trust', e)
+            return
+        time.sleep(0.25)
+
+
+def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None,
+                auto_trust=False):
     """在 PTY 里起真 claude（交互式）：新会话用 --session-id，接续用 --resume。"""
     if text is not None and not isinstance(text, str):
         return {'ok': False, 'error': '任务文本类型不合法'}
@@ -2245,6 +2334,11 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
     with TERMS_LOCK:
         TERMS[sid] = ts
     threading.Thread(target=_term_reader, args=(ts,), daemon=True).start()
+    if auto_trust:
+        # 仅当用户已在 Helm 内点过「信任并继续」的目录才会置 auto_trust：自动确认 CLI 的
+        # 「Quick safety check … trust this folder」确认页（等价用户手动确认；不写持久信任配置）。
+        threading.Thread(target=_term_auto_trust_watcher, args=(ts,), daemon=True,
+                         name='helm-term-auto-trust').start()
     return {'ok': True, 'sessionId': sid, 'pid': proc.pid, 'cwd': cwd, 'term': True}
 
 
@@ -8806,11 +8900,11 @@ def _auto_eval_window(w, rec, cfg, now, live_by_sid):
     act_ts = w.get('activity_ts')
     if act_ts is not None and (now - float(act_ts)) < AUTO_QUIET_SECONDS:
         return False, 'quiet', '回合刚结束，等待状态稳定'
-    if w.get('term') and not _claude_dir_trusted(w.get('cwd')):
+    if w.get('term') and not _claude_dir_trusted(w.get('cwd')) and not _auto_trust_consented(w.get('cwd')):
         # 未信任目录：新的原生终端窗口会停在 CLI「Quick safety check」确认页等按键（无人值守会一直卡住），
-        # 不自动投递/不代按（信任授权由用户本人做）；旧窗口保留，用户手动信任或改用视图窗口后重试。
+        # 不自动代按（信任授权由用户在 Helm 内点「信任并继续」= /api/auto_continue/trust，或手动信任）。
         return False, 'workspace_untrusted', ('原生终端目录未在 Claude CLI 中信任（新窗口会停在「Quick safety check」确认页，'
-                                              '无人按键无法继续）；请先在该目录手动信任，或改用视图窗口')
+                                              '无人按键无法继续）；可点「信任并继续」，或先在该目录手动信任，或改用视图窗口')
     return True, 'ready', '达到阈值，准备自动接续'
 
 
@@ -9448,8 +9542,9 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
     pre = _spawn_preflight(cwd, via)
     if pre:
         return {'ok': False, 'code': 'preflight_failed', 'error': pre, 'stage': 'preflight'}
-    if term and auto and not _claude_dir_trusted(cwd):
-        # 防御：未信任目录的原生终端新窗口会停在 CLI 信任确认页（无人按键），不得白起窗口后卡死到超时
+    if term and auto and not _claude_dir_trusted(cwd) and not _auto_trust_consented(cwd):
+        # 防御：未信任（且用户未点「信任并继续」）目录的原生终端新窗口会停在 CLI 信任确认页（无人按键），
+        # 不得白起窗口后卡死到超时
         return {'ok': False, 'code': 'workspace_untrusted',
                 'error': '原生终端目录未在 Claude CLI 中信任（新窗口会停在信任确认页），已取消自动替换；旧窗口保留'}
     spawn_started = time.time()
@@ -9458,7 +9553,8 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
         if spawn_prompt.startswith('-'):
             spawn_prompt = '接续任务：\n' + spawn_prompt
         res = _term_spawn(text=spawn_prompt, cwd=cwd, model=model, name=name,
-                          via_router=via, skip_perms=skip)
+                          via_router=via, skip_perms=skip,
+                          auto_trust=(not _claude_dir_trusted(cwd) and _auto_trust_consented(cwd)))
         if not res.get('ok'):
             return res
     else:
@@ -9939,6 +10035,47 @@ def _auto_continue_enroll(sid, pid=None):
             cfg['revision'] = int(cfg.get('revision') or 0) + 1
             if not _auto_cfg_write_locked(cfg):
                 return {'ok': False, 'error': '保存自动接续状态失败'}
+    return _auto_continue_state()
+
+
+def _auto_continue_trust(d):
+    """POST /api/auto_continue/trust：用户在 Helm 内点「信任并继续」。
+    记录对该窗口 cwd 的用户同意（写 ~/.config/claude-local-view/trust_consents.json，
+    独立于 Claude CLI 的 ~/.claude.json 信任配置）；此后自动接续/替换原生终端窗口时
+    可自动确认 CLI 的「Quick safety check … trust this folder」确认页（仅限用户点过的目录）。"""
+    if not isinstance(d, dict):
+        return {'ok': False, 'error': '参数格式不合法'}
+    sid = str(d.get('sessionId') or '').strip()
+    if not sid:
+        return {'ok': False, 'error': '缺少 sessionId'}
+    pid = d.get('pid')
+    wins = list_windows().get('windows') or []
+    cands = [w for w in wins if w.get('kind') == 'interactive' and str(w.get('sessionId') or '') == sid]
+    if pid not in (None, ''):
+        cands = [w for w in cands if str(w.get('pid')) == str(pid)]
+    if len(cands) != 1:
+        return {'ok': False, 'error': '窗口不存在或不唯一'}
+    w = cands[0]
+    if not w.get('term'):
+        return {'ok': False, 'error': '仅原生终端窗口需要信任目录'}
+    if not w.get('managed'):
+        return {'ok': False, 'error': '外部 CLI 窗口不参与自动接续'}
+    cwd = str(w.get('cwd') or '')
+    if not cwd:
+        return {'ok': False, 'error': '窗口缺少工作目录'}
+    if not _auto_trust_consent_add(cwd, label=str(w.get('label') or '')):
+        return {'ok': False, 'error': '保存信任确认失败'}
+    try:
+        with AUTO_CONTINUE_LOCK:
+            cfg = _auto_cfg_read_locked()
+            _auto_add_event_locked(cfg, 'enrolled',
+                                   '用户点「信任并继续」：' + str(w.get('label') or sid[:8]),
+                                   old_sid=sid, old_pid=w.get('pid'), label=w.get('label'), term=True)
+            if cfg.get('enabled'):
+                cfg['revision'] = int(cfg.get('revision') or 0) + 1
+                _auto_cfg_write_locked(cfg)
+    except Exception as e:
+        _log_err('auto continue trust event', e)
     return _auto_continue_state()
 
 
@@ -10667,6 +10804,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/auto_continue/enroll':
                 self._send(200, _auto_continue_enroll(d.get('sessionId') or '', d.get('pid')))
+                return
+            if path == '/api/auto_continue/trust':
+                self._send(200, _auto_continue_trust(d))
                 return
             if path == '/api/auto_continue/draft':
                 self._send(200, _auto_set_draft(d))

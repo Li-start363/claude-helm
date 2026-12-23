@@ -7,7 +7,9 @@
 - 修复：**自动接续交付确认超时预算不足**——`AUTO_DELIVERY_TIMEOUT` 由 10 秒提高到 180 秒（实测快路径：已信任原生终端 ~1.1 秒、视图窗口 ~2.5 秒出转录；留长尾余量防止误判 `delivery_unknown`）。窗口形态保持不变：原生终端窗口替换走 `_term_spawn`（新窗仍为原生终端窗口），内部视图窗口走 `_spawn_managed` + `_managed_send`（新窗仍为视图窗口）。
 - 修复：**槽位继承失败不再静默丢链**——旧窗已关闭但 `_auto_transfer_slot` 返回 None 时，为新窗口重建本批次登记并暂停（`paused_reason='slot_transfer_failed'` + failed 事件），自动接续页可见、可点「重试」；`_auto_register_new_window` 同一 PID 重复登记改为幂等（不刷新宽限起点/槽位/代次）；同 sid 不同 PID 不误继承（PID 不一致按旧登记清理）；tick 的 lookup 异常日志限频 ≥60 秒一条。
 - 移除：**窗口常驻「⏱ 定时任务·已绑定 N·同项目 M」标记**（v1.3.3 新增）——同项目的每日/每周任务按 cwd 匹配所有窗口（`direct=false`），导致刚打开的普通会话也显示定时任务标记。现恢复为：只有窗口真正执行定时任务期间，状态 chip（`state=scheduled`，含用户手打任务文本与原生 `schedule_wakeup` 两种识别来源）才显示「定时任务」，任务结束自动消失；`list_windows().sched_tasks` 字段保留在 API（当前无 UI 消费）。自动接续页未纳入文案改为「当前窗口未纳入自动接续（可能尚未完成登记，或不属于本次开启批次…）」；新增原因 `workspace_untrusted` / `slot_transfer_failed` 文案。
-- 测试：`tests/test_auto_continue.py` 新增 14 项（登记宽限/超宽限暂停幂等/lookup 异常不删/PID 不一致清理、延迟转录交付确认、信任目录判定/信任预检阻塞/信任通过、重复登记幂等、暂停不可见不自动恢复、槽位继承失败恢复、交付超时下限等）；全量 13 个测试文件 266 项通过。
+- 新增：**自动接续页「信任并继续」按钮**——未信任目录的原生终端窗口行（`workspace_untrusted`）出现该按钮：点击后把用户对该目录的同意写入 `~/.config/claude-local-view/trust_consents.json`（`POST /api/auto_continue/trust`；**不写 Claude CLI 的 `~/.claude.json` 信任配置**），此后自动接续/替换该目录原生终端窗口时启用 `_term_auto_trust_watcher` 自动确认 CLI 的「Quick safety check … trust this folder」确认页（下移一项选 `Yes, I trust this folder` + 回车）；未点同意的目录仍按 `workspace_untrusted` 暂停、不代按。
+- 修复：**定时任务「组合预览」窗口太小看不到**——`.compose-preview` 由 `max-height:140px` 改为 `min-height:180px; height:32vh; max-height:55vh; resize:vertical`（可向下拖动放大）。
+- 测试：`tests/test_auto_continue.py` 新增 19 项（登记宽限/超宽限暂停幂等/lookup 异常不删/PID 不一致清理、延迟转录交付确认、信任目录判定/信任预检阻塞/信任通过、重复登记幂等、暂停不可见不自动恢复、槽位继承失败恢复、信任并继续同意/端点/watcher 按键/无同意被挡、交付超时下限等）；全量 13 个测试文件 271 项通过。
 
 ## v1.3.3（2026-12-22 · 定时任务常驻标记 + 自动接续纳入 + 接续提示词截断修复 + GPT 评审加固）
 

@@ -656,7 +656,7 @@
     raw_status: 'CLI 原始状态不是 idle', needs_user: '等待你操作', pending: '仍有未完成工具调用',
     api_error: 'API 请求失败状态', draft: '输入框里有未发送草稿', pending_queue: '仍有待发送消息',
     term_input: '终端里有未提交输入', term_quiet: '终端刚有输入，等待稳定', quiet: '回合刚结束，等待状态稳定',
-    workspace_untrusted: '原生终端目录未在 Claude CLI 中信任（新窗口会停在信任确认页）；请先在该目录手动信任或改用视图窗口',
+    workspace_untrusted: '原生终端目录未在 Claude CLI 中信任（新窗口会停在信任确认页）；可点「信任并继续」，或先在该目录手动信任，或改用视图窗口',
     slot_transfer_failed: '窗口已替换但槽位继承失败，已暂停待确认（可点重试）',
     no_new_turn: '窗口尚未完成登记后的新回合', no_context: '暂无有效上下文用量',
     chain_paused: '自动接续后的首轮仍超阈值 / 尚无新的真实用户输入，已暂停接续链',
@@ -718,6 +718,17 @@
     }
     const winsEl = el.querySelector('#auto-wins');
     if (winsEl) winsEl.addEventListener('click', async (e) => {
+      const tb = e.target.closest('[data-auto-trust]');
+      if (tb) {
+        tb.disabled = true;
+        try {
+          const d = await postJson('/api/auto_continue/trust', { sessionId: tb.dataset.sid, pid: Number(tb.dataset.pid) });
+          if (!d.ok) { _autoShowMsg(d.error || '信任确认失败', true); }
+          else { state.auto = d; renderAuto(); _autoShowMsg('已确认信任该目录；达到阈值后自动接续，新原生终端会自动确认信任页', false); }
+        } catch (err) { _autoShowMsg('信任确认失败：' + err.message, true); }
+        finally { tb.disabled = false; }
+        return;
+      }
       const eb = e.target.closest('[data-auto-enroll]');
       if (eb) {
         eb.disabled = true;
@@ -849,6 +860,7 @@
         const tags = `${r.term ? '<span class="auto-tag term">原生终端</span>' : '<span class="auto-tag">视图托管</span>'}${r.enrolled ? `<span class="auto-tag on">${r.reason === 'no_new_turn' ? '已纳入·待新回合' : '已纳入'}</span>` : '<span class="auto-tag off">未纳入</span>'}${r.generation ? `<span class="auto-tag">第 ${r.generation} 次接续</span>` : ''}`;
         const err = r.last_error ? `<div class="auto-row-err">${esc(r.last_error)}</div>` : '';
         const phaseCls = (r.phase || r.eligible) ? ' hot' : (r.paused_reason || ['failed', 'conflict', 'delivery_unknown', 'close_conflict', 'interrupted'].includes(r.reason) ? ' bad' : '');
+        const trustBtn = r.reason === 'workspace_untrusted' ? `<button type="button" class="btn-ghost sm" data-auto-trust data-sid="${esc(r.sessionId)}" data-pid="${esc(r.pid)}" title="在 Helm 内确认信任该目录（只记在 Helm 本机 trust_consents.json，不写 Claude CLI 信任配置）；确认后自动接续替换的新原生终端会自动确认信任页">信任并继续</button>` : '';
         const enrollBtn = !r.enrolled ? `<button type="button" class="btn-ghost sm" data-auto-enroll data-sid="${esc(r.sessionId)}" data-pid="${esc(r.pid)}" title="把该窗口纳入本次自动接续批次（下个扫描周期起生效）">纳入自动接续</button>` : '';
         const retryBtn = retryable ? `<button type="button" class="btn-ghost sm" data-auto-retry data-sid="${esc(r.sessionId)}" data-pid="${esc(r.pid)}" title="解除暂停/清零失败计数，下个扫描周期重新评估">重试</button>` : '';
         return `<div class="auto-row${phaseCls}">
@@ -858,7 +870,7 @@
           </div>
           <div class="auto-row-pct${pctHot ? ' hot' : ''}">${esc(pct)}</div>
           <div class="auto-row-reason">${esc(reason)}${err}</div>
-          <div class="auto-row-act">${enrollBtn}${retryBtn}</div>
+          <div class="auto-row-act">${trustBtn}${enrollBtn}${retryBtn}</div>
         </div>`;
       }).join('');
     }

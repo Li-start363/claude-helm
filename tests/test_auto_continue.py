@@ -444,6 +444,23 @@ class EvalTests(AutoTestBase):
 
 
 class ReplaceTests(AutoTestBase):
+    def test_term_auto_untrusted_blocked_without_consent(self):
+        self.enable(80); self.enroll('s1', 100, term=True)
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False):
+            res, proc, _, close_calls = self._run_replace(term=True, auto=True)
+        self.assertFalse(res.get('ok'))
+        self.assertEqual(res.get('code'), 'workspace_untrusted')
+        self.assertEqual(close_calls, [])
+
+    def test_term_auto_with_trust_consent_replaces(self):
+        self.enable(80); self.enroll('s1', 100, term=True)
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False):
+            self.assertTrue(server._auto_trust_consent_add('/tmp', label='s1'))
+            res, proc, _, close_calls = self._run_replace(term=True, auto=True)
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('term'), True)
+        self.assertEqual(len(close_calls), 1)
+
     def test_slot_transfer_failure_registers_and_pauses_new_window(self):
         # P0-B：旧窗已关但槽位继承失败 → 为新窗口重建登记并暂停（可诊断、可重试），不静默丢链
         self.enable(80); self.enroll('s1', 100)
@@ -1648,6 +1665,50 @@ class TrustAndLifecycleTests(AutoTestBase):
         r = server._auto_continue_retry('s1', 100)
         self.assertTrue(r.get('ok'))
         self.assertEqual(server._auto_cfg_read()['windows']['s1']['paused_reason'], '')
+
+    def test_trust_consent_allows_untrusted_term_eval(self):
+        # 未信任目录被 workspace_untrusted 挡住；用户点「信任并继续」记录同意后放行
+        self.enable(80); self.enroll('s1', 100, term=True)
+        w = make_win('s1', 100, term=True, cwd=str(self.tdir))
+        cfg = server._auto_cfg_read(); act = self.transcript('s1')
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False):
+            ok, code, _ = self.patched_eval(w, cfg['windows']['s1'], cfg, act)
+            self.assertFalse(ok); self.assertEqual(code, 'workspace_untrusted')
+            self.assertTrue(server._auto_trust_consent_add(str(self.tdir), label='s1'))
+            ok2, code2, _ = self.patched_eval(w, cfg['windows']['s1'], cfg, act)
+        self.assertTrue(ok2, code2)
+        self.assertEqual(code2, 'ready')
+
+    def test_auto_continue_trust_endpoint_records_consent(self):
+        self.enable(80); self.enroll('s1', 100, term=True)
+        w = make_win('s1', 100, term=True, cwd=str(self.tdir))
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [w]}):
+            r = server._auto_continue_trust({'sessionId': 's1', 'pid': 100})
+        self.assertTrue(r.get('ok'), r)
+        self.assertTrue(server._auto_trust_consented(str(self.tdir)))
+        w2 = make_win('s2', 200, term=False, cwd=str(self.tdir))
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [w2]}):
+            r2 = server._auto_continue_trust({'sessionId': 's2', 'pid': 200})
+        self.assertFalse(r2.get('ok'))
+
+    def test_term_auto_trust_watcher_presses_yes_only_on_dialog(self):
+        class TS:
+            def __init__(self, text=b''):
+                self.cond = threading.Condition()
+                self.buf = bytearray(text)
+                self.closed = False
+                self.writes = []
+            def write(self, data):
+                self.writes.append(bytes(data)); return True
+
+        dialog = ('Quick safety check: Is this a project you created or one you trust?\n'
+                  '\x1b[36m❯ No, exit\x1b[0m\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel\n').encode('utf-8')
+        ts = TS(dialog)
+        server._term_auto_trust_watcher(ts, timeout=1.0)
+        self.assertEqual(ts.writes, [b'\x1b[B\r'])
+        ts2 = TS('Cultivating… 正在思考中\n'.encode('utf-8'))
+        server._term_auto_trust_watcher(ts2, timeout=0.5)
+        self.assertEqual(ts2.writes, [])
 
 
 if __name__ == '__main__':
