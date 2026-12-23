@@ -888,8 +888,12 @@ def _scheduled_active_label(sid, pid, act, st):
                 SCHED_DISPATCH.pop((sid, pid_s), None)
                 SCHED_DISPATCH.pop((sid, ''), None)
             elif active or age <= SCHED_JUST_DELIVERED_SECONDS:
+                if active and isinstance(hint, dict):
+                    # 记下「确实看到任务在跑」：之后一旦回合结束即清标（短任务不必等满 45 秒）
+                    hint['seen_active'] = True
                 label = hint.get('label') or ''
-            elif (st in ('waiting', 'done') and (not act or act.get('turn_ended') is True) and age > 45) \
+            elif (st in ('waiting', 'done') and (not act or act.get('turn_ended') is True)
+                  and (age > 45 or (isinstance(hint, dict) and hint.get('seen_active')))) \
                     or (not act and age > 300):
                 # 已经看到窗口空闲且回合确实结束：清掉提示，避免之后误标
                 SCHED_DISPATCH.pop((sid, pid_s), None)

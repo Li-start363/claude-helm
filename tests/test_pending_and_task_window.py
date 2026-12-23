@@ -194,6 +194,19 @@ class PendingQueueTests(unittest.TestCase):
             server._scheduled_active_label('S1', 555, {'turn_ended': True, 'last_ts': None}, 'waiting'), '')
         self.assertEqual(server._scheduled_active_label('S1', 555, None, 'waiting'), '')
 
+    def test_custom_dispatch_clears_immediately_after_seen_active_end(self):
+        # 已看到任务在跑（running）后，回合结束即清标：短任务不必等 45 秒才消失
+        with server.SCHED_DISPATCH_LOCK:
+            server.SCHED_DISPATCH.clear()
+        server._mark_scheduled_dispatch('S2', 777, '短任务')
+        self.assertEqual(
+            server._scheduled_active_label('S2', 777, {'turn_ended': False, 'last_ts': None}, 'running'),
+            '短任务')
+        with server.SCHED_DISPATCH_LOCK:
+            server.SCHED_DISPATCH[('S2', '777')]['ts'] = time.time() - 20   # 距派发 20s（<45s 旧阈值）
+        self.assertEqual(
+            server._scheduled_active_label('S2', 777, {'turn_ended': True, 'last_ts': None}, 'waiting'), '')
+
 
 class TaskWindowTests(unittest.TestCase):
     def test_task_in_window_minute_inclusive(self):

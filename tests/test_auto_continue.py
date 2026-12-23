@@ -315,6 +315,18 @@ class EvalTests(AutoTestBase):
         self.assertFalse(ok)
         self.assertEqual(code, 'scheduled')
 
+    def test_scheduled_then_finished_allows_auto_continue(self):
+        # 定时任务执行中不算候选；结束后（waiting/回合已结束）即可重新进入自动接续评估
+        w = make_win(state='scheduled', state_label='定时任务')
+        cfg, rec, act = self._env(w)
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'scheduled')
+        w2 = make_win(state='waiting')
+        ok2, code2, _ = self.patched_eval(w2, rec, cfg, act)
+        self.assertTrue(ok2, code2)
+        self.assertEqual(code2, 'ready')
+
     def test_raw_status_must_be_idle(self):
         for raw in ('busy', '', None, 'shell'):
             w = make_win(raw_status=raw)
