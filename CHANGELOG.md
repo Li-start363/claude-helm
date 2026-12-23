@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.3.7（2026-12-23 · 原生终端信任页自动确认修复：等待输入就绪 + 方向键/回车分两次写入）
+
+- 修复：**原生终端自动确认信任页仍停在「Quick safety check」页 / 误判 No, exit**——v1.3.6 的 `_term_auto_trust_watcher` 在确认页出现后立刻把 `\x1b[B\r` 一次写入。真机 PTY 探针（Claude Code 2.1.337）发现两处时序问题，且后果不同：
+  1. **按键过早**（确认页出现 <0.3s 就发键）：高亮虽移到「Yes, I trust this folder」，回车却被判成「No, exit」，CLI 退出并报 `Claude Code didn't start because this folder isn't trusted`；
+  2. **同 chunk 下发方向键+回车**：只移动高亮，回车不生效，确认页一直等待（用户截图即此状态，由 v1.3.6 的 `b'\x1b[B\r'` 造成）。
+  现在 watcher 匹配到确认页后先 `AUTO_TRUST_READY_DELAY=0.6s` 等输入就绪，再写入 `\x1b[B`，等 `AUTO_TRUST_ARROW_GAP=0.4s` 后写入 `\r`。
+- 验证：真机 PTY 探针（watcher 同节奏首见确认页 ~0.26s）——修复前 7/7 误判 `didn't start`（另打包端到端 3/3 同样卡住），修复后 ≥3/3 进入主界面；**打包产物端到端**（v1.3.7 构建出的 `ccview-server` 隔离 HOME + 端口 65499 `POST /api/term/new` 指向未信任目录）3/3 自动越过确认页进入主界面（`bypasspermissionson`）。
+- 测试：`test_term_auto_trust_watcher_presses_yes_only_on_dialog` 断言两次写入 + 两个间隔（`AUTO_TRUST_READY_DELAY`、`AUTO_TRUST_ARROW_GAP`）；全量 13 个测试文件 275 项通过。
+
 ## v1.3.6（2026-12-23 · 原生终端默认信任：自动接续不再需要点「信任并继续」/ Yes Trust）
 
 - 变更（用户令 2026-12-23 晚）：**原生终端默认允许信任**——新增 `TERM_TRUST_DEFAULT = True` 与 `_term_auto_trust_allowed(cwd)`；`_auto_eval_window` 的 `workspace_untrusted` 门、`_replace_window_with_prompt` 的 term+auto 防御、`_term_spawn` 的 `auto_trust` 判定统一改为默认放行。未信任目录的原生终端窗口起 CLI 后由 `_term_auto_trust_watcher` 自动确认 CLI 的「Quick safety check … trust this folder」确认页（等价用户手动选 Yes；不写 CLI 持久信任配置）。新建 `/api/term/new`、resume、自动接续替换的原生终端都覆盖；`TERM_TRUST_DEFAULT=False` 可恢复按目录同意（`trust_consents.json` + 「信任并继续」）的旧行为。

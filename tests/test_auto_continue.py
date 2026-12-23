@@ -1741,8 +1741,12 @@ class TrustAndLifecycleTests(AutoTestBase):
         dialog = ('Quick safety check: Is this a project you created or one you trust?\n'
                   '\x1b[36m❯ No, exit\x1b[0m\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel\n').encode('utf-8')
         ts = TS(dialog)
-        server._term_auto_trust_watcher(ts, timeout=1.0)
-        self.assertEqual(ts.writes, [b'\x1b[B\r'])
+        sleeps = []
+        with mock.patch.object(server.time, 'sleep', lambda s: sleeps.append(s)):
+            server._term_auto_trust_watcher(ts, timeout=1.0)
+        # 2026-12-23 真机探针：先等确认页输入就绪（过早发键会被判成 No, exit），箭头与回车再分两次写入
+        self.assertEqual(ts.writes, [b'\x1b[B', b'\r'])
+        self.assertEqual(sleeps, [server.AUTO_TRUST_READY_DELAY, server.AUTO_TRUST_ARROW_GAP])
         ts2 = TS('Cultivating… 正在思考中\n'.encode('utf-8'))
         server._term_auto_trust_watcher(ts2, timeout=0.5)
         self.assertEqual(ts2.writes, [])

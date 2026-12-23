@@ -21,7 +21,7 @@ Claude Helm 跑在你自己电脑上（`http://127.0.0.1:8765`；macOS App 原�
 3. **定时任务 / 记忆 / Skills / MCP 全可视化**：一次性、每日、每周任务直接选时间自动生成 cron，到点发到指定窗口，可注入「自动任务推进守则」；MCP 推荐目录一键添加；记忆与 Skills 可浏览、可一键「精简优化」（确认后才改，写前全量快照）。
 4. **输入框：鼠标点哪改哪**：点任意字符定位光标、拖选/双击选词、粘贴图片随消息发送；Enter 发送、Shift+Enter 换行、↑/↓ 历史、Esc 撤回。
 
-当前版本：**v1.3.6**（原生终端默认信任：自动接续不再需要点「信任并继续」/ Yes Trust，见 [CHANGELOG.md](CHANGELOG.md)）。
+当前版本：**v1.3.7**（原生终端信任页自动确认修复：方向键与回车拆两次写入，见 [CHANGELOG.md](CHANGELOG.md)）。
 
 ## 界面截图
 
@@ -41,7 +41,7 @@ Claude Helm 跑在你自己电脑上（`http://127.0.0.1:8765`；macOS App 原�
 
 ## 下载安装（macOS Apple Silicon）
 
-1. 到 [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.3.6) 下载 `Claude-Helm-1.3.6-arm64.dmg`，打开把「Claude Helm.app」拖进 `Applications`。
+1. 到 [Releases](https://github.com/Li-start363/claude-helm/releases/tag/v1.3.7) 下载 `Claude-Helm-1.3.7-arm64.dmg`，打开把「Claude Helm.app」拖进 `Applications`。
 2. 首次打开若提示「无法验证开发者」，右键 App → 打开（或到 系统设置 → 隐私与安全性 允许）；ad-hoc 签名，未公证。
 3. 双击 App 即启动内置服务并打开原生窗口（已内置 Python；需本机已安装并登录 Claude Code CLI）。
 

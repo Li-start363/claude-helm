@@ -2158,6 +2158,13 @@ def _claude_dir_trusted(cwd):
 
 TRUST_CONSENT_LOCK = threading.Lock()
 
+# 自动确认信任页的按键时序（2026-12-23 真机 PTY 探针）：
+#  - 确认页刚出现的一瞬间（<0.3s）就发按键，CLI 会误判：高亮虽移到 Yes，回车后却报
+#    didn't start because this folder isn't trusted —— 先等输入就绪再发键；
+#  - 下移键与回车在同一 chunk 写入时只移动高亮、不确认 —— 拆两次写入并留重绘间隔。
+AUTO_TRUST_READY_DELAY = 0.6
+AUTO_TRUST_ARROW_GAP = 0.4
+
 
 def _trust_consent_path():
     return HOME / '.config' / 'claude-local-view' / 'trust_consents.json'
@@ -2246,8 +2253,14 @@ def _term_auto_trust_watcher(ts, timeout=120.0):
         low = _term_plain_tail(ts).lower()
         if 'quicksafetycheck' in low and 'trustthisfolder' in low:
             try:
-                # 确认页默认高亮第一个选项 “No, exit”：下移一项到 “Yes, I trust this folder” 再回车
-                ts.write(b'\x1b[B\r')
+                # 先等确认页输入就绪（过早发键会被判成选「No, exit」），再把箭头与回车分两次写入：
+                # 确认页默认高亮第一个选项 “No, exit”，下移一项到 “Yes, I trust this folder” 后回车。
+                time.sleep(AUTO_TRUST_READY_DELAY)
+                if getattr(ts, 'closed', False):
+                    return
+                if ts.write(b'\x1b[B'):
+                    time.sleep(AUTO_TRUST_ARROW_GAP)
+                    ts.write(b'\r')
             except Exception as e:
                 _log_err('term auto trust', e)
             return
