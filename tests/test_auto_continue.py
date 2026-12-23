@@ -457,12 +457,23 @@ class EvalTests(AutoTestBase):
 
 class ReplaceTests(AutoTestBase):
     def test_term_auto_untrusted_blocked_without_consent(self):
+        # TERM_TRUST_DEFAULT=False（旧行为）：未信任且未点「信任并继续」→ 挡住
         self.enable(80); self.enroll('s1', 100, term=True)
-        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False):
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False), \
+             mock.patch.object(server, 'TERM_TRUST_DEFAULT', False):
             res, proc, _, close_calls = self._run_replace(term=True, auto=True)
         self.assertFalse(res.get('ok'))
         self.assertEqual(res.get('code'), 'workspace_untrusted')
         self.assertEqual(close_calls, [])
+
+    def test_term_auto_default_trust_replaces_without_consent(self):
+        # 2026-12-23 用户令：TERM_TRUST_DEFAULT=True → 未信任目录默认放行（不需要点「信任并继续」）
+        self.enable(80); self.enroll('s1', 100, term=True)
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False):
+            res, proc, _, close_calls = self._run_replace(term=True, auto=True)
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(res.get('term'), True)
+        self.assertEqual(len(close_calls), 1)
 
     def test_term_auto_with_trust_consent_replaces(self):
         self.enable(80); self.enroll('s1', 100, term=True)
@@ -1620,15 +1631,28 @@ class TrustAndLifecycleTests(AutoTestBase):
         self.assertFalse(server._claude_dir_trusted(str(proj)))
 
     def test_eval_blocks_untrusted_term_window(self):
+        # TERM_TRUST_DEFAULT=False（旧行为）才拦；默认已允许
+        self.enable(80); self.enroll('s1', 100, term=True)
+        w = make_win('s1', 100, term=True, cwd=str(self.tdir))
+        cfg = server._auto_cfg_read()
+        act = self.transcript('s1')
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False), \
+             mock.patch.object(server, 'TERM_TRUST_DEFAULT', False):
+            ok, code, text = self.patched_eval(w, cfg['windows']['s1'], cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'workspace_untrusted')
+        self.assertIn('信任', text)
+
+    def test_eval_allows_untrusted_term_window_by_default(self):
+        # 2026-12-23 用户令：默认允许 — 未信任目录/未点「信任并继续」也放行
         self.enable(80); self.enroll('s1', 100, term=True)
         w = make_win('s1', 100, term=True, cwd=str(self.tdir))
         cfg = server._auto_cfg_read()
         act = self.transcript('s1')
         with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False):
             ok, code, text = self.patched_eval(w, cfg['windows']['s1'], cfg, act)
-        self.assertFalse(ok)
-        self.assertEqual(code, 'workspace_untrusted')
-        self.assertIn('信任', text)
+        self.assertTrue(ok, code)
+        self.assertEqual(code, 'ready')
 
     def test_eval_allows_trusted_term_window_past_trust_check(self):
         self.enable(80); self.enroll('s1', 100, term=True)
@@ -1683,7 +1707,8 @@ class TrustAndLifecycleTests(AutoTestBase):
         self.enable(80); self.enroll('s1', 100, term=True)
         w = make_win('s1', 100, term=True, cwd=str(self.tdir))
         cfg = server._auto_cfg_read(); act = self.transcript('s1')
-        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False):
+        with mock.patch.object(server, '_claude_dir_trusted', lambda cwd: False), \
+             mock.patch.object(server, 'TERM_TRUST_DEFAULT', False):
             ok, code, _ = self.patched_eval(w, cfg['windows']['s1'], cfg, act)
             self.assertFalse(ok); self.assertEqual(code, 'workspace_untrusted')
             self.assertTrue(server._auto_trust_consent_add(str(self.tdir), label='s1'))

@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.3.6（2026-12-23 · 原生终端默认信任：自动接续不再需要点「信任并继续」/ Yes Trust）
+
+- 变更（用户令 2026-12-23 晚）：**原生终端默认允许信任**——新增 `TERM_TRUST_DEFAULT = True` 与 `_term_auto_trust_allowed(cwd)`；`_auto_eval_window` 的 `workspace_untrusted` 门、`_replace_window_with_prompt` 的 term+auto 防御、`_term_spawn` 的 `auto_trust` 判定统一改为默认放行。未信任目录的原生终端窗口起 CLI 后由 `_term_auto_trust_watcher` 自动确认 CLI 的「Quick safety check … trust this folder」确认页（等价用户手动选 Yes；不写 CLI 持久信任配置）。新建 `/api/term/new`、resume、自动接续替换的原生终端都覆盖；`TERM_TRUST_DEFAULT=False` 可恢复按目录同意（`trust_consents.json` + 「信任并继续」）的旧行为。
+- 测试：`tests/test_auto_continue.py` 更新 3 项、新增 2 项（未信任目录默认放行 replace/eval；关闭默认时仍 blocked）；全量 13 文件 **275 项**通过。
+
 ## v1.3.5（2026-12-23 · UI 自测修复 + 定时任务状态 chip 及时清除）
 - 修复：**侧栏窗口项的「🪝 钩子」徽章点击无效**——`#win-list` 的单击处理 `stopPropagation()` 把点击吃掉（只弹窗口内联菜单），document 层的「跳机制页」处理器收不到；现侧栏/总览的钩子徽章都会跳到「机制」tab，且不再同时打开窗口。
 - 修复：**侧栏窗口双击打不开会话**——单击首次会把整张列表重渲染（菜单展开），第二次点击落在新 DOM 上，浏览器不再触发 `dblclick`；现第二次点击（`e.detail>=2`）直接打开该窗口并收起菜单。

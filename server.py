@@ -2189,6 +2189,16 @@ def _auto_trust_consented(cwd):
     return isinstance(d.get(real), (dict, bool)) and bool(d.get(real))
 
 
+# 2026-12-23 用户令：原生终端默认允许信任（自动接续/新建原生终端不再要求逐目录点「信任并继续」或 CLI 的 Yes Trust）。
+# 置 False 可恢复旧行为（按目录 consent 或 CLI 信任才放行）。
+TERM_TRUST_DEFAULT = True
+
+
+def _term_auto_trust_allowed(cwd):
+    """原生终端是否允许自动确认 CLI 的信任页：默认允许；可被 TERM_TRUST_DEFAULT=False 关闭。"""
+    return bool(TERM_TRUST_DEFAULT) or _claude_dir_trusted(cwd) or _auto_trust_consented(cwd)
+
+
 def _auto_trust_consent_add(cwd, label=''):
     try:
         real = os.path.realpath(os.path.expanduser(str(cwd or '')))
@@ -2245,7 +2255,7 @@ def _term_auto_trust_watcher(ts, timeout=120.0):
 
 
 def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, skip_perms=None, resume_sid=None,
-                auto_trust=False):
+                auto_trust=None):
     """在 PTY 里起真 claude（交互式）：新会话用 --session-id，接续用 --resume。"""
     if text is not None and not isinstance(text, str):
         return {'ok': False, 'error': '任务文本类型不合法'}
@@ -2262,6 +2272,9 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
     cwd = str(cwd) if cwd else str(HOME)
     if not os.path.isdir(cwd):
         cwd = str(HOME)
+    if auto_trust is None:
+        # 2026-12-23 用户令：默认允许 — 未信任目录的原生终端自动确认 CLI 的 Quick safety check 页
+        auto_trust = (not _claude_dir_trusted(cwd)) and _term_auto_trust_allowed(cwd)
     pre = _spawn_preflight(cwd, via_router)
     if pre:
         return {'ok': False, 'error': pre}
@@ -2339,8 +2352,8 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
         TERMS[sid] = ts
     threading.Thread(target=_term_reader, args=(ts,), daemon=True).start()
     if auto_trust:
-        # 仅当用户已在 Helm 内点过「信任并继续」的目录才会置 auto_trust：自动确认 CLI 的
-        # 「Quick safety check … trust this folder」确认页（等价用户手动确认；不写持久信任配置）。
+        # 自动确认 CLI 的「Quick safety check … trust this folder」确认页（等价用户手动确认；不写持久信任配置）。
+        # 默认允许（TERM_TRUST_DEFAULT=True）；关闭后仅用户点过「信任并继续」的目录才置 auto_trust。
         threading.Thread(target=_term_auto_trust_watcher, args=(ts,), daemon=True,
                          name='helm-term-auto-trust').start()
     return {'ok': True, 'sessionId': sid, 'pid': proc.pid, 'cwd': cwd, 'term': True}
@@ -8904,9 +8917,9 @@ def _auto_eval_window(w, rec, cfg, now, live_by_sid):
     act_ts = w.get('activity_ts')
     if act_ts is not None and (now - float(act_ts)) < AUTO_QUIET_SECONDS:
         return False, 'quiet', '回合刚结束，等待状态稳定'
-    if w.get('term') and not _claude_dir_trusted(w.get('cwd')) and not _auto_trust_consented(w.get('cwd')):
-        # 未信任目录：新的原生终端窗口会停在 CLI「Quick safety check」确认页等按键（无人值守会一直卡住），
-        # 不自动代按（信任授权由用户在 Helm 内点「信任并继续」= /api/auto_continue/trust，或手动信任）。
+    if w.get('term') and not _term_auto_trust_allowed(w.get('cwd')):
+        # TERM_TRUST_DEFAULT=True（2026-12-23 用户令）时默认放行并在新窗口自动确认 CLI 信任页；
+        # 关闭默认信任后，未信任目录停在此处等用户点「信任并继续」（/api/auto_continue/trust）。
         return False, 'workspace_untrusted', ('原生终端目录未在 Claude CLI 中信任（新窗口会停在「Quick safety check」确认页，'
                                               '无人按键无法继续）；可点「信任并继续」，或先在该目录手动信任，或改用视图窗口')
     return True, 'ready', '达到阈值，准备自动接续'
@@ -9546,9 +9559,8 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
     pre = _spawn_preflight(cwd, via)
     if pre:
         return {'ok': False, 'code': 'preflight_failed', 'error': pre, 'stage': 'preflight'}
-    if term and auto and not _claude_dir_trusted(cwd) and not _auto_trust_consented(cwd):
-        # 防御：未信任（且用户未点「信任并继续」）目录的原生终端新窗口会停在 CLI 信任确认页（无人按键），
-        # 不得白起窗口后卡死到超时
+    if term and auto and not _term_auto_trust_allowed(cwd):
+        # 防御（仅 TERM_TRUST_DEFAULT=False 时生效）：未信任目录的原生终端新窗口会停在 CLI 信任确认页
         return {'ok': False, 'code': 'workspace_untrusted',
                 'error': '原生终端目录未在 Claude CLI 中信任（新窗口会停在信任确认页），已取消自动替换；旧窗口保留'}
     spawn_started = time.time()
@@ -9558,7 +9570,7 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
             spawn_prompt = '接续任务：\n' + spawn_prompt
         res = _term_spawn(text=spawn_prompt, cwd=cwd, model=model, name=name,
                           via_router=via, skip_perms=skip,
-                          auto_trust=(not _claude_dir_trusted(cwd) and _auto_trust_consented(cwd)))
+                          auto_trust=(not _claude_dir_trusted(cwd) and _term_auto_trust_allowed(cwd)))
         if not res.get('ok'):
             return res
     else:
