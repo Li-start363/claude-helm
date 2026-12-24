@@ -660,7 +660,7 @@
     slot_transfer_failed: '窗口已替换但槽位继承失败，已暂停待确认（可点重试）',
     no_new_turn: '窗口尚未完成登记后的新回合', no_context: '暂无有效上下文用量',
     chain_paused: '接续后无新用户输入且无工作进展，已暂停接续链（防循环）；在该窗口输入一句可恢复',
-    rate_limited: '30 分钟内已自动接续 2 次，已暂停', failed: '连续失败已暂停（可重试）',
+    rate_limited: '已达频率保护上限，暂不自动接续', failed: '连续失败已暂停（可重试）',
     backoff: '失败后退避中', routed: '经双层路由的窗口不自动接续', ambiguous: '同会话多窗口，无法确定目标',
     external: '外部 CLI 窗口不参与', background: '后台任务不参与', interrupted: '上次接续中断，已暂停待确认',
     delivery_unknown: '接续提示词交付不确定，已暂停', close_conflict: '旧窗口关闭冲突，已暂停', conflict: '接续冲突，已暂停',
@@ -693,7 +693,7 @@
         <input type="range" id="auto-thr" min="60" max="90" step="1" value="80">
         <div class="auto-ticks"><span>60%</span><span>70%</span><span>80%</span><span>90%</span></div>
         <label class="auto-remind" title="仅原生终端窗口：上下文达到阈值但回合未结束时注入停等提醒（完成当前步→写状态→停等）。同周期内两次尝试至少间隔10分钟；用量明显回落后自动重新启用；改动阈值立即按新档提醒。暂停/定时任务/等待你操作/输入有草稿的窗口不注入。"><input type="checkbox" id="auto-remind" checked>阈值提醒<span class="auto-remind-sub">达标先提醒窗口停等，再由自动接续接管</span></label>
-        <div class="auto-rate"><label for="auto-rate">频率保护</label><input type="number" id="auto-rate" min="1" max="12" step="1" value="4"><span>次 / 30分钟（1–12；长任务多轮接续可调高）</span></div>
+        <div class="auto-rate"><label for="auto-rate">频率保护</label><span class="help-q" tabindex="0" role="img" aria-label="频率保护说明">?<span class="help-tip">同一窗口最近 30 分钟内的自动接续次数上限，默认 4 次，可设 1–12 次。达到上限后，该窗口暂不再自动接续，阈值提醒也暂不注入，窗口本身照常使用。次数按最近 30 分钟滚动统计，最早一次接续满 30 分钟后自动恢复接续；把上限调高可立即恢复。阈值提醒与自动接续共用这一限频。</span></span><input type="number" id="auto-rate" min="1" max="12" step="1" value="4"><span>次 / 30分钟（1–12；长任务多轮接续可调高）</span></div>
         <div class="auto-hint" id="auto-hint"></div>
       </div>
       <div class="auto-msg hidden" id="auto-msg"></div>
