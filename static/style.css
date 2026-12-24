@@ -1710,6 +1710,12 @@ body[data-theme="paper"] {
 #auto-thr { width: 100%; accent-color: var(--accent); cursor: pointer; height: 22px; }
 #auto-thr:disabled { cursor: default; opacity: .7; }
 .auto-ticks { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--muted); font-family: var(--mono); margin-top: 2px; }
+.auto-remind { display: flex; align-items: center; gap: 8px; margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 12.5px; cursor: pointer; user-select: none; }
+.auto-remind input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; flex: none; }
+.auto-remind-sub { color: var(--muted); font-size: 11px; }
+.auto-rate { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12.5px; }
+.auto-rate input { width: 64px; padding: 3px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font-family: var(--mono); }
+.auto-rate span { color: var(--muted); font-size: 11px; }
 .auto-hint { margin-top: 8px; font-size: 12px; color: var(--muted); line-height: 1.6; }
 .auto-msg { margin: 10px 0; padding: 8px 12px; border-radius: 8px; background: var(--accent-soft); color: var(--text); font-size: 12px; }
 .auto-msg.err { background: rgba(192,57,43,.09); color: var(--err); border: 1px solid rgba(192,57,43,.25); }

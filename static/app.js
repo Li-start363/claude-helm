@@ -659,13 +659,13 @@
     workspace_untrusted: '原生终端目录未在 Claude CLI 中信任（新窗口会停在信任确认页）；可点「信任并继续」，或先在该目录手动信任，或改用视图窗口',
     slot_transfer_failed: '窗口已替换但槽位继承失败，已暂停待确认（可点重试）',
     no_new_turn: '窗口尚未完成登记后的新回合', no_context: '暂无有效上下文用量',
-    chain_paused: '自动接续后的首轮仍超阈值 / 尚无新的真实用户输入，已暂停接续链',
+    chain_paused: '接续后无新用户输入且无工作进展，已暂停接续链（防循环）；在该窗口输入一句可恢复',
     rate_limited: '30 分钟内已自动接续 2 次，已暂停', failed: '连续失败已暂停（可重试）',
     backoff: '失败后退避中', routed: '经双层路由的窗口不自动接续', ambiguous: '同会话多窗口，无法确定目标',
     external: '外部 CLI 窗口不参与', background: '后台任务不参与', interrupted: '上次接续中断，已暂停待确认',
     delivery_unknown: '接续提示词交付不确定，已暂停', close_conflict: '旧窗口关闭冲突，已暂停', conflict: '接续冲突，已暂停',
   };
-  const AUTO_STATUS_LABEL = { ok: '已接续', failed: '失败', conflict: '冲突 / 暂停', interrupted: '中断', enrolled: '已纳入' };
+  const AUTO_STATUS_LABEL = { ok: '已接续', failed: '失败', conflict: '冲突 / 暂停', interrupted: '中断', enrolled: '已纳入', reminded: '已提醒', remind_skipped: '提醒跳过', remind_failed: '提醒失败', remind_uncertain: '交付不确定', remind_conflict: '结果冲突' };
   const AUTO_PHASE_LABEL = { generating: '正在生成接续提示词…', replacing: '正在替换窗口…' };
 
   function _autoShowMsg(msg, isErr) {
@@ -682,7 +682,7 @@
       <div class="auto-head">
         <div>
           <h2>自动接续 <span class="auto-badge hidden" id="auto-badge">已开启</span></h2>
-          <p class="auto-desc">开启后，只对<b>之后新建的 Helm 窗口</b>（视图托管 / 原生终端）生效：上下文用量达到阈值、且当前回合安全结束后，自动生成接续提示词并在<b>原窗口位置替换接续</b>（保持原窗口形态）。外部 CLI 窗口、后台任务、开启前已存在的窗口、正在执行定时任务或等待你操作的窗口不参与。</p>
+          <p class="auto-desc">开启后，只对<b>之后新建的 Helm 窗口</b>（视图托管 / 原生终端）生效：上下文用量达到阈值、且当前回合安全结束后，自动生成接续提示词并在<b>原窗口位置替换接续</b>（保持原窗口形态）。勾选<b>阈值提醒</b>（默认勾选，仅原生终端窗口生效）时，回合尚未结束的窗口达到阈值会先收到停等提醒，完成当前步并停等后由自动接续接管；正在执行定时任务、等待你操作、已暂停的窗口不会收到提醒。外部 CLI 窗口、后台任务、开启前已存在的窗口、正在执行定时任务或等待你操作的窗口不参与。</p>
         </div>
         <label class="auto-switch" title="总开关：开启后仅对之后新建的窗口生效">
           <input type="checkbox" id="auto-toggle"><span class="auto-switch-ui"></span><span id="auto-toggle-txt">关闭</span>
@@ -692,6 +692,8 @@
         <div class="auto-slider-top"><span>接续阈值</span><b id="auto-thr-val">--%</b></div>
         <input type="range" id="auto-thr" min="60" max="90" step="1" value="80">
         <div class="auto-ticks"><span>60%</span><span>70%</span><span>80%</span><span>90%</span></div>
+        <label class="auto-remind" title="仅原生终端窗口：上下文达到阈值但回合未结束时注入停等提醒（完成当前步→写状态→停等）。同周期内两次尝试至少间隔10分钟；用量明显回落后自动重新启用；改动阈值立即按新档提醒。暂停/定时任务/等待你操作/输入有草稿的窗口不注入。"><input type="checkbox" id="auto-remind" checked>阈值提醒<span class="auto-remind-sub">达标先提醒窗口停等，再由自动接续接管</span></label>
+        <div class="auto-rate"><label for="auto-rate">频率保护</label><input type="number" id="auto-rate" min="1" max="12" step="1" value="4"><span>次 / 30分钟（1–12；长任务多轮接续可调高）</span></div>
         <div class="auto-hint" id="auto-hint"></div>
       </div>
       <div class="auto-msg hidden" id="auto-msg"></div>
@@ -716,6 +718,10 @@
         saveAutoConfig({ threshold: v });
       });
     }
+    const rm = el.querySelector('#auto-remind');
+    if (rm) rm.addEventListener('change', () => { saveAutoConfig({ remind_enabled: !!rm.checked }); });
+    const rate = el.querySelector('#auto-rate');
+    if (rate) rate.addEventListener('change', () => { saveAutoConfig({ rate_limit: parseInt(rate.value, 10) || 4 }); });
     const winsEl = el.querySelector('#auto-wins');
     if (winsEl) winsEl.addEventListener('click', async (e) => {
       const tb = e.target.closest('[data-auto-trust]');
@@ -767,7 +773,19 @@
         if (!state.autoFollow) state.autoFollow = { sid: ev.new_sid, old_sid: ev.old_sid, old_pid: ev.old_pid, tries: 0 };
       }
       if (state.tab === 'auto') {
-        try { const dt = ev.ts ? new Date(ev.ts * 1000).toLocaleTimeString() : ''; flash(`自动接续：${ev.status === 'ok' ? '已替换' : (ev.status === 'conflict' ? '冲突已暂停' : '失败')} ${ev.label || ''} ${dt}`); } catch (e) {}
+        try {
+          const dt = ev.ts ? new Date(ev.ts * 1000).toLocaleTimeString() : '';
+          const stTxt = ev.status === 'ok' ? '已替换'
+            : ev.status === 'conflict' ? '冲突已暂停'
+            : ev.status === 'reminded' ? '已发送阈值提醒'
+            : ev.status === 'remind_skipped' ? '阈值提醒已跳过'
+            : ev.status === 'remind_uncertain' ? '提醒交付不确定'
+            : ev.status === 'remind_conflict' ? '提醒结果冲突'
+            : ev.status === 'remind_failed' ? '提醒发送失败'
+            : ev.status === 'enrolled' ? '已纳入'
+            : '失败';
+          flash(`自动接续：${stTxt} ${ev.label || ''} ${dt}`);
+        } catch (e) {}
       }
     }
   }
@@ -837,11 +855,15 @@
     const rng = document.getElementById('auto-thr');
     if (rng && !state.autoDragging && document.activeElement !== rng) { rng.disabled = !!state.autoSaving; rng.value = String(cfg.threshold); }
     else if (rng) rng.disabled = !!state.autoSaving;
+    const rm = document.getElementById('auto-remind');
+    if (rm) { rm.disabled = !!state.autoSaving; if (!state.autoSaving) rm.checked = cfg.remind_enabled !== false; }
+    const rate = document.getElementById('auto-rate');
+    if (rate && !state.autoSaving) rate.value = String(cfg.rate_limit != null ? cfg.rate_limit : 4);
     const lab = document.getElementById('auto-thr-val'); if (lab) lab.textContent = thr + '%';
     const hint = document.getElementById('auto-hint');
     if (hint) hint.textContent = cfg.enabled
-      ? `开启中（批次 ${String(cfg.epoch || '').slice(0, 6)}）：新建窗口与原生终端接续窗口自动登记；上下文 ≥ ${cfg.threshold}% 且回合安全结束后自动接续；旧窗口可点行内「纳入自动接续」，阈值可随时拖动。`
-      : `未开启：打开开关后再新建窗口；阈值（当前 ${cfg.threshold}%）可先拖好。开启前已存在的窗口不会追溯纳入。`;
+      ? `开启中（批次 ${String(cfg.epoch || '').slice(0, 6)}）：新建窗口与原生终端接续窗口自动登记；上下文 ≥ ${cfg.threshold}% 且回合安全结束后自动接续${cfg.remind_enabled !== false ? '；阈值提醒已开——回合未结束的原生终端窗口达标时会先收到停等提醒' : '；阈值提醒已关闭'}；旧窗口可点行内「纳入自动接续」，阈值可随时拖动。`
+      : `未开启：打开开关后再新建窗口；阈值（当前 ${cfg.threshold}%）与阈值提醒（默认勾选）可先设好。开启前已存在的窗口不会追溯纳入。`;
     const rows = Array.isArray(d.windows) ? d.windows : [];
     const watchN = rows.filter((r) => r.enrolled).length;
     const readyN = rows.filter((r) => r.eligible || r.phase === 'generating' || r.phase === 'replacing').length;

@@ -10,10 +10,12 @@ import base64
 import errno
 import hashlib
 import json
+import math
 import os
 import platform
 import plistlib
 import re
+import select
 import struct
 import sys
 import tempfile
@@ -8051,8 +8053,14 @@ AUTO_SPAWN_GRACE_SECONDS = 300.0   # 新建受管窗口从登记到写出 sessio
 AUTO_MAX_FAILS = 3                 # 连续失败上限（之后需手动重试 / 重开开关）
 AUTO_MAX_EVENTS = 50
 AUTO_RATE_WINDOW = 1800.0          # 同一 slot 自动接续频率保护窗口（秒）
-AUTO_RATE_MAX = 2                  # 窗口内最多自动接续次数
-AUTO_RECENT_KEEP = 10
+AUTO_RATE_MAX = 2                  # （旧默认，保留兼容）窗口内最多自动接续次数
+AUTO_RATE_DEFAULT_LIMIT = 4       # 频率保护默认值：每30分钟最多接续次数（用户2026-12-24拍板A：放宽并可调）
+AUTO_RATE_LIMIT_MIN = 1
+AUTO_RATE_LIMIT_MAX = 12
+AUTO_RECENT_KEEP = 12               # 保留的接续历史条数：必须 ≥ AUTO_RATE_LIMIT_MAX（GPT复核P0-1整改，原10与上限12冲突）
+AUTO_REMIND_MIN_DROP = 15          # 阈值提醒重臂：用量回落到阈值减这么多（百分点）以下才允许再次提醒（含恰好15点）
+AUTO_REMIND_COOLDOWN_SECONDS = 600.0  # 同一窗口同档两次尝试的最小间隔（改档/重臂=新周期不受限）
+AUTO_REMIND_SEND_TIMEOUT = 5.0     # 单次终端写入的等待上限（秒）；超时按交付不确定处理，禁止自动重发
 AUTO_PROCESS_START = time.time()
 AUTO_REPLACE_LOCK = threading.Lock()   # 手动/自动接续替换串行化
 
@@ -8443,7 +8451,23 @@ def _sched_follow_window(sid, pid_s=''):
 
 def _auto_default_cfg():
     return {'version': AUTO_VERSION, 'enabled': False, 'threshold': AUTO_DEFAULT_THRESHOLD,
+            'remind_enabled': True, 'rate_limit': AUTO_RATE_DEFAULT_LIMIT,
             'epoch': '', 'enabled_at': 0.0, 'revision': 0, 'windows': {}, 'events': []}
+
+
+def _auto_opt_float(v):
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else None
+    except Exception:
+        return None
+
+
+def _auto_opt_int(v):
+    try:
+        return int(v) if v is not None else None
+    except Exception:
+        return None
 
 
 def _auto_norm_cfg(d):
@@ -8451,6 +8475,12 @@ def _auto_norm_cfg(d):
     if not isinstance(d, dict) or d.get('version') != AUTO_VERSION:
         return out
     out['enabled'] = (d.get('enabled') is True)
+    out['remind_enabled'] = (d.get('remind_enabled') is not False)   # 缺省=勾选（默认开启阈值提醒）
+    _rl = d.get('rate_limit')
+    if isinstance(_rl, bool) or not isinstance(_rl, int):
+        out['rate_limit'] = AUTO_RATE_DEFAULT_LIMIT
+    else:
+        out['rate_limit'] = _rl if AUTO_RATE_LIMIT_MIN <= _rl <= AUTO_RATE_LIMIT_MAX else AUTO_RATE_DEFAULT_LIMIT
     try:
         t = int(d.get('threshold'))
         out['threshold'] = t if AUTO_MIN_THRESHOLD <= t <= AUTO_MAX_THRESHOLD else AUTO_DEFAULT_THRESHOLD
@@ -8510,6 +8540,11 @@ def _auto_norm_cfg(d):
                 'recent_continues': recent[-AUTO_RECENT_KEEP:],
                 'paused_reason': str(rec.get('paused_reason') or '')[:32],
                 'in_flight': infl,
+                'reminded_at_pct': _auto_opt_float(rec.get('reminded_at_pct')),
+                'reminded_threshold': _auto_opt_int(rec.get('reminded_threshold')),
+                'reminded_ts': _auto_opt_float(rec.get('reminded_ts')) or 0.0,
+                'remind_phase': str(rec.get('remind_phase') or '')[:16],
+                'remind_txid': str(rec.get('remind_txid') or '')[:16],
             }
     out['windows'] = wins
     evs = d.get('events')
@@ -8897,18 +8932,24 @@ def _auto_eval_window(w, rec, cfg, now, live_by_sid):
     if int(rec.get('generation') or 0) >= 1:
         user_ts = _epoch_any(act.get('last_user_ts'))
         init_user_ts = float(rec.get('initial_user_ts') or 0.0)
-        if not user_ts or user_ts <= init_user_ts:
-            return False, 'chain_paused', '自动接续后的首轮仍超阈值 / 尚无新的真实用户输入，暂停接续链'
-    recent = []
-    for t in (rec.get('recent_continues') or []):
-        try:
-            tt = float(t)
-        except Exception:
-            continue
-        if now - tt < AUTO_RATE_WINDOW:
-            recent.append(tt)
-    if len(recent) >= AUTO_RATE_MAX:
-        return False, 'rate_limited', '%d 分钟内已自动接续 %d 次，暂停（可手动重试）' % (int(AUTO_RATE_WINDOW / 60), AUTO_RATE_MAX)
+        has_real_user = bool(user_ts and user_ts > init_user_ts)
+        if not has_real_user:
+            # 方案A（2026-12-24 用户拍板）：无新真实用户输入时不再一刀切暂停——
+            # 若最近一次接续之后出现了新的助手回合（真实工作进展），允许继续接续，支撑无人值守长任务多轮；
+            # 只有「接续后毫无工作进展且仍超阈值」才判循环风险、暂停接续链。跑飞仍由频率上限兜底。
+            last_asst = _epoch_any(act.get('last_assistant_ts'))
+            last_cont = 0.0
+            for t in (rec.get('recent_continues') or []):
+                try:
+                    last_cont = max(last_cont, float(t))
+                except Exception:
+                    continue
+            progressed = bool(last_asst and last_cont and last_asst > last_cont)
+            if not progressed:
+                return False, 'chain_paused', '自动接续后既无新真实用户输入、接续后也无工作进展，暂停接续链（防循环；在该窗口输入一句可恢复）'
+    limited, rcount, rlimit = _auto_rate_limited(rec, cfg, now)
+    if limited:
+        return False, 'rate_limited', '%d 分钟内已自动接续 %d 次（上限 %d，可调），暂停（可手动重试或调高频率上限）' % (int(AUTO_RATE_WINDOW / 60), rcount, rlimit)
     used = w.get('context_used')
     limit = w.get('context_limit')
     thr = int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD)
@@ -9763,11 +9804,412 @@ def _auto_worker(snapshot):
                 AUTO_CONTINUE_RUNTIME['active_key'] = ''
 
 
+def _auto_remind_text(pct, threshold):
+    return ('⏸【阈值提醒·自动接续】本窗口上下文已用约 %.0f%%，达到预设的 %d%% 接续阈值。'
+            '请执行停等：①只完成当前这一个原子步骤，不要开新的多步工作；'
+            '②把任务状态（目标·已完成·下一步·阻塞）写入本任务状态文件与接续包；'
+            '③然后结束本轮回复并停等，等待自动接续接管。' % (pct, threshold))
+
+
+def _auto_remind_safety_block(w, rec, cfg, now, live_by_sid, act):
+    """提醒注入的安全准入（2026-12-24 GPT 发版评审两轮 P0 整改）：与 _auto_eval_window 同源的排除条件中，
+    对「回合未结束的忙窗」同样适用、但 eval 因忙态早退而走不到的部分，在此逐一显式检查。
+    act=调用方在锁外预取的转录活动数据（None 表示读取失败）。
+    返回 (block_code, block_text)；('','') 表示通过。暂停/定时任务/路由/等待操作/shell/
+    未提交输入或草稿/待发队列/同会话多窗/API 错误/非本批次/进程不一致/未知状态 → 一律不注入。"""
+    if not cfg.get('enabled') or not cfg.get('epoch'):
+        return 'disabled', '自动接续未开启'
+    if not isinstance(rec, dict):
+        return 'not_enrolled', '未登记'
+    if str(rec.get('epoch') or '') != str(cfg.get('epoch') or ''):
+        return 'not_enrolled', '不属于本次开启批次'
+    if str(rec.get('pid')) != str(w.get('pid')):
+        return 'pid_mismatch', '登记的窗口进程与当前不一致'
+    paused = str(rec.get('paused_reason') or '')
+    if paused:
+        return paused, '已暂停自动接续（%s），不注入提醒' % paused
+    if w.get('via_router'):
+        return 'routed', '经双层路由的窗口不注入提醒'
+    if w.get('state') == 'scheduled' or _sched_gate_sched_owner(w.get('sessionId')):
+        return 'scheduled', '正在执行或投递定时任务，不注入提醒'
+    if w.get('api_error'):
+        return 'api_error', 'API 错误状态，不注入提醒'
+    if w.get('waitingFor'):
+        return 'needs_user', '正在等待你操作（%s），不注入提醒' % w.get('waitingFor')
+    if w.get('shell_flag'):
+        return 'shell', '窗口处于 shell 状态，不注入提醒'
+    # 正向确认忙态（GPT 复审 P0）：状态字段缺失/为空/未知组合一律不注入，而非仅排除 idle+waiting
+    raw = str(w.get('raw_status') if w.get('raw_status') is not None else '').lower()
+    stt = str(w.get('state') if w.get('state') is not None else '').lower()
+    if not raw or raw == 'idle' or not stt or stt == 'waiting':
+        return 'not_busy', '窗口状态不是可确认的忙态（raw=%s state=%s），不注入提醒' % (raw or '缺失', stt or '缺失')
+    sid = str(w.get('sessionId') or '')
+    if len(live_by_sid.get(sid) or []) > 1:
+        return 'ambiguous', '同一会话有多个运行窗口，不注入提醒'
+    # 自动接续处于限频保护 → 停等后无接续接管，不注入提醒（与接续判决共用统一限频函数，GPT复核P0-2整改）
+    limited, rcount, rlimit = _auto_rate_limited(rec, cfg, now)
+    if limited:
+        return 'rate_limited', '自动接续处于频率保护中（%d 分钟内已接续 %d 次，上限 %d），不注入提醒' % (int(AUTO_RATE_WINDOW / 60), rcount, rlimit)
+    br, bt = _auto_input_block_reason(w, now)
+    if br:
+        return br, bt
+    if not isinstance(act, dict):
+        return 'no_activity', '会话活动信息不可用，不注入提醒'
+    if act.get('pending_user'):
+        return 'needs_user', '正在等待你操作，不注入提醒'
+    return '', ''
+
+
+def _auto_rate_limited(rec, cfg, now):
+    """统一限频判决（GPT复核P0-2整改）：接续判决与提醒准入共用同一配置值、同一时间窗口、同一计数。
+    返回 (limited, count, limit)。旧常量 AUTO_RATE_MAX 不再参与运行时判决。"""
+    recent = []
+    for t in (rec.get('recent_continues') or []):
+        try:
+            tt = float(t)
+        except Exception:
+            continue
+        if now - tt < AUTO_RATE_WINDOW:
+            recent.append(tt)
+    limit = int(cfg.get('rate_limit') or AUTO_RATE_DEFAULT_LIMIT)
+    return len(recent) >= limit, len(recent), limit
+
+
+def _auto_window_pct_exact(w):
+    """统一用量口径（GPT 复审 N3 整改）：优先原始 token 精确计算；缺失/非法返回 None。
+    发送判据与重臂判据共用本函数，杜绝显示值与原始值双来源导致的误清档/重复发送。"""
+    try:
+        used_i = int(w.get('context_used'))
+        limit_i = int(w.get('context_limit'))
+    except Exception:
+        return None
+    if used_i <= 0 or limit_i <= 0:
+        return None
+    return used_i, limit_i, used_i * 100.0 / limit_i
+
+
+def _auto_remind_rearm_locked(cfg, wins, now):
+    """状态维护：用量回落到阈值-15 以下（含恰好 15 点）则清档重臂。与 remind_enabled 无关——
+    提醒关闭期间发生的回落也必须重臂；判据与发送同源（原始 token 精确值）。
+    清档前若发现遗留 sending（进程崩溃残留），先记交付不确定事件再清，保证审计留痕。返回是否有变更。"""
+    changed = False
+    thr = int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD)
+    for sid, rec in list((cfg.get('windows') or {}).items()):
+        if not isinstance(rec, dict):
+            continue
+        if (rec.get('reminded_at_pct') is None and not rec.get('reminded_threshold')
+                and not rec.get('reminded_ts') and not rec.get('remind_phase')):
+            continue
+        matches = [w for w in wins if w.get('kind') == 'interactive' and w.get('sessionId') == sid
+                   and str(w.get('pid')) == str(rec.get('pid'))]
+        if not matches:
+            continue
+        ex = _auto_window_pct_exact(matches[0])
+        if ex is None:
+            continue
+        used_i, limit_i, pct_f = ex
+        if pct_f <= float(thr - AUTO_REMIND_MIN_DROP):
+            if str(rec.get('remind_phase') or '') == 'sending':
+                _auto_add_event_locked(cfg, 'remind_uncertain',
+                                       '上次提醒交付不确定（进程中断），按已送达处理',
+                                       old_sid=sid, old_pid=rec.get('pid'), pct=round(pct_f, 1), threshold=thr,
+                                       slot_id=rec.get('slot_id'), generation=rec.get('generation'), phase='remind')
+            rec['reminded_at_pct'] = None
+            rec['reminded_threshold'] = None
+            rec['reminded_ts'] = 0.0
+            rec['remind_phase'] = ''
+            changed = True
+    return changed
+
+
+def _auto_remind_candidates(cfg, wins, now):
+    """锁外纯内存：筛出可能需要提醒的窗口 sid 列表（不落任何状态、不做任何文件 I/O）。"""
+    out = []
+    thr = int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD)
+    for sid, rec in list((cfg.get('windows') or {}).items()):
+        if not isinstance(rec, dict) or rec.get('in_flight'):
+            continue
+        matches = [w for w in wins if w.get('kind') == 'interactive' and w.get('sessionId') == sid
+                   and str(w.get('pid')) == str(rec.get('pid')) and w.get('managed')]
+        if not matches:
+            continue
+        w = matches[0]
+        if w.get('raw_status') == 'idle' and w.get('state') == 'waiting':
+            continue    # 已安全停等的达标窗口由既有接续路径处理，不注入提醒
+        # 改档=新周期（GPT 复审 P1）：必须先于「未到阈值跳过」判定——80→90 时用量低于新档，
+        # 仍需进入处理以清旧档状态，否则 90→80 往返时旧标记残留、违反「改档立即按新档提醒」承诺
+        if rec.get('reminded_threshold') is not None and int(rec.get('reminded_threshold')) != thr:
+            out.append(sid)
+            continue
+        ex = _auto_window_pct_exact(w)
+        if ex is None:
+            continue    # 原始计数不可用：无法证明达阈值，绝不发送（用户硬约束）
+        used_i, limit_i, pct_f = ex
+        if used_i * 100 < thr * limit_i:
+            continue    # 严格比较：未到设定阈值绝不发送
+        phase = str(rec.get('remind_phase') or '')
+        same_tier = (rec.get('reminded_threshold') == thr)
+        if same_tier and rec.get('reminded_at_pct') is not None:
+            continue    # 本档已提醒（或按已送达处理）
+        if same_tier and rec.get('reminded_at_pct') is None and phase != 'sending':
+            last_at = float(rec.get('reminded_ts') or 0.0)
+            if last_at and (now - last_at) < AUTO_REMIND_COOLDOWN_SECONDS:
+                continue    # 同档失败/重试冷却中
+        out.append(sid)
+    return out
+
+
+def _auto_remind_deliver(job):
+    """锁外执行：对已验证的原生终端对象做**有界写入**（GPT v3 P0-3 / 独立评审 #1 整改）：
+    不使用可能遗弃写锁的后台线程——限时获取该终端 write_lock（拿不到=他人持有/悬挂→零提交、可重试）；
+    持有锁期间用 select 等待可写（限时）后直接 os.write，随后释放锁。
+    全程有界、不留残留写线程、不遗弃 write_lock；只有可证明零提交的失败才允许重试，
+    部分写入/异常一律按交付不确定处理（禁止自动重发，宁可漏发）。"""
+    try:
+        minfo = _managed_lookup(job['sid'])
+    except Exception:
+        minfo = None
+    if not isinstance(minfo, dict) or not minfo.get('term') or str(minfo.get('pid')) != str(job['pid']):
+        return {'ok': False, 'zero_submit': True, 'error': '窗口身份已变化或不再是原生终端，已取消注入'}
+    ts = minfo.get('term_obj')
+    if ts is None or getattr(ts, 'closed', True):
+        return {'ok': False, 'zero_submit': True, 'error': '终端窗口已退出，已取消注入'}
+    data = (job['text'] + '\r').encode('utf-8')
+    lock = getattr(ts, 'write_lock', None)
+    if lock is None or getattr(ts, 'master_fd', None) is None:
+        return {'ok': False, 'uncertain': True, 'error': '终端无写锁或主 fd 信息，按交付不确定处理'}
+    try:
+        acquired = lock.acquire(timeout=AUTO_REMIND_SEND_TIMEOUT)
+    except TypeError:
+        try:
+            acquired = lock.acquire()
+        except Exception:
+            acquired = False
+    except Exception:
+        acquired = False
+    if not acquired:
+        return {'ok': False, 'zero_submit': True,
+                'error': '终端写锁在 %.0f 秒内不可用，未写入任何字节，可重试' % AUTO_REMIND_SEND_TIMEOUT}
+    try:
+        if getattr(ts, 'closed', True):
+            return {'ok': False, 'zero_submit': True, 'error': '终端窗口已退出，已取消注入'}
+        fd = ts.master_fd
+        try:
+            sel_r, sel_w, _ = select.select([], [fd], [], AUTO_REMIND_SEND_TIMEOUT)
+        except Exception as e:
+            return {'ok': False, 'uncertain': True, 'error': '终端可写性检测异常（%s），按交付不确定处理' % e}
+        if not sel_w:
+            return {'ok': False, 'zero_submit': True,
+                    'error': '终端缓冲在 %.0f 秒内不可写，未写入任何字节，可重试' % AUTO_REMIND_SEND_TIMEOUT}
+        try:
+            n = os.write(fd, data)
+        except Exception as e:
+            return {'ok': False, 'uncertain': True, 'error': '终端写入异常（%s），按交付不确定处理' % e}
+        if n is None or n <= 0:
+            return {'ok': False, 'uncertain': True, 'error': '终端写入 0 字节，按交付不确定处理'}
+        if n < len(data):
+            return {'ok': False, 'uncertain': True,
+                    'error': '终端短写（%d/%d，可能已提交部分字节），按交付不确定处理' % (n, len(data))}
+        try:
+            ts.last_input_at = time.time()
+            ts.input_dirty = False
+        except Exception:
+            pass
+        return {'ok': True, 'via': 'pty'}
+    finally:
+        try:
+            lock.release()
+        except Exception:
+            pass
+
+
+def _auto_remind_record_locked(cfg, job, res):
+    """锁内：事务校验后写入单窗注入结果与事件（GPT 复审 P0 整改：绑定 pid/epoch/generation/slot/档位/事务）。"""
+    rec = (cfg.get('windows') or {}).get(job['sid'])
+    if not isinstance(rec, dict):
+        _auto_add_event_locked(cfg, 'remind_conflict', '登记已不存在，发送结果无处写入',
+                               old_sid=job['sid'], old_pid=job['pid'], pct=job['pct'],
+                               threshold=job['thr'], phase='remind')
+        return '登记已不存在，提醒结果无处可写'
+    same = (str(rec.get('pid')) == str(job['pid'])
+            and str(rec.get('epoch') or '') == job['epoch']
+            and int(rec.get('generation') or 0) == int(job['generation'])
+            and str(rec.get('slot_id') or '') == job['slot_id']
+            and str(rec.get('remind_phase') or '') == 'sending'
+            and rec.get('reminded_threshold') == job['thr']
+            and str(rec.get('remind_txid') or '') == job['txid'])
+    if not same:
+        _auto_add_event_locked(cfg, 'remind_conflict', '登记在发送期间发生变化，旧结果未写入',
+                               old_sid=job['sid'], old_pid=job['pid'], pct=job['pct'],
+                               threshold=job['thr'], phase='remind')
+        return ''    # 冲突已留痕，旧结果不污染新记录
+    rec['reminded_ts'] = time.time()
+    if res.get('ok'):
+        rec['reminded_at_pct'] = job['pct']
+        rec['remind_phase'] = 'sent'
+        _auto_add_event_locked(cfg, 'reminded',
+                               '已向窗口注入阈值提醒（上下文 %.1f%% ≥ %d%%），等待其完成当前步后停等' % (job['pct'], job['thr']),
+                               old_sid=job['sid'], old_pid=rec.get('pid'), pct=job['pct'], threshold=job['thr'],
+                               label=job.get('label'), slot_id=rec.get('slot_id'), generation=rec.get('generation'), phase='remind')
+    elif res.get('uncertain'):
+        rec['reminded_at_pct'] = 0.0    # 哨兵：交付不确定，按已送达处理，本档不再自动重发
+        rec['remind_phase'] = 'uncertain'
+        _auto_add_event_locked(cfg, 'remind_uncertain',
+                               '提醒交付不确定（%s），按已送达处理' % (res.get('error') or ''),
+                               old_sid=job['sid'], old_pid=rec.get('pid'), pct=job['pct'], threshold=job['thr'],
+                               label=job.get('label'), slot_id=rec.get('slot_id'), generation=rec.get('generation'), phase='remind')
+    else:
+        rec['reminded_at_pct'] = None
+        rec['remind_phase'] = 'failed'
+        err = res.get('error') or res.get('code') or '未知'
+        _auto_add_event_locked(cfg, 'remind_failed', '阈值提醒注入失败：%s' % err,
+                               old_sid=job['sid'], old_pid=rec.get('pid'), pct=job['pct'], threshold=job['thr'],
+                               label=job.get('label'), slot_id=rec.get('slot_id'), generation=rec.get('generation'), phase='remind')
+    return ''
+
+
+def _auto_remind_process_one(sid, now):
+    """单窗完整事务（GPT 复审 P0 整改）：锁外取实时数据 → 锁内实时准入+落意图 → 锁外发送（限时+身份绑定）
+    → 锁内事务校验回写。返回错误串（''=正常，含取消/跳过）。"""
+    # ① 锁外：取实时窗口列表与转录活动（文件 I/O 不进全局锁）
+    try:
+        wins = list_windows().get('windows') or []
+    except Exception:
+        wins = []
+    live_by_sid = {}
+    for w in wins:
+        if w.get('kind') == 'interactive' and w.get('sessionId'):
+            live_by_sid.setdefault(str(w.get('sessionId')), []).append(w)
+    act = None
+    try:
+        sf = _find_session_file(sid)
+        act = _transcript_activity(sf) if (sf and sf.is_file()) else None
+    except Exception:
+        act = None
+    # ② 锁内：实时复核准入 + 落意图（每窗独立持久化）
+    job = None
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        if not cfg.get('enabled') or not bool(cfg.get('remind_enabled', True)):
+            return ''    # 用户已关闭提醒：本次不发（意图未落，无状态需清）
+        rec = (cfg.get('windows') or {}).get(sid)
+        if not isinstance(rec, dict) or rec.get('in_flight'):
+            return ''
+        thr = int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD)
+        # 遗留 sending（进程崩溃残留）必须最先处理：本周期尚未对本窗发起发送，故不可能在途 → 交付不确定；
+        # 先于改档清档执行，防止 80→90 换档把未完成的 sending 静默抹掉（独立评审 #5 整改）
+        if str(rec.get('remind_phase') or '') == 'sending' and rec.get('reminded_at_pct') is None:
+            rec['reminded_at_pct'] = 0.0
+            rec['remind_phase'] = 'uncertain'
+            _auto_add_event_locked(cfg, 'remind_uncertain',
+                                   '上次提醒交付不确定（进程中断），按已送达处理，本档不再重发',
+                                   old_sid=sid, old_pid=rec.get('pid'), pct=0.0, threshold=thr,
+                                   slot_id=rec.get('slot_id'), generation=rec.get('generation'), phase='remind')
+            if not _auto_cfg_write_locked(cfg):
+                return '保存阈值提醒状态失败'
+            return ''
+        # 改档=新周期：清旧档状态（含 80→90→80 往返；GPT 复审 P1）
+        if rec.get('reminded_threshold') is not None and int(rec.get('reminded_threshold')) != thr:
+            rec['reminded_at_pct'] = None
+            rec['reminded_threshold'] = None
+            rec['reminded_ts'] = 0.0
+            rec['remind_phase'] = ''
+            rec['remind_txid'] = ''
+        matches = [w for w in wins if w.get('kind') == 'interactive' and w.get('sessionId') == sid
+                   and str(w.get('pid')) == str(rec.get('pid')) and w.get('managed')]
+        if not matches:
+            if not _auto_cfg_write_locked(cfg):
+                return '保存阈值提醒状态失败'
+            return ''
+        w = matches[0]
+        # 手动/自动替换接续事务进行中（AUTO_REPLACE_LOCK 被持有）→ 跳过提醒，避免旧窗在交付等待期被注入
+        # 而触发转录增长/接续冲突（独立评审 #3 整改）；非阻塞尝试，立即释放
+        try:
+            if not AUTO_REPLACE_LOCK.acquire(blocking=False):
+                if not _auto_cfg_write_locked(cfg):
+                    return '保存阈值提醒状态失败'
+                return ''
+            AUTO_REPLACE_LOCK.release()
+        except Exception:
+            pass
+        # 实时准入复核（发送前最后一次校验；GPT 复审 P0：旧快照不得直接发送）
+        if w.get('raw_status') == 'idle' and w.get('state') == 'waiting':
+            if not _auto_cfg_write_locked(cfg):
+                return '保存阈值提醒状态失败'
+            return ''
+        ex = _auto_window_pct_exact(w)
+        if ex is None or ex[0] * 100 < thr * ex[1]:
+            if not _auto_cfg_write_locked(cfg):
+                return '保存阈值提醒状态失败'
+            return ''    # 实时用量已低于设定阈值（或不可用）：绝不发送
+        bcode, btext = _auto_remind_safety_block(w, rec, cfg, now, live_by_sid, act)
+        if bcode:
+            if not _auto_cfg_write_locked(cfg):
+                return '保存阈值提醒状态失败'
+            return ''    # 实时准入不通过：取消（暂停/等待操作/草稿等）
+        if not w.get('term'):
+            rec['reminded_ts'] = now
+            rec['reminded_threshold'] = thr
+            rec['reminded_at_pct'] = round(ex[2], 1)
+            rec['remind_phase'] = 'skipped'
+            _auto_add_event_locked(cfg, 'remind_skipped',
+                                   '视图托管窗口不支持回合中提醒，已跳过（上下文 %.1f%%）' % ex[2],
+                                   old_sid=sid, old_pid=rec.get('pid'), pct=round(ex[2], 1), threshold=thr,
+                                   slot_id=rec.get('slot_id'), generation=rec.get('generation'), phase='remind')
+            if not _auto_cfg_write_locked(cfg):
+                return '保存阈值提醒状态失败'
+            return ''
+        # 通过全部实时校验：落注入意图（事务标识随意图持久化，回写时比对）
+        rec['reminded_ts'] = now
+        rec['reminded_threshold'] = thr
+        rec['reminded_at_pct'] = None
+        rec['remind_phase'] = 'sending'
+        txid = uuid.uuid4().hex[:12]
+        rec['remind_txid'] = txid
+        job = {'sid': sid, 'pid': str(rec.get('pid')), 'epoch': str(rec.get('epoch') or ''),
+               'generation': int(rec.get('generation') or 0), 'slot_id': str(rec.get('slot_id') or ''),
+               'thr': thr, 'pct': round(ex[2], 1), 'text': _auto_remind_text(ex[2], thr),
+               'label': str(w.get('label') or sid[:8]), 'txid': txid}
+        if not _auto_cfg_write_locked(cfg):
+            return '保存阈值提醒意图失败'
+    # ③ 锁外发送（限时+身份绑定）
+    res = _auto_remind_deliver(job)
+    # ④ 锁内事务校验回写
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        err = _auto_remind_record_locked(cfg, job, res)
+        if err:
+            if not _auto_cfg_write_locked(cfg):
+                return err
+            return err
+        if not _auto_cfg_write_locked(cfg):
+            return '保存阈值提醒结果失败'
+    return ''
+
+
+def _auto_remind_cycle(wins, live_by_sid, now):
+    """阈值提醒一轮完整周期（2026-12-24 二次整改，GPT 复审 v2）：
+    重臂在锁内（纯内存）；候选筛选在锁外（纯内存）；随后逐窗事务处理——每窗发送前都重新
+    执行实时准入与实时用量校验，杜绝跨窗过期准入；单窗写盘失败不影响其他窗口的独立事务。
+    返回错误串（''=正常）。"""
+    with AUTO_CONTINUE_LOCK:
+        cfg = _auto_cfg_read_locked()
+        changed = _auto_remind_rearm_locked(cfg, wins, now)
+        if changed and not _auto_cfg_write_locked(cfg):
+            return '保存阈值提醒状态失败'
+    if not (cfg.get('enabled') and bool(cfg.get('remind_enabled', True))):
+        return ''
+    errs = []
+    for sid in _auto_remind_candidates(cfg, wins, now):
+        err = _auto_remind_process_one(sid, now)
+        if err:
+            errs.append('%s: %s' % (sid, err))   # 单窗故障隔离：记录后继续处理其余窗口
+    return '; '.join(errs)
+
+
 def _auto_continue_tick(now=None):
     """监控循环一次：清理死登记 / 识别上次中断 → 选一个达标窗口 → 起工作线程（一次只处理一个）。"""
     now = time.time() if now is None else float(now)
-    if AUTO_CONTINUE_RUNTIME.get('active_key'):
-        return {'ok': True, 'busy': True, 'active': AUTO_CONTINUE_RUNTIME.get('active_key')}
     cfg = _auto_cfg_read()
     if not cfg.get('enabled'):
         return {'ok': True, 'enabled': False}
@@ -9776,6 +10218,13 @@ def _auto_continue_tick(now=None):
     for w in wins:
         if w.get('kind') == 'interactive' and w.get('sessionId'):
             live.setdefault(str(w.get('sessionId')), []).append(w)
+    # 阈值提醒独立成段、先于接续事务判定执行：接续事务占用（active_key）不阻断其他窗口的提醒扫描
+    # （2026-12-24 GPT 发版评审 P1 整改；in_flight 的单窗互斥仍在 prepare 内生效）
+    rerr = _auto_remind_cycle(wins, live, now)
+    if rerr:
+        _log_err('auto_continue remind', rerr)   # 提醒子系统故障：记录但不阻断既有接续（独立评审 #2 整改）
+    if AUTO_CONTINUE_RUNTIME.get('active_key'):
+        return {'ok': True, 'busy': True, 'active': AUTO_CONTINUE_RUNTIME.get('active_key')}
     with AUTO_CONTINUE_LOCK:
         cfg = _auto_cfg_read_locked()
         if not cfg.get('enabled'):
@@ -9882,7 +10331,9 @@ def _auto_continue_tick(now=None):
 def _auto_continue_loop():
     while True:
         try:
-            _auto_continue_tick()
+            r = _auto_continue_tick()
+            if isinstance(r, dict) and r.get('ok') is False and r.get('error'):
+                _log_err('auto_continue tick', r.get('error'))   # 失败可见（2026-12-24 GPT 评审整改）
         except Exception as e:
             _log_err('auto_continue loop', e)
         time.sleep(3.0)
@@ -9935,11 +10386,15 @@ def _auto_continue_state():
             'origin': str((rec or {}).get('origin') or ''),
             'lineage': (rec or {}).get('lineage') or '',
             'enrolled_at': float((rec or {}).get('enrolled_at') or 0.0),
+            'remind_phase': str((rec or {}).get('remind_phase') or ''),
+            'reminded_at_pct': (rec or {}).get('reminded_at_pct'),
         })
     rows.sort(key=lambda r: (-(float(r.get('context_pct') or 0)), str(r.get('label') or '')))
     return {'ok': True, 'config': {
         'version': AUTO_VERSION,
         'enabled': bool(cfg.get('enabled')), 'threshold': int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD),
+        'remind_enabled': bool(cfg.get('remind_enabled', True)),
+        'rate_limit': int(cfg.get('rate_limit') or AUTO_RATE_DEFAULT_LIMIT),
         'enabled_at': float(cfg.get('enabled_at') or 0.0), 'epoch': cfg.get('epoch') or '',
         'revision': int(cfg.get('revision') or 0),
         'enrolled_count': len(cfg.get('windows') or {}),
@@ -9992,6 +10447,25 @@ def _auto_continue_set(d):
                 cfg['threshold'] = iv
                 snapshot = True
                 changed = True
+        if 'remind_enabled' in d:
+            v = d.get('remind_enabled')
+            if not isinstance(v, bool):
+                return {'ok': False, 'error': 'remind_enabled 必须是布尔值'}
+            if v != bool(cfg.get('remind_enabled', True)):
+                cfg['remind_enabled'] = v
+                snapshot = True
+                changed = True
+        if 'rate_limit' in d:
+            v = d.get('rate_limit')
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or float(v) != int(v):
+                return {'ok': False, 'error': 'rate_limit 必须是整数'}
+            iv = int(v)
+            if iv < AUTO_RATE_LIMIT_MIN or iv > AUTO_RATE_LIMIT_MAX:
+                return {'ok': False, 'error': '频率上限超出范围（%d–%d 次/30分钟）' % (AUTO_RATE_LIMIT_MIN, AUTO_RATE_LIMIT_MAX)}
+            if iv != int(cfg.get('rate_limit') or AUTO_RATE_DEFAULT_LIMIT):
+                cfg['rate_limit'] = iv
+                snapshot = True
+                changed = True
         if changed:
             cfg['revision'] = int(cfg.get('revision') or 0) + 1
             if not _auto_cfg_write_locked(cfg, snapshot=snapshot):
@@ -10016,6 +10490,12 @@ def _auto_continue_retry(sid, pid=None):
         rec['last_error'] = ''
         rec['paused_reason'] = ''
         rec['in_flight'] = None
+        # 手动重试同时清提醒状态（含 uncertain 哨兵），否则该档位被长期抑制（独立评审 #7 整改）
+        rec['reminded_at_pct'] = None
+        rec['reminded_threshold'] = None
+        rec['reminded_ts'] = 0.0
+        rec['remind_phase'] = ''
+        rec['remind_txid'] = ''
         if not _auto_cfg_write_locked(cfg):
             return {'ok': False, 'error': '保存自动接续状态失败'}
     return _auto_continue_state()
