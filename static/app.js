@@ -3804,14 +3804,13 @@
     const matches = state.windows.filter((x) => x.sessionId === sid && (!pidS || String(x.pid) === pidS));
     const w = matches[0] || state.windows.find((x) => x.sessionId === sid);
     const isExternal = !!(w && !w.managed);
-    if (w && ['running', 'scheduled', 'needs_user', 'unknown'].includes(w.state)) {
-      const msg = isExternal
-        ? `外部窗口「${w.label}」仍在运行，关闭将结束其 CLI 进程（会话转录保留），确定关闭？`
-        : `窗口「${w.label}」仍在运行，确定关闭？`;
-      if (!confirm(msg)) return;
-    } else if (isExternal && w) {
-      if (!confirm(`关闭外部窗口「${w.label}」将结束其 CLI 进程（会话转录保留），确定关闭？`)) return;
-    }
+    // 关闭窗口一律二次确认（2026-12-24 用户令：防小叉误触——此前仅运行中/外部窗口才弹，
+    // 静默等待的窗口点小叉会直接关闭，易误删；现任何状态、任何入口都先确认）
+    const label = (w && w.label) || String(sid || '').slice(0, 8);
+    const msg = isExternal
+      ? `关闭外部窗口「${label}」将结束其 CLI 进程（会话转录保留，可随时恢复），确定关闭？`
+      : `确定关闭窗口「${label}」吗？（会话转录保留，之后可随时恢复）`;
+    if (!confirm(msg)) return;
     const res = await postJson('/api/session/close', { sessionId: sid, pid: pidS || undefined });
     if (!res.ok) { alert(res.error || '关闭失败'); return; }
     if (state.selected && state.selected.id === sid) { state.selected = null; state.detail = null; state.detailMtime = null; state.chatHasContent = false; }
