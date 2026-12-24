@@ -674,6 +674,15 @@
     if (el) { el.textContent = state.autoMsg; el.classList.toggle('hidden', !state.autoMsg); el.classList.toggle('err', !!isErr); }
   }
 
+  function openAutoHelp() {
+    const m = document.getElementById('auto-help-modal');
+    if (m) m.classList.remove('hidden');
+  }
+  function closeAutoHelp() {
+    const m = document.getElementById('auto-help-modal');
+    if (m) m.classList.add('hidden');
+  }
+
   function _ensureAutoView() {
     const el = els.viewAuto;
     if (!el) return null;
@@ -681,8 +690,8 @@
     el.innerHTML = `<div class="auto-page">
       <div class="auto-head">
         <div>
-          <h2>自动接续 <span class="auto-badge hidden" id="auto-badge">已开启</span></h2>
-          <p class="auto-desc">开启后，只对<b>之后新建的 Helm 窗口</b>（视图托管 / 原生终端）生效：上下文用量达到阈值、且当前回合安全结束后，自动生成接续提示词并在<b>原窗口位置替换接续</b>（保持原窗口形态）。勾选<b>阈值提醒</b>（默认勾选，仅原生终端窗口生效）时，回合尚未结束的窗口达到阈值会先收到停等提醒，完成当前步并停等后由自动接续接管；正在执行定时任务、等待你操作、已暂停的窗口不会收到提醒。外部 CLI 窗口、后台任务、开启前已存在的窗口、正在执行定时任务或等待你操作的窗口不参与。</p>
+          <h2>自动接续 <span class="auto-badge hidden" id="auto-badge">已开启</span><button type="button" class="auto-help-btn" id="auto-help-btn" title="查看自动接续机制" aria-label="自动接续机制说明">?</button></h2>
+          <p class="auto-desc">对之后新建的 Helm 窗口（视图托管 / 原生终端）生效：上下文达到阈值、回合结束后自动在原位置接续。开启阈值提醒时，忙窗达标会先收到停等提醒，完成后由接续接管。完整机制点 ?。</p>
         </div>
         <label class="auto-switch" title="总开关：开启后仅对之后新建的窗口生效">
           <input type="checkbox" id="auto-toggle"><span class="auto-switch-ui"></span><span id="auto-toggle-txt">关闭</span>
@@ -692,8 +701,9 @@
         <div class="auto-slider-top"><span>接续阈值</span><b id="auto-thr-val">--%</b></div>
         <input type="range" id="auto-thr" min="60" max="90" step="1" value="80">
         <div class="auto-ticks"><span>60%</span><span>70%</span><span>80%</span><span>90%</span></div>
-        <label class="auto-remind" title="仅原生终端窗口：上下文达到阈值但回合未结束时注入停等提醒（完成当前步→写状态→停等）。同周期内两次尝试至少间隔10分钟；用量明显回落后自动重新启用；改动阈值立即按新档提醒。暂停/定时任务/等待你操作/输入有草稿的窗口不注入。"><input type="checkbox" id="auto-remind" checked>阈值提醒<span class="auto-remind-sub">达标先提醒窗口停等，再由自动接续接管</span></label>
-        <div class="auto-rate"><label for="auto-rate">频率保护</label><span class="help-q" tabindex="0" role="img" aria-label="频率保护说明">?<span class="help-tip">同一窗口最近 30 分钟内的自动接续次数上限，默认 4 次，可设 1–12 次。达到上限后，该窗口暂不再自动接续，阈值提醒也暂不注入，窗口本身照常使用。次数按最近 30 分钟滚动统计，最早一次接续满 30 分钟后自动恢复接续；把上限调高可立即恢复。阈值提醒与自动接续共用这一限频。</span></span><input type="number" id="auto-rate" min="1" max="12" step="1" value="4"><span>次 / 30分钟（1–12；长任务多轮接续可调高）</span></div>
+        <label class="auto-remind" title="忙窗达到阈值时先注入停等提醒（原生终端与视图窗口都支持）；暂停/定时任务/等待操作/有草稿的窗口不注入。"><input type="checkbox" id="auto-remind" checked>阈值提醒<span class="auto-remind-sub">达标先提醒窗口停等，再由自动接续接管</span></label>
+        <div class="auto-rate"><label for="auto-rate">频率保护</label><input type="number" id="auto-rate" min="1" max="12" step="1" value="4"><span>次 / 30 分钟（1–12）</span></div>
+        <div class="auto-rate-hint" id="auto-rate-hint">防失控：同一窗口最近 30 分钟最多自动接续 4 次；每次接续满 30 分钟后恢复 1 次额度。</div>
         <div class="auto-hint" id="auto-hint"></div>
       </div>
       <div class="auto-msg hidden" id="auto-msg"></div>
@@ -722,6 +732,8 @@
     if (rm) rm.addEventListener('change', () => { saveAutoConfig({ remind_enabled: !!rm.checked }); });
     const rate = el.querySelector('#auto-rate');
     if (rate) rate.addEventListener('change', () => { saveAutoConfig({ rate_limit: parseInt(rate.value, 10) || 4 }); });
+    const helpBtn = el.querySelector('#auto-help-btn');
+    if (helpBtn) helpBtn.addEventListener('click', (e) => { e.preventDefault(); openAutoHelp(); });
     const winsEl = el.querySelector('#auto-wins');
     if (winsEl) winsEl.addEventListener('click', async (e) => {
       const tb = e.target.closest('[data-auto-trust]');
@@ -859,10 +871,12 @@
     if (rm) { rm.disabled = !!state.autoSaving; if (!state.autoSaving) rm.checked = cfg.remind_enabled !== false; }
     const rate = document.getElementById('auto-rate');
     if (rate && !state.autoSaving) rate.value = String(cfg.rate_limit != null ? cfg.rate_limit : 4);
+    const rateHint = document.getElementById('auto-rate-hint');
+    if (rateHint) rateHint.textContent = `防失控：同一窗口最近 30 分钟最多自动接续 ${cfg.rate_limit != null ? cfg.rate_limit : 4} 次；每次接续满 30 分钟后恢复 1 次额度。`;
     const lab = document.getElementById('auto-thr-val'); if (lab) lab.textContent = thr + '%';
     const hint = document.getElementById('auto-hint');
     if (hint) hint.textContent = cfg.enabled
-      ? `开启中（批次 ${String(cfg.epoch || '').slice(0, 6)}）：新建窗口与原生终端接续窗口自动登记；上下文 ≥ ${cfg.threshold}% 且回合安全结束后自动接续${cfg.remind_enabled !== false ? '；阈值提醒已开——回合未结束的原生终端窗口达标时会先收到停等提醒' : '；阈值提醒已关闭'}；旧窗口可点行内「纳入自动接续」，阈值可随时拖动。`
+      ? `开启中（批次 ${String(cfg.epoch || '').slice(0, 6)}）：新建窗口自动登记；上下文 ≥ ${cfg.threshold}% 且回合结束后自动接续${cfg.remind_enabled !== false ? '；忙窗达标先收停等提醒' : '；阈值提醒已关闭'}。旧窗口可点「纳入自动接续」。`
       : `未开启：打开开关后再新建窗口；阈值（当前 ${cfg.threshold}%）与阈值提醒（默认勾选）可先设好。开启前已存在的窗口不会追溯纳入。`;
     const rows = Array.isArray(d.windows) ? d.windows : [];
     const watchN = rows.filter((r) => r.enrolled).length;
@@ -4618,6 +4632,7 @@
         return;
       }
       if (e.target.closest('#pf-autofill')) { autofillProviderModel(); return; }
+      if (e.target.closest('#auto-help-close') || e.target === document.getElementById('auto-help-modal')) { closeAutoHelp(); return; }
       if (e.target.closest('#cont-close') || e.target.closest('#cont-cancel') || e.target === document.getElementById('cont-modal')) { closeContModal(); return; }
       if (e.target.closest('#cont-copy')) {
         if (['model_truncated', 'model_unverified'].includes(state.contSource)) {

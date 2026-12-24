@@ -1949,6 +1949,9 @@ class RemindTests(AutoTestBase):
         self.assertIn('阈值提醒', sent[0][1])
         self.assertIn('85%', sent[0][1])
         self.assertIn('80%', sent[0][1])
+        self.assertIn('已自动接续 0 次', sent[0][1])   # 额度说明：本窗口最近 30 分钟计数
+        self.assertIn('上限 4 次', sent[0][1])
+        self.assertIn('还剩 4 次', sent[0][1])
         r, sent = self._tick_with([w])
         self.assertEqual(len(sent), 0, '同档不得重复提醒')
         cfg = server._auto_cfg_read()
@@ -1962,14 +1965,616 @@ class RemindTests(AutoTestBase):
         r, sent = self._tick_with([w])
         self.assertEqual(len(sent), 0)
 
-    def test_remind_skip_view_window(self):
+    class _PipeIn:
+        """真实管道 stdin 替身：fileno() 指向真实写端，getvalue() 读空读端。"""
+        def __init__(self, flush_error=None):
+            self.r, self.w = os.pipe()
+            self._flush_error = flush_error
+        def fileno(self):
+            return self.w
+        def write(self, data):
+            return os.write(self.w, data.encode())
+        def flush(self):
+            if self._flush_error:
+                raise OSError(self._flush_error)
+        def getvalue(self):
+            out = b''
+            try:
+                os.set_blocking(self.r, False)
+                while True:
+                    d = os.read(self.r, 65536)
+                    if not d:
+                        break
+                    out += d
+            except (BlockingIOError, OSError):
+                pass
+            return out.decode('utf-8', 'replace')
+        def close(self):
+            try: os.close(self.r)
+            except Exception: pass
+            try: os.close(self.w)
+            except Exception: pass
+
+    def _tick_view_with(self, win, alive=True, pid=100, write_error=None):
+        """视图托管窗口提醒通道：伪造一条常驻 -p stream-json 进程（真实管道 stdin）跑一次 tick。
+        返回 (tick_result, stdin 对象)。"""
+        class _P:
+            def __init__(self):
+                self.pid = pid
+                self.stdin = self._mk()
+                self._alive = alive
+            def _mk(self):
+                return RemindTests._PipeIn(flush_error=write_error)
+            def poll(self):
+                return None if self._alive else 0
+
+        proc = _P()
+        tr = self.tdir / 'tr_view.jsonl'
+        tr.write_text('{}\n', encoding='utf-8')
+        info = {'term': False, 'pid': pid, 'proc': proc}
+        act = {'pending': [], 'pending_user': [], 'last_assistant_ts': None, 'last_user_ts': None}
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [win]}), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: info), \
+             mock.patch.object(server, '_find_session_file', lambda sid: tr), \
+             mock.patch.object(server, '_transcript_activity', lambda p: act):
+            r = server._auto_continue_tick()
+        return r, proc.stdin
+
+    def test_remind_view_window_delivered(self):
+        # 2026-12-24 用户令：视图托管窗口也要收到阈值提醒（经 stream-json stdin 投 user 消息）
         self.enable(80)
         self.enroll('s1', 100, term=False)
         w = make_win('s1', 100, term=False, raw_status='busy', state='busy', context_pct=85.0)
-        r, sent = self._tick_with([w])
-        self.assertEqual(len(sent), 0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, stdin = self._tick_view_with(w)
+        lines = [x for x in stdin.getvalue().splitlines() if x.strip()]
+        self.assertEqual(len(lines), 1, r)
+        payload = json.loads(lines[0])
+        self.assertEqual(payload['type'], 'user')
+        text = payload['message']['content'][0]['text']
+        self.assertIn('阈值提醒', text)
+        self.assertIn('85%', text)
+        self.assertIn('80%', text)
+        self.assertIn('上限 4 次', text)     # 额度说明：默认 4 次/30 分钟
         cfg = server._auto_cfg_read()
-        self.assertTrue(any(e.get('status') == 'remind_skipped' for e in cfg['events']))
+        self.assertTrue(any(e.get('status') == 'reminded' for e in cfg['events']))
+        self.assertEqual(cfg['windows']['s1']['remind_phase'], 'sent')
+        # 同档不重复
+        r, stdin2 = self._tick_view_with(w)
+        self.assertEqual(stdin2.getvalue(), '')
+
+    def test_remind_view_write_error_uncertain(self):
+        # 视图窗口 stdin 写入异常 → 交付不确定，按已送达处理、本档不重发
+        self.enable(80)
+        self.enroll('s1', 100, term=False)
+        w = make_win('s1', 100, term=False, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, _ = self._tick_view_with(w, write_error='boom')
+        cfg = server._auto_cfg_read()
+        self.assertTrue(any(e.get('status') == 'remind_uncertain' for e in cfg['events']))
+        self.assertEqual(cfg['windows']['s1']['remind_phase'], 'uncertain')
+        self.assertEqual(cfg['windows']['s1']['reminded_at_pct'], 0.0)
+
+    def test_remind_view_process_dead_zero_submit(self):
+        # 视图窗口进程已退出 → 可证明零提交，记失败（可重试）
+        self.enable(80)
+        self.enroll('s1', 100, term=False)
+        w = make_win('s1', 100, term=False, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, _ = self._tick_view_with(w, alive=False)
+        cfg = server._auto_cfg_read()
+        self.assertTrue(any(e.get('status') == 'remind_failed' for e in cfg['events']))
+        self.assertEqual(cfg['windows']['s1']['remind_phase'], 'failed')
+
+    def test_remind_view_identity_mismatch_aborts(self):
+        self.enable(80)
+        self.enroll('s1', 100, term=False)
+        w = make_win('s1', 100, term=False, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, _ = self._tick_view_with(w, pid=999)
+        cfg = server._auto_cfg_read()
+        self.assertTrue(any(e.get('status') == 'remind_failed' for e in cfg['events']))
+
+    def test_remind_view_uncertain_no_resend_next_tick(self):
+        # GPT 复审 2.2：写异常=uncertain → 同档后续 tick 不得重发
+        self.enable(80)
+        self.enroll('s1', 100, term=False)
+        w = make_win('s1', 100, term=False, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, _ = self._tick_view_with(w, write_error='boom')
+        self.assertEqual(server._auto_cfg_read()['windows']['s1']['remind_phase'], 'uncertain')
+        r, stdin2 = self._tick_view_with(w)
+        self.assertEqual(stdin2.getvalue(), '', 'uncertain 档位不得重发')
+        self.assertEqual(server._auto_cfg_read()['windows']['s1']['remind_phase'], 'uncertain')
+
+    def test_managed_send_short_write_marks_broken(self):
+        # GPT v4 P1-1/P1-5：用户消息短写 → 通道标记 broken，不得当成功
+        class _ShortIn:
+            def write(self, data):
+                return 5
+            def flush(self):
+                pass
+        proc = FakeProc(100); proc.stdin = _ShortIn()
+        info = {'pid': 100, 'term': False, 'proc': proc}
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info):
+            r = server._managed_send('s1', 'hello')
+        self.assertFalse(r.get('ok'))
+        self.assertEqual(r.get('code'), 'stdin_broken')
+        self.assertTrue(info.get('stdin_broken'))
+
+    def test_managed_send_after_broken_refuses_no_bytes(self):
+        # GPT v4 P1-5 跨入口：broken 后重新查询进程再走 _managed_send，必须拒绝且对端无新增字节
+        pin = RemindTests._PipeIn()
+        proc = FakeProc(100); proc.stdin = pin
+        info = {'pid': 100, 'term': False, 'proc': proc, 'stdin_broken': True}
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info):
+            r = server._managed_send('s1', 'hello')
+        self.assertFalse(r.get('ok'))
+        self.assertEqual(r.get('code'), 'stdin_broken')
+        self.assertEqual(pin.getvalue(), '', 'broken 通道不得有新增字节')
+        pin.close()
+
+    def test_user_write_failure_blocks_followup_reminder(self):
+        # GPT v4 P1-5 反向隔离：用户消息写入异常后标记 broken → 自动提醒不得再追加
+        class _BadIn:
+            def write(self, data):
+                raise OSError('broken pipe')
+            def flush(self):
+                pass
+        proc = FakeProc(100); proc.stdin = _BadIn()
+        info = {'pid': 100, 'term': False, 'proc': proc}
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info):
+            r = server._managed_send('s1', 'hello')
+        self.assertFalse(r.get('ok'))
+        self.assertTrue(info.get('stdin_broken'))
+        job = {'sid': 's1', 'pid': '100', 'txid': 'tx1', 'text': 'reminder', 'term': False}
+        res = server._auto_remind_deliver_view(info, job)
+        self.assertFalse(res.get('ok'))
+        self.assertTrue(res.get('zero_submit'))
+        self.assertIn('已标记异常', res.get('error') or '')
+
+    def test_remind_view_flush_error_uncertain_and_broken(self):
+        # GPT v4 P1-1：刷新异常 → uncertain + broken
+        self.enable(80)
+        self.enroll('s1', 100, term=False)
+        w = make_win('s1', 100, term=False, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, _ = self._tick_view_with(w, write_error='flush boom')
+        cfg = server._auto_cfg_read()
+        self.assertTrue(any(e.get('status') == 'remind_uncertain' for e in cfg['events']))
+
+    def test_bounded_write_precheck_over_deadline_zero_submit(self):
+        # GPT v5 P1-1：慢复核越过截止时间后不得再写入
+        pin = RemindTests._PipeIn()
+        proc = FakeProc(100); proc.stdin = pin
+        minfo = {'proc': proc}
+        def slow_ok():
+            time.sleep(0.2)
+            return True
+        kind, detail = server._view_stdin_write_bounded(minfo, 'payload\n', 0.05, precheck=slow_ok)
+        self.assertEqual(kind, 'zero_submit', detail)
+        self.assertIn('超出截止时间', detail)
+        self.assertEqual(pin.getvalue(), '', '不得写入任何字节')
+        pin.close()
+
+    def test_remind_prewrite_identity_and_usage(self):
+        # GPT v5 P1-4：事务身份（epoch/slot/generation）与实时用量/阈值复核
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        cfg = server._auto_cfg_read()
+        rec = cfg['windows']['s1']
+        job = {'sid': 's1', 'pid': '100', 'epoch': rec['epoch'], 'slot_id': rec['slot_id'],
+               'generation': rec['generation'], 'thr': 80, 'pct': 85.0, 'text': 'x', 'txid': 'tx1', 'term': True}
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy')
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [w]}):
+            self.assertTrue(server._auto_remind_prewrite_ok(job))
+            job_bad = dict(job, generation=int(rec['generation']) + 1)
+            self.assertFalse(server._auto_remind_prewrite_ok(job_bad), 'generation 不符必须拒绝')
+            w_low = dict(w, context_used=500000, context_limit=1000000)
+            with mock.patch.object(server, 'list_windows', lambda: {'windows': [w_low]}):
+                self.assertFalse(server._auto_remind_prewrite_ok(job), '当前用量低于阈值必须拒绝')
+
+    def test_remind_prewrite_latest_config_wins(self):
+        # GPT v6 P1-B：耗时窗口查询期间关闭提醒 → 最终配置复核必须拦住（零字节）
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        cfg = server._auto_cfg_read(); rec = cfg['windows']['s1']
+        job = {'sid': 's1', 'pid': '100', 'epoch': rec['epoch'], 'slot_id': rec['slot_id'],
+               'generation': rec['generation'], 'thr': 80, 'pct': 85.0, 'text': 'x', 'txid': 'tx1', 'term': True}
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy')
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        called = {'n': 0}
+        def wins_side():
+            called['n'] += 1
+            if called['n'] == 1:
+                server._auto_continue_set({'remind_enabled': False})   # 查询期间用户关闭提醒
+            return {'windows': [w]}
+        with mock.patch.object(server, 'list_windows', wins_side):
+            self.assertFalse(server._auto_remind_prewrite_ok(job), '查询期间关闭提醒必须拦住')
+        server._auto_continue_set({'remind_enabled': True})
+
+    def test_remind_prewrite_threshold_raised_mid_call(self):
+        # GPT v6 P1-B：查询期间把阈值升到 90 → 85% 用量不再达标，必须拦住
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        cfg = server._auto_cfg_read(); rec = cfg['windows']['s1']
+        job = {'sid': 's1', 'pid': '100', 'epoch': rec['epoch'], 'slot_id': rec['slot_id'],
+               'generation': rec['generation'], 'thr': 80, 'pct': 85.0, 'text': 'x', 'txid': 'tx1', 'term': True}
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy')
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        called = {'n': 0}
+        def wins_side():
+            called['n'] += 1
+            if called['n'] == 1:
+                server._auto_continue_set({'threshold': 90})
+            return {'windows': [w]}
+        with mock.patch.object(server, 'list_windows', wins_side):
+            self.assertFalse(server._auto_remind_prewrite_ok(job), '查询期间升档必须拦住')
+        server._auto_continue_set({'threshold': 80})
+
+    def test_remind_prewrite_epoch_slot_mismatch(self):
+        # GPT v6 P1-B：epoch / slot_id 独立不符测试
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        cfg = server._auto_cfg_read(); rec = cfg['windows']['s1']
+        base = {'sid': 's1', 'pid': '100', 'epoch': rec['epoch'], 'slot_id': rec['slot_id'],
+                'generation': rec['generation'], 'thr': 80, 'pct': 85.0, 'text': 'x', 'txid': 'tx1', 'term': True}
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy')
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [w]}):
+            self.assertTrue(server._auto_remind_prewrite_ok(dict(base)))
+            self.assertFalse(server._auto_remind_prewrite_ok(dict(base, epoch='other')), 'epoch 不符必须拒绝')
+            self.assertFalse(server._auto_remind_prewrite_ok(dict(base, slot_id='other')), 'slot 不符必须拒绝')
+
+    def test_term_prewrite_slow_over_deadline_zero_submit(self):
+        # GPT v6 P1-A：原生终端慢复核越过截止时间 → 零提交
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        cfg = server._auto_cfg_read(); rec = cfg['windows']['s1']
+        ts = FakeTerm()
+        job = {'sid': 's1', 'pid': '100', 'epoch': rec['epoch'], 'slot_id': rec['slot_id'],
+               'generation': rec['generation'], 'thr': 80, 'pct': 85.0, 'text': 'x', 'txid': 'tx1', 'term': True}
+        def slow_ok(j):
+            time.sleep(0.12)
+            return True
+        with mock.patch.object(server, '_managed_lookup', lambda sid: {'term': True, 'pid': 100, 'term_obj': ts}),              mock.patch.object(server, '_auto_remind_prewrite_ok', slow_ok),              mock.patch.object(server, 'AUTO_REMIND_SEND_TIMEOUT', 0.05):
+            res = server._auto_remind_deliver(job)
+        self.assertFalse(res.get('ok'))
+        self.assertTrue(res.get('zero_submit'))
+        self.assertIn('终端提交前复核耗时超出截止时间', res.get('error') or '')
+        self.assertEqual(ts.drain_pipe(), [], '不得写入任何字节')
+
+    def test_bounded_write_precheck_cancels_before_first_byte(self):
+        # GPT v4 P1-4：等待可写后的提交前复核不通过 → 未写任何字节
+        pin = RemindTests._PipeIn()
+        proc = FakeProc(100); proc.stdin = pin
+        minfo = {'proc': proc}
+        kind, detail = server._view_stdin_write_bounded(minfo, 'payload\n', 1.0, precheck=lambda: False)
+        self.assertEqual(kind, 'zero_submit', detail)
+        self.assertEqual(pin.getvalue(), '', '复核不通过不得写入任何字节')
+        pin.close()
+
+    def test_remind_view_zero_submit_retry_after_cooldown(self):
+        # GPT 复审 2.2：zero_submit（进程退出）记失败可重试；同档冷却期内不重试，过后可重新投递
+        self.enable(80)
+        self.enroll('s1', 100, term=False)
+        w = make_win('s1', 100, term=False, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, _ = self._tick_view_with(w, alive=False)
+        cfg = server._auto_cfg_read()
+        self.assertTrue(any(e.get('status') == 'remind_failed' for e in cfg['events']))
+        r, stdin2 = self._tick_view_with(w)
+        self.assertEqual(stdin2.getvalue(), '', '冷却期内不得重试')
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['windows']['s1']['reminded_ts'] = time.time() - 700.0
+            server._auto_cfg_write_locked(cfg)
+        r, stdin3 = self._tick_view_with(w)
+        self.assertTrue(stdin3.getvalue().strip(), '冷却过后应可重新投递')
+
+    def test_remind_view_channel_mismatch_aborts(self):
+        # GPT 复审 4.1：窗口形态（term/视图）与登记不一致 → 取消注入
+        self.enable(80)
+        self.enroll('s1', 100, term=False)
+        w = make_win('s1', 100, term=False, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        tr = self.tdir / 'tr_ch.jsonl'; tr.write_text('{}\n', encoding='utf-8')
+        fake_term = FakeTerm()
+        info = {'term': True, 'pid': 100, 'term_obj': fake_term}
+        act = {'pending': [], 'pending_user': [], 'last_assistant_ts': None, 'last_user_ts': None}
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [w]}), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: info), \
+             mock.patch.object(server, '_find_session_file', lambda sid: tr), \
+             mock.patch.object(server, '_transcript_activity', lambda p: act):
+            server._auto_continue_tick()
+        self.assertEqual(fake_term.writes, [], '形态不一致不得写入')
+        cfg = server._auto_cfg_read()
+        self.assertTrue(any(e.get('status') == 'remind_failed' for e in cfg['events']))
+
+    def test_remind_quota_shows_used_limit_left(self):
+        # GPT 复审 3.3：非零历史 + 自定义上限的额度文案
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['rate_limit'] = 2
+            cfg['windows']['s1']['recent_continues'] = [time.time() - 100.0]
+            server._auto_cfg_write_locked(cfg)
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, sent = self._tick_with([w])
+        self.assertEqual(len(sent), 1, r)
+        self.assertIn('已自动接续 1 次', sent[0][1])
+        self.assertIn('上限 2 次', sent[0][1])
+        self.assertIn('还剩 1 次', sent[0][1])
+        self.assertIn('每次接续满 30 分钟后恢复对应额度', sent[0][1])
+
+    def test_remind_at_rate_limit_no_inject(self):
+        # GPT 复审 4.2：达上限时提醒与接续共用限频 → 不注入
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            cfg['rate_limit'] = 1
+            cfg['windows']['s1']['recent_continues'] = [time.time() - 10.0]
+            server._auto_cfg_write_locked(cfg)
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        r, sent = self._tick_with([w])
+        self.assertEqual(len(sent), 0, '达到频率上限不得注入提醒')
+
+    def test_queued_command_attachment_not_real_user_input(self):
+        # GPT 复审 1.4：CLI 以 attachment(queued_command) 吸收的提醒不是 user 行，不得计入真实用户输入
+        f = self.tdir / 'queued.jsonl'
+        lines = [
+            json.dumps({'type': 'assistant', 'timestamp': '2026-12-24T10:00:05.000Z',
+                        'message': {'role': 'assistant', 'model': 'm1', 'content': [{'type': 'text', 'text': 'working'}],
+                                    'usage': {'input_tokens': 10, 'cache_read_input_tokens': 90, 'cache_creation_input_tokens': 0}}}),
+            json.dumps({'type': 'attachment', 'timestamp': '2026-12-24T10:00:06.000Z',
+                        'attachment': {'type': 'queued_command', 'prompt': [{'type': 'text', 'text': '阈值提醒……'}],
+                                       'source_uuid': 'tx-1'}}),
+        ]
+        f.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        act = server._transcript_activity(f)
+        self.assertIsNone(act['last_user_ts'], 'queued_command 附件不得被当作真实用户输入')
+        self.assertEqual(act['last_assistant_ts'], '2026-12-24T10:00:05.000Z')
+
+    def test_queued_command_does_not_unlock_chain_paused(self):
+        # GPT 复审 1.4/4.x：带 queued_command 附件、但接续后无助手进展的窗口，不得因此解锁 chain_paused
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        now = time.time()
+        iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(t))
+        f = self.tdir / 'queued2.jsonl'
+        lines = [
+            json.dumps({'type': 'assistant', 'timestamp': iso(now - 30),
+                        'message': {'role': 'assistant', 'model': 'm1', 'content': [{'type': 'text', 'text': 'old work'}],
+                                    'usage': {'input_tokens': 10, 'cache_read_input_tokens': 90, 'cache_creation_input_tokens': 0}}}),
+            json.dumps({'type': 'attachment', 'timestamp': iso(now - 20),
+                        'attachment': {'type': 'queued_command', 'prompt': [{'type': 'text', 'text': '阈值提醒…'}],
+                                       'source_uuid': 'tx-1'}}),
+        ]
+        f.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+        act = server._transcript_activity(f)
+        self.assertIsNone(act['last_user_ts'])
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['enrolled_at'] = now - 300.0
+            rec['generation'] = 1
+            rec['recent_continues'] = [now - 10.0]    # 最后一次接续晚于最后助手消息 → 接续后无进展
+            rec['initial_user_ts'] = now - 320.0
+            server._auto_cfg_write_locked(cfg)
+        w = make_win('s1', 100, term=True)
+        ok, code, _ = self.patched_eval(w, rec, cfg, act)
+        self.assertFalse(ok)
+        self.assertEqual(code, 'chain_paused', '仅 queued_command 附件不得解锁 chain_paused')
+
+    def test_remind_prewrite_recheck_blocks_changed_state(self):
+        # GPT 复审 4.2：拿到写锁后、写入前的提交前复核
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        job = {'sid': 's1', 'pid': '100', 'epoch': server._auto_cfg_read()['epoch'],
+               'thr': 80, 'pct': 85.0, 'text': 'x', 'txid': 'tx1', 'term': True}
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy')
+        with mock.patch.object(server, 'list_windows', lambda: {'windows': [w]}):
+            self.assertTrue(server._auto_remind_prewrite_ok(job))
+            with server.AUTO_CONTINUE_LOCK:
+                cfg = server._auto_cfg_read_locked()
+                cfg['windows']['s1']['paused_reason'] = 'interrupted'
+                server._auto_cfg_write_locked(cfg)
+            self.assertFalse(server._auto_remind_prewrite_ok(job), '已暂停必须拦截')
+            with server.AUTO_CONTINUE_LOCK:
+                cfg = server._auto_cfg_read_locked()
+                cfg['windows']['s1']['paused_reason'] = ''
+                cfg['windows']['s1']['remind_txid'] = 'tx2'
+                server._auto_cfg_write_locked(cfg)
+            self.assertFalse(server._auto_remind_prewrite_ok(job), '事务标识不符必须拦截')
+            with server.AUTO_CONTINUE_LOCK:
+                cfg = server._auto_cfg_read_locked()
+                cfg['windows']['s1']['remind_txid'] = 'tx1'
+                server._auto_cfg_write_locked(cfg)
+            w_wait = make_win('s1', 100, term=True, raw_status='busy', state='busy', waitingFor='permission')
+            with mock.patch.object(server, 'list_windows', lambda: {'windows': [w_wait]}):
+                self.assertFalse(server._auto_remind_prewrite_ok(job), '等待用户操作必须拦截')
+
+    def test_remind_view_bounded_write_real_fd(self):
+        # GPT 复审 1.2：真实 fd 上的有界写入：正常小消息可完整写出
+        import io as _io
+        rfd, wfd = os.pipe()
+        class _S:
+            def fileno(self):
+                return wfd
+            def write(self, data):
+                return os.write(wfd, data.encode())
+            def flush(self):
+                pass
+        proc = FakeProc(100)
+        proc.stdin = _S()
+        kind, detail = server._view_stdin_write_bounded({'proc': proc}, 'hello\n', 1.0)
+        self.assertEqual(kind, 'ok', detail)
+        os.close(wfd)
+        self.assertEqual(os.read(rfd, 64), b'hello\n')
+        os.close(rfd)
+
+    def test_remind_view_bounded_write_full_pipe_zero_submit(self):
+        # GPT 复审 1.2：管道满（CLI 不消费）时必须在截止时间内返回零提交，不阻塞
+        import io as _io
+        rfd, wfd = os.pipe()
+        os.set_blocking(wfd, False)
+        try:
+            while True:
+                os.write(wfd, b'x' * 4096)
+        except BlockingIOError:
+            pass
+        class _S:
+            def fileno(self):
+                return wfd
+            def write(self, data):
+                return os.write(wfd, data.encode())
+            def flush(self):
+                pass
+        proc = FakeProc(100)
+        proc.stdin = _S()
+        t0 = time.time()
+        kind, detail = server._view_stdin_write_bounded({'proc': proc}, 'reminder\n', 0.2)
+        self.assertEqual(kind, 'zero_submit', detail)
+        self.assertLess(time.time() - t0, 2.0, '有界写入不得长时间阻塞')
+        os.close(rfd); os.close(wfd)
+
+    def test_bounded_write_deadline_blocks_second_chunk(self):
+        # GPT v7 P1-A：首块已部分写出、第二轮 select 可写但已过截止 → 写前检查拦截（不再 os.write）
+        pin = RemindTests._PipeIn()
+        proc = FakeProc(100); proc.stdin = pin
+        minfo = {'proc': proc}
+        seq = [0.0, 0.01, 0.02, 0.05, 0.15]
+        state = {'i': 0}
+        def fake_mono():
+            i = state['i']
+            state['i'] = i + 1
+            return seq[i] if i < len(seq) else seq[-1]
+        writes = []
+        def fake_write(fd, view):
+            writes.append(len(bytes(view)))
+            return 5   # 第一块只写 5 字节（部分写入）
+        with mock.patch.object(server.time, 'monotonic', fake_mono), \
+             mock.patch.object(server.select, 'select', lambda r, w, x, t=None: ([], list(w), [])), \
+             mock.patch.object(server.os, 'write', fake_write):
+            kind, detail = server._view_stdin_write_bounded(minfo, 'x' * 100, 0.1)
+        self.assertEqual(kind, 'uncertain', detail)
+        self.assertIn('超出截止时间', detail)
+        self.assertTrue(minfo.get('stdin_broken'))
+        self.assertEqual(len(writes), 1, '越过截止后不得再调用 os.write')
+        pin.close()
+
+    def test_remind_view_partial_write_marks_broken_and_blocks_next(self):
+        # GPT v3 P1-5：部分写入后必须标记通道损坏，后续写入一律拒绝（不盲写残帧后的流）
+        import io as _io
+        rfd, wfd = os.pipe()
+        os.set_blocking(wfd, False)
+        try:
+            while True:
+                os.write(wfd, b'x' * 4096)
+        except BlockingIOError:
+            pass
+        # 腾出一部分空间：大载荷只能写出一部分，随后管道再次写满 → 部分写入 → uncertain
+        os.read(rfd, 16384)
+        class _S:
+            def fileno(self):
+                return wfd
+            def write(self, data):
+                return os.write(wfd, data.encode())
+            def flush(self):
+                pass
+        proc = FakeProc(100)
+        proc.stdin = _S()
+        minfo = {'proc': proc}
+        kind, detail = server._view_stdin_write_bounded(minfo, 'y' * 200000, 0.3)
+        self.assertEqual(kind, 'uncertain', detail)
+        self.assertTrue(minfo.get('stdin_broken'), '部分写入后必须标记通道损坏')
+        kind2, detail2 = server._view_stdin_write_bounded(minfo, 'z\n', 0.2)
+        self.assertEqual(kind2, 'zero_submit', detail2)
+        self.assertIn('已标记异常', detail2)
+        os.close(rfd); os.close(wfd)
+
+    def test_remind_gen1_no_progress_not_injected(self):
+        # GPT v3 P1-3：gen>=1 且接续后无助手活动 → 视为无进展，不注入提醒（防循环链保持暂停）
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        now = time.time()
+        iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(t))
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['generation'] = 1
+            rec['recent_continues'] = [now - 10.0]
+            server._auto_cfg_write_locked(cfg)
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        act = {'pending': [], 'pending_user': [], 'last_assistant_ts': iso(now - 30), 'last_user_ts': None}
+        r, sent = self._tick_with([w], act=act)
+        self.assertEqual(len(sent), 0, '接续后无进展的窗口不得注入提醒')
+
+    def test_remind_gen1_progress_allowed(self):
+        # 正向：接续后有助手活动（last_asst > last_cont）→ 允许提醒
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        now = time.time()
+        iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(t))
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['generation'] = 1
+            rec['recent_continues'] = [now - 10.0]
+            server._auto_cfg_write_locked(cfg)
+        w = make_win('s1', 100, term=True, raw_status='busy', state='busy', context_pct=85.0)
+        w['context_used'] = 850000; w['context_limit'] = 1000000
+        act = {'pending': [], 'pending_user': [], 'last_assistant_ts': iso(now - 5), 'last_user_ts': None}
+        r, sent = self._tick_with([w], act=act)
+        self.assertEqual(len(sent), 1, '有进展的接续链应允许提醒')
 
     def test_remind_skip_idle_waiting_window(self):
         self.enable(80)
@@ -2409,7 +3014,8 @@ class RemindTests(AutoTestBase):
         server._auto_continue_set({'remind_enabled': False})   # A 发送期间关闭提醒（send 在锁外，可设置）
         gate.set()
         th.join(5.0)
-        self.assertEqual(len(ts1.drain_pipe()), 1)
+        # v4 整改：首字节前再复核（等待可写期间状态变化）→ 已关闭提醒后，A 的未写出意图也被取消
+        self.assertEqual(len(ts1.drain_pipe()), 0, '关闭提醒发生在首字节前，A 也不得再写出')
         self.assertEqual(len(ts2.drain_pipe()), 0, '用户关闭提醒后，后续窗口不得再发送')
 
     def test_remind_record_tx_conflict_no_write(self):

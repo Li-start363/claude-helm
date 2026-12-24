@@ -1960,7 +1960,7 @@ def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False,
         return {'ok': False, 'error': f'启动 CLI 失败: {e}'}
     info = {'sid': sid, 'proc': proc, 'pid': proc.pid, 'cwd': cwd, 'model': model or '',
             'name': name or '', 'via_router': bool(via_router), 'skip_perms': bool(skip_perms),
-            'started': time.time(), 'out_tail': [], 'err_tail': []}
+            'started': time.time(), 'out_tail': [], 'err_tail': [], 'stdin_lock': threading.Lock()}
     try:
         with MANAGED_LOCK:
             MANAGED[sid] = info
@@ -2481,11 +2481,34 @@ def _managed_send(sid, text, images=None, msg_uuid=None):
     # 流式输入支持调用方给定 uuid：CLI 会把它写进转录里的用户消息行，前端据此精确对账（未接收灰 → 接收亮）
     mu = str(msg_uuid) if msg_uuid else str(uuid.uuid4())
     payload = {'type': 'user', 'uuid': mu, 'message': {'role': 'user', 'content': blocks}}
+    # 与阈值提醒共用逐进程写锁：两条来源(用户消息/自动提醒)不得交错写同一 stdin
+    lock = info.get('stdin_lock')
+    acquired = False
+    if lock is not None:
+        try:
+            acquired = lock.acquire(timeout=AUTO_REMIND_SEND_TIMEOUT)
+        except Exception:
+            acquired = False
+        if not acquired:
+            return {'ok': False, 'error': '窗口输入通道正忙（写锁超时），消息未发送'}
     try:
-        info['proc'].stdin.write(json.dumps(payload, ensure_ascii=False) + '\n')
+        if info.get('stdin_broken'):
+            return {'ok': False, 'code': 'stdin_broken', 'error': '窗口输入通道已标记异常（上次部分写入），请重开窗口'}
+        _payload = json.dumps(payload, ensure_ascii=False) + '\n'
+        _n = info['proc'].stdin.write(_payload)
+        if isinstance(_n, int) and _n < len(_payload):
+            info['stdin_broken'] = True
+            return {'ok': False, 'code': 'stdin_broken', 'error': '窗口输入短写（%d/%d），通道已标记异常' % (_n, len(_payload))}
         info['proc'].stdin.flush()
     except Exception as e:
-        return {'ok': False, 'error': str(e)}
+        info['stdin_broken'] = True
+        return {'ok': False, 'code': 'stdin_broken', 'error': '窗口输入写入异常（%s），通道已标记异常' % e}
+    finally:
+        if lock is not None and acquired:
+            try:
+                lock.release()
+            except Exception:
+                pass
     return {'ok': True, 'via': 'stdin', 'message_uuid': mu}
 
 
@@ -9804,11 +9827,21 @@ def _auto_worker(snapshot):
                 AUTO_CONTINUE_RUNTIME['active_key'] = ''
 
 
-def _auto_remind_text(pct, threshold):
-    return ('⏸【阈值提醒·自动接续】本窗口上下文已用约 %.0f%%，达到预设的 %d%% 接续阈值。'
-            '请执行停等：①只完成当前这一个原子步骤，不要开新的多步工作；'
-            '②把任务状态（目标·已完成·下一步·阻塞）写入本任务状态文件与接续包；'
-            '③然后结束本轮回复并停等，等待自动接续接管。' % (pct, threshold))
+def _auto_remind_text(pct, threshold, quota=None):
+    """阈值提醒文案。quota=(本窗口最近30分钟已自动接续次数, 上限)；有值则附带剩余额度说明。"""
+    txt = ('⏸【阈值提醒·自动接续】本窗口上下文已用约 %.0f%%，达到预设的 %d%% 接续阈值。'
+           '请执行停等：①只完成当前这一个原子步骤，不要开新的多步工作；'
+           '②把任务状态（目标·已完成·下一步·阻塞）写入本任务状态文件与接续包；'
+           '③然后结束本轮回复并停等，等待自动接续接管。' % (pct, threshold))
+    if quota:
+        try:
+            used, limit = int(quota[0]), int(quota[1])
+            left = max(0, limit - used)
+            txt += ('（额度：本窗口最近 30 分钟已自动接续 %d 次，上限 %d 次，还剩 %d 次；'
+                    '每次接续满 30 分钟后恢复对应额度）' % (used, limit, left))
+        except Exception as e:
+            _log_err('auto remind quota', e)
+    return txt
 
 
 def _auto_remind_safety_block(w, rec, cfg, now, live_by_sid, act):
@@ -9857,6 +9890,26 @@ def _auto_remind_safety_block(w, rec, cfg, now, live_by_sid, act):
         return 'no_activity', '会话活动信息不可用，不注入提醒'
     if act.get('pending_user'):
         return 'needs_user', '正在等待你操作，不注入提醒'
+    # 防循环联动（GPT 复审 v3 P1-3）：gen>=1 的窗口若在最近一次接续之后没有任何助手活动，
+    # 视为“无工作进展”（正处 chain_paused 语义），一律不注入提醒——防止提醒诱导的回复反过来被
+    # 计为进展而解除防循环暂停。
+    try:
+        gen = int(rec.get('generation') or 0)
+    except Exception:
+        gen = 0
+    if gen >= 1:
+        try:
+            last_asst = _epoch_any(act.get('last_assistant_ts'))
+        except Exception:
+            last_asst = 0.0
+        last_cont = 0.0
+        for t in (rec.get('recent_continues') or []):
+            try:
+                last_cont = max(last_cont, float(t))
+            except Exception:
+                continue
+        if not last_asst or not last_cont or last_asst <= last_cont:
+            return 'no_progress', '接续后无新的助手工作进展，不注入提醒（防循环链保持暂停）'
     return '', ''
 
 
@@ -9959,18 +10012,250 @@ def _auto_remind_candidates(cfg, wins, now):
     return out
 
 
+def _auto_remind_cfg_ok(job, cfg):
+    """配置/登记层复核（可重复调用）：开关、提醒开关、登记 pid、发送意图、事务身份、暂停、限频。"""
+    if not isinstance(cfg, dict) or not cfg.get('enabled') or not bool(cfg.get('remind_enabled', True)):
+        return None
+    rec = (cfg.get('windows') or {}).get(str(job.get('sid') or ''))
+    if not isinstance(rec, dict):
+        return None
+    if str(rec.get('pid')) != str(job.get('pid')):
+        return None
+    if str(rec.get('remind_phase') or '') != 'sending':
+        return None
+    if str(rec.get('remind_txid') or '') != str(job.get('txid') or ''):
+        return None
+    if 'epoch' in job and str(rec.get('epoch') or '') != str(job.get('epoch') or ''):
+        return None
+    if 'slot_id' in job and str(rec.get('slot_id') or '') != str(job.get('slot_id') or ''):
+        return None
+    if 'generation' in job and int(rec.get('generation') or 0) != int(job.get('generation') or 0):
+        return None
+    if str(rec.get('paused_reason') or ''):
+        return None
+    limited, _c, _l = _auto_rate_limited(rec, cfg, time.time())
+    if limited:
+        return None
+    return rec
+
+
+def _auto_remind_prewrite_ok(job):
+    """提交前复核（拿到写锁之后、真正写入之前）：先做实时窗口安全准入，最后再用最新落盘配置复核一次。
+    顺序刻意如此：耗时窗口查询在前，最终配置校验在后，避免“复核期间用户关闭提醒/调高阈值”被旧快照放过。"""
+    try:
+        cfg0 = _auto_cfg_read()
+        if _auto_remind_cfg_ok(job, cfg0) is None:
+            return False
+        try:
+            wins = list_windows().get('windows') or []
+        except Exception:
+            return False
+        matches = [w for w in wins if w.get('sessionId') == str(job.get('sid') or '')
+                   and str(w.get('pid')) == str(job.get('pid')) and w.get('managed')]
+        if len(matches) != 1:
+            return False
+        w = matches[0]
+        if 'term' in job and bool(w.get('term')) != bool(job.get('term')):
+            return False
+        if w.get('raw_status') == 'idle' and w.get('state') == 'waiting':
+            return False
+        if w.get('waitingFor') or w.get('shell_flag') or w.get('api_error'):
+            return False
+        if w.get('state') == 'scheduled':
+            return False
+        br, _bt = _auto_input_block_reason(w, time.time())
+        if br:
+            return False
+        # 最终配置复核（放在耗时查询之后）：重读最新配置与事务身份/限频
+        try:
+            cfg = _auto_cfg_read()
+        except Exception:
+            return False
+        rec = _auto_remind_cfg_ok(job, cfg)
+        if rec is None:
+            return False
+        ex = _auto_window_pct_exact(w)
+        if ex is None:
+            return False
+        try:
+            thr_now = int(cfg.get('threshold') or AUTO_DEFAULT_THRESHOLD)
+        except Exception:
+            return False
+        if ex[0] * 100 < thr_now * ex[1]:
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _view_stdin_write_bounded(minfo, text, timeout, precheck=None):
+    """向视图窗口 stdin 写一行 JSON（有界）：非阻塞 fd + 单调时钟截止 + 按字节推进。
+    失败语义：
+      - 通道已标记 broken（上次部分写入留下一帧残片）→ zero_submit，拒绝继续写入；
+      - 未写入任何字节的超时/不可写/异常 → zero_submit（可重试）；
+      - 部分写入后超时/异常 → uncertain，并把该进程 stdin 标记 broken（防止残帧污染后续消息）。
+    无法取得底层 fd → 直接拒绝提交（不做无界文本回退）。"""
+    proc = minfo.get('proc')
+    if proc is None:
+        return 'zero_submit', '视图窗口进程记录缺失，已取消注入'
+    if minfo.get('stdin_broken'):
+        return 'zero_submit', '视图窗口输入通道已标记异常（上次部分写入），拒绝继续写入'
+    stdin = getattr(proc, 'stdin', None)
+    if stdin is None:
+        return 'zero_submit', '视图窗口输入通道不可用，已取消注入'
+    try:
+        fd = stdin.fileno()
+    except Exception:
+        fd = None
+    if fd is None:
+        return 'zero_submit', '视图窗口输入通道无法取得文件描述符，拒绝非有界写入'
+    raw = text.encode('utf-8')
+    view = memoryview(raw)
+    written = 0
+    deadline = time.monotonic() + float(timeout)
+    try:
+        orig = os.get_blocking(fd)
+    except Exception:
+        return 'zero_submit', '视图窗口输入通道不支持非阻塞写入，未写入任何字节，可重试'
+    try:
+        os.set_blocking(fd, False)
+    except Exception:
+        return 'zero_submit', '视图窗口输入通道无法设为非阻塞，未写入任何字节，可重试'
+    try:
+        try:
+            stdin.flush()
+        except Exception as e:
+            minfo['stdin_broken'] = True
+            return 'uncertain', '视图窗口输入刷新异常（%s），按交付不确定处理' % e
+        while view:
+            remain = deadline - time.monotonic()
+            if remain <= 0:
+                if written == 0:
+                    return 'zero_submit', '视图窗口输入缓冲在 %.0f 秒内不可写，未写入任何字节，可重试' % timeout
+                minfo['stdin_broken'] = True
+                return 'uncertain', '视图窗口输入写入超时（已写 %d/%d 字节），按交付不确定处理' % (written, len(raw))
+            try:
+                _r, sel_w, _x = select.select([], [fd], [], remain)
+            except Exception as e:
+                if written == 0:
+                    return 'zero_submit', '视图窗口可写性检测异常（%s），未写入任何字节，可重试' % e
+                minfo['stdin_broken'] = True
+                return 'uncertain', '视图窗口可写性检测异常（%s；已写 %d/%d），按交付不确定处理' % (e, written, len(raw))
+            if not sel_w:
+                continue
+            if written == 0 and precheck is not None:
+                try:
+                    if not precheck():
+                        return 'zero_submit', '提交前复核未通过（等待可写期间状态变化），未写入任何字节'
+                except Exception:
+                    return 'zero_submit', '提交前复核异常，未写入任何字节'
+            if time.monotonic() >= deadline:
+                if written == 0:
+                    return 'zero_submit', '提交前复核耗时超出截止时间，未写入任何字节'
+                minfo['stdin_broken'] = True
+                return 'uncertain', '视图窗口输入写入超出截止时间（已写 %d/%d 字节），按交付不确定处理' % (written, len(raw))
+            try:
+                n = os.write(fd, view)
+            except BlockingIOError:
+                continue
+            except Exception as e:
+                minfo['stdin_broken'] = True
+                return 'uncertain', '视图窗口输入写入异常（%s；已写 %d/%d），按交付不确定处理' % (e, written, len(raw))
+            if n is None or n <= 0:
+                minfo['stdin_broken'] = True
+                return 'uncertain', '视图窗口写入 0 字节，按交付不确定处理'
+            view = view[n:]
+            written += n
+        return 'ok', ''
+    finally:
+        try:
+            os.set_blocking(fd, orig)
+        except Exception:
+            # 恢复阻塞失败：显式隔离通道（已写出的字节不回退、不重试），保留本次交付判定
+            minfo['stdin_broken'] = True
+            try:
+                _log_err('auto remind restore blocking', 'stdin fd restore failed')
+            except Exception:
+                pass
+
+
+def _auto_remind_deliver_view(minfo, job):
+    """视图托管窗口（-p --input-format stream-json）：经 proc.stdin 投递一条 user 消息。
+    CLI 以 attachment(queued_command) 在步骤边界吸收（不是 user 行，也不打断当前工具）。
+    与 _managed_send 共用逐进程写锁（stdin_lock）；拿到锁后先做提交前复核（登记/开关/限频），
+    再用非阻塞 fd + select + 截止时间做有界写入（覆盖完整写入）。
+    写异常/短写/写超时=交付不确定（禁止自动重发）；进程退出/通道缺失/写锁超时/未写入=零提交（可重试）。"""
+    if minfo.get('stdin_broken'):
+        return {'ok': False, 'zero_submit': True, 'error': '视图窗口输入通道已标记异常（上次部分写入），拒绝继续写入'}
+    proc = minfo.get('proc')
+    if proc is None:
+        return {'ok': False, 'zero_submit': True, 'error': '视图窗口进程记录缺失，已取消注入'}
+    try:
+        if proc.poll() is not None:
+            return {'ok': False, 'zero_submit': True, 'error': '视图窗口进程已退出，已取消注入'}
+    except Exception:
+        return {'ok': False, 'zero_submit': True, 'error': '无法确认视图窗口进程状态，已取消注入'}
+    try:
+        if getattr(proc, 'pid', None) is not None and str(proc.pid) != str(job['pid']):
+            return {'ok': False, 'zero_submit': True, 'error': '视图窗口进程身份不一致，已取消注入'}
+    except Exception:
+        return {'ok': False, 'zero_submit': True, 'error': '无法确认视图窗口进程身份，已取消注入'}
+    stdin = getattr(proc, 'stdin', None)
+    if stdin is None:
+        return {'ok': False, 'zero_submit': True, 'error': '视图窗口输入通道不可用，已取消注入'}
+    payload = {'type': 'user', 'uuid': str(job.get('txid') or uuid.uuid4().hex),
+               'message': {'role': 'user', 'content': [{'type': 'text', 'text': job['text']}]}}
+    data = json.dumps(payload, ensure_ascii=False) + '\n'
+    lock = minfo.get('stdin_lock')
+    acquired = False
+    if lock is not None:
+        try:
+            acquired = lock.acquire(timeout=AUTO_REMIND_SEND_TIMEOUT)
+        except Exception:
+            acquired = False
+        if not acquired:
+            return {'ok': False, 'zero_submit': True,
+                    'error': '视图窗口输入锁在 %.0f 秒内不可用，未写入任何字节，可重试' % AUTO_REMIND_SEND_TIMEOUT}
+    try:
+        try:
+            if proc.poll() is not None:
+                return {'ok': False, 'zero_submit': True, 'error': '视图窗口进程已退出，已取消注入'}
+        except Exception:
+            return {'ok': False, 'zero_submit': True, 'error': '无法确认视图窗口进程状态，已取消注入'}
+        if not _auto_remind_prewrite_ok(job):
+            return {'ok': False, 'zero_submit': True, 'error': '提交前复核未通过（登记/开关/限频已变化），未写入任何字节'}
+        kind, detail = _view_stdin_write_bounded(minfo, data, AUTO_REMIND_SEND_TIMEOUT, precheck=lambda: _auto_remind_prewrite_ok(job))
+        if kind == 'ok':
+            return {'ok': True, 'via': 'stream-json'}
+        if kind == 'zero_submit':
+            return {'ok': False, 'zero_submit': True, 'error': detail}
+        return {'ok': False, 'uncertain': True, 'error': detail}
+    finally:
+        if lock is not None and acquired:
+            try:
+                lock.release()
+            except Exception:
+                pass
+
+
 def _auto_remind_deliver(job):
-    """锁外执行：对已验证的原生终端对象做**有界写入**（GPT v3 P0-3 / 独立评审 #1 整改）：
+    """锁外执行：向已验证的窗口投递停等提醒（身份与通道均绑定，绝不向不确定对象写入）。
+    原生终端(term)：对已验证的终端对象做**有界写入**（GPT v3 P0-3 / 独立评审 #1 整改）：
     不使用可能遗弃写锁的后台线程——限时获取该终端 write_lock（拿不到=他人持有/悬挂→零提交、可重试）；
     持有锁期间用 select 等待可写（限时）后直接 os.write，随后释放锁。
+    视图托管(term=False)：转 _auto_remind_deliver_view 走 stream-json stdin。
     全程有界、不留残留写线程、不遗弃 write_lock；只有可证明零提交的失败才允许重试，
     部分写入/异常一律按交付不确定处理（禁止自动重发，宁可漏发）。"""
     try:
         minfo = _managed_lookup(job['sid'])
     except Exception:
         minfo = None
-    if not isinstance(minfo, dict) or not minfo.get('term') or str(minfo.get('pid')) != str(job['pid']):
-        return {'ok': False, 'zero_submit': True, 'error': '窗口身份已变化或不再是原生终端，已取消注入'}
+    if not isinstance(minfo, dict) or str(minfo.get('pid')) != str(job['pid']):
+        return {'ok': False, 'zero_submit': True, 'error': '窗口身份已变化或已不存在，已取消注入'}
+    if 'term' in job and bool(minfo.get('term')) != bool(job.get('term')):
+        return {'ok': False, 'zero_submit': True, 'error': '窗口形态已变化（终端/视图不一致），已取消注入'}
+    if not minfo.get('term'):
+        return _auto_remind_deliver_view(minfo, job)
     ts = minfo.get('term_obj')
     if ts is None or getattr(ts, 'closed', True):
         return {'ok': False, 'zero_submit': True, 'error': '终端窗口已退出，已取消注入'}
@@ -9993,7 +10278,10 @@ def _auto_remind_deliver(job):
     try:
         if getattr(ts, 'closed', True):
             return {'ok': False, 'zero_submit': True, 'error': '终端窗口已退出，已取消注入'}
+        if not _auto_remind_prewrite_ok(job):
+            return {'ok': False, 'zero_submit': True, 'error': '提交前复核未通过（登记/开关/限频已变化），未写入任何字节'}
         fd = ts.master_fd
+        _t0 = time.monotonic()
         try:
             sel_r, sel_w, _ = select.select([], [fd], [], AUTO_REMIND_SEND_TIMEOUT)
         except Exception as e:
@@ -10001,6 +10289,12 @@ def _auto_remind_deliver(job):
         if not sel_w:
             return {'ok': False, 'zero_submit': True,
                     'error': '终端缓冲在 %.0f 秒内不可写，未写入任何字节，可重试' % AUTO_REMIND_SEND_TIMEOUT}
+        if not _auto_remind_prewrite_ok(job):
+            return {'ok': False, 'zero_submit': True,
+                    'error': '提交前复核未通过（等待期间状态变化），未写入任何字节'}
+        if time.monotonic() - _t0 >= AUTO_REMIND_SEND_TIMEOUT:
+            return {'ok': False, 'zero_submit': True,
+                    'error': '终端提交前复核耗时超出截止时间，未写入任何字节'}
         try:
             n = os.write(fd, data)
         except Exception as e:
@@ -10147,19 +10441,10 @@ def _auto_remind_process_one(sid, now):
             if not _auto_cfg_write_locked(cfg):
                 return '保存阈值提醒状态失败'
             return ''    # 实时准入不通过：取消（暂停/等待操作/草稿等）
-        if not w.get('term'):
-            rec['reminded_ts'] = now
-            rec['reminded_threshold'] = thr
-            rec['reminded_at_pct'] = round(ex[2], 1)
-            rec['remind_phase'] = 'skipped'
-            _auto_add_event_locked(cfg, 'remind_skipped',
-                                   '视图托管窗口不支持回合中提醒，已跳过（上下文 %.1f%%）' % ex[2],
-                                   old_sid=sid, old_pid=rec.get('pid'), pct=round(ex[2], 1), threshold=thr,
-                                   slot_id=rec.get('slot_id'), generation=rec.get('generation'), phase='remind')
-            if not _auto_cfg_write_locked(cfg):
-                return '保存阈值提醒状态失败'
-            return ''
         # 通过全部实时校验：落注入意图（事务标识随意图持久化，回写时比对）
+        _limited, _rcount, _rlimit = _auto_rate_limited(rec, cfg, now)
+        if _limited:
+            return ''    # 双重保险：与安全准入同源复核限频，达上限绝不投递
         rec['reminded_ts'] = now
         rec['reminded_threshold'] = thr
         rec['reminded_at_pct'] = None
@@ -10168,7 +10453,8 @@ def _auto_remind_process_one(sid, now):
         rec['remind_txid'] = txid
         job = {'sid': sid, 'pid': str(rec.get('pid')), 'epoch': str(rec.get('epoch') or ''),
                'generation': int(rec.get('generation') or 0), 'slot_id': str(rec.get('slot_id') or ''),
-               'thr': thr, 'pct': round(ex[2], 1), 'text': _auto_remind_text(ex[2], thr),
+               'thr': thr, 'pct': round(ex[2], 1), 'term': bool(w.get('term')),
+               'text': _auto_remind_text(ex[2], thr, quota=(_rcount, _rlimit)),
                'label': str(w.get('label') or sid[:8]), 'txid': txid}
         if not _auto_cfg_write_locked(cfg):
             return '保存阈值提醒意图失败'
