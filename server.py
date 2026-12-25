@@ -1139,6 +1139,28 @@ def _save_window_titles(titles):
         _log_err('save_window_titles', e)
 
 
+def _migrate_window_title(old_sid, new_sid):
+    """窗口接续/替换后：把用户在总览里给旧窗口自定义的标题继承给新窗口（用户编辑的优先，不自动生成）。
+    旧窗口没有自定义标题时什么都不做（新窗口照旧自动生成标题）。返回迁移后的标题，没有则返回 ''。"""
+    old_sid = str(old_sid or '').strip()
+    new_sid = str(new_sid or '').strip()
+    if not old_sid or not new_sid or old_sid == new_sid:
+        return ''
+    try:
+        with TITLE_LOCK:
+            titles = _load_window_titles()
+            t = titles.get(old_sid)
+            if not t:
+                return ''
+            titles[new_sid] = t
+            titles.pop(old_sid, None)
+            _save_window_titles(titles)
+        return t
+    except Exception as e:
+        _log_err('migrate window title', e)
+        return ''
+
+
 def _set_window_title(d):
     sid = str(d.get('sessionId') or '').strip()
     if not sid:
@@ -9773,6 +9795,8 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
                              event_status='failed')
         except Exception:
             pass
+    # 用户在总览里编辑的自定义标题跟随新窗口（编辑过的为主，不自动生成；没编辑过则照旧自动生成）
+    _migrate_window_title(sid, new_sid)
     res['replaced'] = sid
     res['replaced_pid'] = old_pid
     res['term'] = term
@@ -11326,6 +11350,7 @@ def _continuation_apply(d):
         if not sres.get('ok'):
             _discard_managed(new_sid)
             return {'ok': False, 'error': '接续提示词发送失败：' + str(sres.get('error') or sres.get('code'))}
+        _migrate_window_title(sid, new_sid)
         res['replaced'] = sid
         res['killed_external'] = True
         return res

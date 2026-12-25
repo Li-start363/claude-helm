@@ -695,6 +695,49 @@ class ReplaceTests(AutoTestBase):
         self.assertEqual(nr['epoch'], old_rec['epoch'])
         self.assertEqual(nr['term'], False)
 
+    def test_replace_migrates_custom_window_title(self):
+        # 2026-12-25 用户令：总览里编辑的自定义标题在「本窗接续/自动接续替换」后跟随新窗口，不被自动生成标题覆盖
+        self.enable(80)
+        self.enroll('s1', 100)
+        old_cfg = server.WINDOW_TITLES_CFG
+        server.WINDOW_TITLES_CFG = self.tdir / 'window_titles.json'
+        try:
+            r = server._set_window_title({'sessionId': 's1', 'title': '论文2 投稿收尾'})
+            self.assertTrue(r.get('ok'), r)
+            res, proc, _, close_calls = self._run_replace(auto=True)
+            self.assertTrue(res.get('ok'), res)
+            titles = server._load_window_titles()
+            self.assertEqual(titles.get('new-s1'), '论文2 投稿收尾')
+            self.assertNotIn('s1', titles)
+        finally:
+            server.WINDOW_TITLES_CFG = old_cfg
+
+    def test_term_replace_migrates_custom_window_title(self):
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        old_cfg = server.WINDOW_TITLES_CFG
+        server.WINDOW_TITLES_CFG = self.tdir / 'window_titles.json'
+        try:
+            server._set_window_title({'sessionId': 's1', 'title': '窗口B 夜班'})
+            res, proc, _, close_calls = self._run_replace(term=True, auto=True)
+            self.assertTrue(res.get('ok'), res)
+            self.assertEqual(server._load_window_titles().get('new-s1'), '窗口B 夜班')
+        finally:
+            server.WINDOW_TITLES_CFG = old_cfg
+
+    def test_replace_without_custom_title_keeps_auto_title(self):
+        # 没在总览里编辑过标题 → 替换后不写自定义标题（照旧自动生成）
+        self.enable(80)
+        self.enroll('s1', 100)
+        old_cfg = server.WINDOW_TITLES_CFG
+        server.WINDOW_TITLES_CFG = self.tdir / 'window_titles.json'
+        try:
+            res, proc, _, close_calls = self._run_replace(auto=True)
+            self.assertTrue(res.get('ok'), res)
+            self.assertEqual(server._load_window_titles(), {})
+        finally:
+            server.WINDOW_TITLES_CFG = old_cfg
+
     def test_term_success_keeps_term_and_termobj_identity(self):
         self.enable(80)
         self.enroll('s1', 100, term=True)
