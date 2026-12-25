@@ -58,6 +58,44 @@ SETTINGS_PATH = HOME / '.claude' / 'settings.json'
 HERE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent)))
 STATIC = HERE / 'static'
 VENDOR = HERE / 'vendor'
+
+
+def _augment_user_path():
+    """从 Finder/launchd 启动时 PATH 只有 /usr/bin:/bin:/usr/sbin:/sbin，
+    托管窗口里的 claude 拉 MCP 服务器（uvx / npx）会 ENOENT → 掉线。
+    启动时把用户工具目录补进本进程 PATH，所有子进程（视图/原生终端窗口）自动继承。"""
+    if IS_WIN:
+        return []
+    extra = [
+        str(HOME / '.local' / 'bin'),
+        '/opt/homebrew/bin',
+        '/opt/homebrew/sbin',
+        '/usr/local/bin',
+        '/usr/local/sbin',
+        str(HOME / '.npm-global' / 'bin'),
+    ]
+    try:
+        nvm = HOME / '.nvm' / 'versions' / 'node'
+        if nvm.is_dir():
+            for d in sorted(nvm.iterdir(), reverse=True):
+                extra.append(str(d / 'bin'))
+    except Exception:
+        pass
+    cur = [p for p in (os.environ.get('PATH') or '').split(os.pathsep) if p]
+    seen = set(cur)
+    add = []
+    for p in extra:
+        if p not in seen and os.path.isdir(p):
+            seen.add(p)
+            add.append(p)
+    if add:
+        os.environ['PATH'] = os.pathsep.join(cur + add)
+    return add
+
+
+_augment_user_path()
+
+
 def _find_claude_bin():
     cands = [
         HOME / '.local' / 'bin' / 'claude',

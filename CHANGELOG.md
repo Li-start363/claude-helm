@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.3.11（2026-12-25 · 启动 PATH 补齐：托管窗口里的 MCP 不再 ENOENT 掉线）
+
+- 修复：**从 Finder/launchd 启动 Helm 时，托管窗口里基于 `uvx`/`npx` 的 MCP 服务器全部连不上（掉线）**——GUI 进程 PATH 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，视图窗口与原生终端窗口里的 claude 继承后找不到 `uvx`、`npx`（ENOENT），arxiv、playwright、tavily、mac-gui、peekaboo 等 MCP 启动即失败。`server.py` 启动时新增 `_augment_user_path()`：把已存在的用户工具目录（`~/.local/bin`、`/opt/homebrew/bin`、`/opt/homebrew/sbin`、`/usr/local/bin`、`~/.npm-global/bin`、`~/.nvm/versions/node/*/bin` 等）补进本进程 PATH，所有子进程自动继承；不改 `~/.claude.json`、不改用户配置。本次只改这一处。
+- 测试：新增 `tests/test_boot_path.py` 3 项（import 后 PATH 含已有工具目录且无重复；最小 PATH 下幂等补齐且不补不存在目录；已安装时 `shutil.which` 能解析 `uvx`/`npx`）；全量测试通过。
+
 ## v1.3.10（2026-12-25 · 修复阈值提醒未提交 + 误报「终端里有未提交输入」）
 
 - 修复：**阈值提醒写进 PTY 后没有提交**——Claude Code TUI 把一次性到达的长文本当粘贴，同包末尾的 `\r` 不触发提交，提醒文本停在输入框里等用户手动回车（2026-12-25 实证：12-24 起 4 次提醒里 3 次模型从未收到、1 次靠用户按回车才发出）。终端路径改为分两笔写：先写文本、间隔 `AUTO_REMIND_SUBMIT_GAP=0.3s`、再单独写 `\r`（真身探针：80ms 即够）；文本已写但回车未送达 → 记交付不确定并标脏输入（禁止重发、不替换带残留文本的窗口）；首字节前失败仍零提交可重试。`_managed_send` 终端分支（/compact、跨会话发消息）同步改为分两笔写。
