@@ -62,6 +62,8 @@ class FakeTerm:
         self.writes = []
         self._rd, self.master_fd = os.pipe()   # (读端, 写端)：deliver 经写端 os.write
         self.write_lock = threading.Lock()
+        self.input_dirty = False
+        self.last_input_at = 0.0
 
     def write(self, data):
         if self.closed:
@@ -520,6 +522,27 @@ class EvalTests(AutoTestBase):
         ok2, code2, _ = self.patched_eval(w, rec, cfg, act, pending=True)
         self.assertFalse(ok2)
         self.assertEqual(code2, 'pending_queue')
+
+    def test_term_input_protocol_reply_not_dirty(self):
+        # 2026-12-25 实证：Claude Code 启动即开 ?1004h 并查询 DA1；xterm.js 的焦点报告/DA/DSR/DECRQM/OSC
+        # 应答走同一条 onData 通道，若当成用户键入就会误报「终端里有未提交输入」挡住自动接续
+        ts = server.TermSession('s1', FakeProc(), 0)
+        ts.write = lambda data: True
+        with mock.patch.object(server, '_term_get', lambda sid: ts):
+            for seq in ('\x1b[I', '\x1b[O', '\x1b[?1;2c', '\x1b[>0;276;0c', '\x1b[1;1R',
+                        '\x1b[?2026;2$y', '\x1b]11;rgb:1a1a/1a1a/1a1a\x07'):
+                r = server._term_input('s1', base64.b64encode(seq.encode('latin-1')).decode())
+                self.assertTrue(r.get('ok'), seq)
+                self.assertTrue(r.get('reply'), seq)
+                self.assertFalse(ts.input_dirty, '协议应答不得标脏：%r' % seq)
+                self.assertEqual(ts.last_input_at, 0.0, '协议应答不得刷新输入时间：%r' % seq)
+            # 应答与真实键入混在一起 → 仍按用户键入保守处理
+            r = server._term_input('s1', base64.b64encode(b'\x1b[Iabc').decode())
+            self.assertTrue(r.get('ok'))
+            self.assertFalse(r.get('reply'))
+            self.assertTrue(ts.input_dirty, '混有真实键入必须标脏')
+            self.assertTrue(server._term_input('s1', base64.b64encode(b'\r').decode()).get('ok'))
+            self.assertFalse(ts.input_dirty)
 
     def test_term_input_tracking(self):
         ts = server.TermSession('s1', FakeProc(), 0)
@@ -1932,7 +1955,9 @@ class RemindTests(AutoTestBase):
              mock.patch.object(server, '_transcript_activity', lambda p: act):
             r = server._auto_continue_tick()
         for sid, ts in term_objs.items():
-            for txt in ts.drain_pipe():
+            # 文本与回车分两笔写入（防 TUI 把长文本当粘贴不提交）：同一窗口的字节按序拼回一条
+            txt = ''.join(ts.drain_pipe())
+            if txt:
                 sent.append((sid, txt))
             for data in getattr(ts, 'writes', []):
                 sent.append((sid, data.decode('utf-8', 'replace')))
@@ -1956,6 +1981,98 @@ class RemindTests(AutoTestBase):
         self.assertEqual(len(sent), 0, '同档不得重复提醒')
         cfg = server._auto_cfg_read()
         self.assertTrue(any(e.get('status') == 'reminded' for e in cfg['events']))
+
+    def test_term_remind_splits_text_and_enter(self):
+        # 2026-12-25 真身实测：Claude Code TUI 把一次性到达的长文本当粘贴，同包末尾的 \r 不触发提交
+        # （文本停在输入框里等用户手动回车）；提醒必须分两笔写：先文本、间隔、再单独 \r
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        cfg = server._auto_cfg_read(); rec = cfg['windows']['s1']
+        ts = FakeTerm()
+        job = {'sid': 's1', 'pid': '100', 'epoch': rec['epoch'], 'slot_id': rec['slot_id'],
+               'generation': rec['generation'], 'thr': 80, 'pct': 85.0,
+               'text': '⏸【阈值提醒·自动接续】测试文本' * 3, 'txid': 'tx1', 'term': True}
+        calls = []
+        orig = server._pty_write_bounded
+        def rec_write(fd, data, deadline):
+            calls.append((bytes(data), time.monotonic()))
+            return orig(fd, data, deadline)
+        with mock.patch.object(server, '_auto_remind_prewrite_ok', lambda j: True), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: {'term': True, 'pid': 100, 'term_obj': ts}), \
+             mock.patch.object(server, '_pty_write_bounded', rec_write), \
+             mock.patch.object(server, 'AUTO_REMIND_SUBMIT_GAP', 0.05):
+            res = server._auto_remind_deliver(job)
+        self.assertTrue(res.get('ok'), res)
+        self.assertEqual(len(calls), 2, '必须文本与回车分两笔写')
+        self.assertEqual(calls[0][0], job['text'].encode('utf-8'))
+        self.assertEqual(calls[1][0], b'\r')
+        self.assertGreaterEqual(calls[1][1] - calls[0][1], 0.04, '两笔之间必须留出粘贴判定窗口')
+        self.assertEqual(''.join(ts.drain_pipe()), job['text'] + '\r')
+        self.assertFalse(ts.input_dirty)
+
+    def test_term_remind_enter_failure_uncertain_and_dirty(self):
+        # 文本已进输入框但回车未送达：交付不确定（禁止重发），且必须标脏（防自动接续把带残留文本的窗口替换掉）
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        cfg = server._auto_cfg_read(); rec = cfg['windows']['s1']
+        ts = FakeTerm()
+        job = {'sid': 's1', 'pid': '100', 'epoch': rec['epoch'], 'slot_id': rec['slot_id'],
+               'generation': rec['generation'], 'thr': 80, 'pct': 85.0,
+               'text': '⏸【阈值提醒·自动接续】测试', 'txid': 'tx1', 'term': True}
+        seq = {'n': 0}
+        def fake_write(fd, data, deadline):
+            seq['n'] += 1
+            if seq['n'] == 1:
+                return 'ok', len(data), ''
+            return 'zero', 0, '终端缓冲在截止时间内不可写'
+        with mock.patch.object(server, '_auto_remind_prewrite_ok', lambda j: True), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: {'term': True, 'pid': 100, 'term_obj': ts}), \
+             mock.patch.object(server, '_pty_write_bounded', fake_write), \
+             mock.patch.object(server, 'AUTO_REMIND_SUBMIT_GAP', 0.01):
+            res = server._auto_remind_deliver(job)
+        self.assertFalse(res.get('ok'))
+        self.assertTrue(res.get('uncertain'))
+        self.assertFalse(res.get('zero_submit'))
+        self.assertTrue(ts.input_dirty, '文本留在输入框里必须标脏')
+
+    def test_term_remind_text_zero_submit_retryable(self):
+        # 文本首字节前就写不进：零提交（可重试），不得标脏
+        self.enable(80)
+        self.enroll('s1', 100, term=True)
+        with server.AUTO_CONTINUE_LOCK:
+            cfg = server._auto_cfg_read_locked()
+            rec = cfg['windows']['s1']
+            rec['remind_phase'] = 'sending'
+            rec['remind_txid'] = 'tx1'
+            rec['remind_threshold'] = 80
+            server._auto_cfg_write_locked(cfg)
+        cfg = server._auto_cfg_read(); rec = cfg['windows']['s1']
+        ts = FakeTerm()
+        job = {'sid': 's1', 'pid': '100', 'epoch': rec['epoch'], 'slot_id': rec['slot_id'],
+               'generation': rec['generation'], 'thr': 80, 'pct': 85.0,
+               'text': '⏸【阈值提醒·自动接续】测试', 'txid': 'tx1', 'term': True}
+        with mock.patch.object(server, '_auto_remind_prewrite_ok', lambda j: True), \
+             mock.patch.object(server, '_managed_lookup', lambda sid: {'term': True, 'pid': 100, 'term_obj': ts}), \
+             mock.patch.object(server, '_pty_write_bounded', lambda fd, data, deadline: ('zero', 0, '不可写')):
+            res = server._auto_remind_deliver(job)
+        self.assertFalse(res.get('ok'))
+        self.assertTrue(res.get('zero_submit'))
+        self.assertFalse(res.get('uncertain'))
+        self.assertFalse(ts.input_dirty, '零提交不得标脏')
 
     def test_remind_disabled_no_send(self):
         self.enable(80)

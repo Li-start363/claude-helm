@@ -2404,6 +2404,39 @@ def _term_resume(sid, pid=None):
     return res
 
 
+_TERM_REPLY_RE = re.compile(
+    r'(?:'
+    r'\x1b\[[IO]'                                     # 焦点进出报告（DECSET 1004）
+    r'|\x1b\[\?[0-9;]*c'                              # DA1 应答
+    r'|\x1b\[>[0-9;]*c'                               # DA2 应答
+    r'|\x1b\[[0-9]+;[0-9]+R'                          # 光标位置报告（DSR）
+    r'|\x1b\[\??[0-9;]+\$y'                           # DECRQM 应答
+    r'|\x1b\][0-9]+;rgb:[0-9a-fA-F/]+(?:\x07|\x1b\\)'  # OSC 10/11/12 颜色应答
+    r'|\x1b\[[0-9;]+t'                                # 窗口尺寸/单元尺寸报告
+    r')'
+)
+
+
+def _term_is_protocol_reply(raw):
+    """判断一段终端输入是否只是终端仿真器对 TUI 查询的协议应答（不是用户键入）。
+    xterm.js 的焦点报告(1004)/DA1/DA2/DSR/DECRQM/OSC 颜色应答与用户输入走同一条 onData 通道；
+    若当成用户键入，点一下终端或切走焦点就会被误判成「终端里有未提交输入」，挡住自动接续
+    （2026-12-25 实证：Claude Code 启动即开 ?1004h 并查询 DA1）。"""
+    if not raw:
+        return False
+    try:
+        s = bytes(raw).decode('latin-1')
+    except Exception:
+        return False
+    pos = 0
+    while pos < len(s):
+        m = _TERM_REPLY_RE.match(s, pos)
+        if not m:
+            return False
+        pos = m.end()
+    return pos == len(s)
+
+
 def _term_input(sid, data_b64):
     ts = _term_get(str(sid or ''))
     if ts is None:
@@ -2418,6 +2451,9 @@ def _term_input(sid, data_b64):
         return {'ok': False, 'error': '输入为空或过大'}
     if not ts.write(raw):
         return {'ok': False, 'code': 'not_running', 'error': '写入终端失败'}
+    if _term_is_protocol_reply(raw):
+        # 协议应答照常转发给 PTY，但不是用户键入：不改输入脏标记，也不刷新 last_input_at
+        return {'ok': True, 'reply': True}
     try:
         ts.last_input_at = time.time()
         s = raw.decode('utf-8', 'ignore')
@@ -2463,11 +2499,20 @@ def _managed_send(sid, text, images=None, msg_uuid=None):
         if images:
             return {'ok': False, 'code': 'images_text_only', 'error': '原生终端窗口暂不支持图片消息'}
         ts = info.get('term_obj')
-        if ts is None or ts.closed or not ts.write((text + '\r').encode('utf-8')):
+        if ts is None or ts.closed or not ts.write(text.encode('utf-8')):
             return {'ok': False, 'code': 'not_running', 'error': '终端窗口已退出'}
+        # 文本与回车分两笔写：Claude Code TUI 把一次性到达的长文本当粘贴，同包末尾的 \r 不触发提交，
+        # 文本会停在输入框里等用户手动回车（与阈值提醒同一机制，见 AUTO_REMIND_SUBMIT_GAP）
+        time.sleep(AUTO_REMIND_SUBMIT_GAP)
+        if ts.closed or not ts.write(b'\r'):
+            try:
+                ts.input_dirty = True    # 文本已进输入框但未提交
+            except Exception:
+                pass
+            return {'ok': False, 'code': 'submit_failed', 'error': '文本已写入但回车未送达（可能停在输入框）'}
         try:
             ts.last_input_at = time.time()
-            ts.input_dirty = False   # 末尾带 \r 视为提交
+            ts.input_dirty = False   # 文本与回车均已送达，视为已提交
         except Exception:
             pass
         return {'ok': True, 'via': 'pty', 'message_uuid': str(msg_uuid) if msg_uuid else ''}
@@ -8084,6 +8129,8 @@ AUTO_RECENT_KEEP = 12               # 保留的接续历史条数：必须 ≥ A
 AUTO_REMIND_MIN_DROP = 15          # 阈值提醒重臂：用量回落到阈值减这么多（百分点）以下才允许再次提醒（含恰好15点）
 AUTO_REMIND_COOLDOWN_SECONDS = 600.0  # 同一窗口同档两次尝试的最小间隔（改档/重臂=新周期不受限）
 AUTO_REMIND_SEND_TIMEOUT = 5.0     # 单次终端写入的等待上限（秒）；超时按交付不确定处理，禁止自动重发
+AUTO_REMIND_SUBMIT_GAP = 0.3       # 提醒文本与回车分两笔写入的间隔（秒）：Claude Code TUI 把一次性到达的长文本
+                                   # 当粘贴，同包末尾的 \r 不触发提交（2026-12-25 真身探针：80ms 即够，留 0.3s 余量）
 AUTO_PROCESS_START = time.time()
 AUTO_REPLACE_LOCK = threading.Lock()   # 手动/自动接续替换串行化
 
@@ -10238,6 +10285,34 @@ def _auto_remind_deliver_view(minfo, job):
                 pass
 
 
+def _pty_write_bounded(fd, data, deadline):
+    """在单调时钟截止时间内把 data 全部写入 fd（select 等可写 + 循环处理短写/中断）。
+    返回 (state, written, error)：state ∈ {'ok','zero','partial','error'}；
+    zero=一个字节都没写（可重试），partial=写了部分字节（交付不确定），error=首字节前异常（不确定）。"""
+    total = 0
+    n = len(data)
+    while total < n:
+        remain = deadline - time.monotonic()
+        if remain <= 0:
+            return ('partial' if total else 'zero'), total, '写入截止时间已到'
+        try:
+            _, sel_w, _ = select.select([], [fd], [], remain)
+        except Exception as e:
+            return ('partial' if total else 'error'), total, '终端可写性检测异常（%s）' % e
+        if not sel_w:
+            return ('partial' if total else 'zero'), total, '终端缓冲在截止时间内不可写'
+        try:
+            k = os.write(fd, data[total:])
+        except InterruptedError:
+            continue
+        except Exception as e:
+            return ('partial' if total else 'error'), total, '终端写入异常（%s）' % e
+        if k is None or k <= 0:
+            return ('partial' if total else 'error'), total, '终端写入 0 字节'
+        total += k
+    return 'ok', total, ''
+
+
 def _auto_remind_deliver(job):
     """锁外执行：向已验证的窗口投递停等提醒（身份与通道均绑定，绝不向不确定对象写入）。
     原生终端(term)：对已验证的终端对象做**有界写入**（GPT v3 P0-3 / 独立评审 #1 整改）：
@@ -10259,7 +10334,7 @@ def _auto_remind_deliver(job):
     ts = minfo.get('term_obj')
     if ts is None or getattr(ts, 'closed', True):
         return {'ok': False, 'zero_submit': True, 'error': '终端窗口已退出，已取消注入'}
-    data = (job['text'] + '\r').encode('utf-8')
+    text_b = job['text'].encode('utf-8')
     lock = getattr(ts, 'write_lock', None)
     if lock is None or getattr(ts, 'master_fd', None) is None:
         return {'ok': False, 'uncertain': True, 'error': '终端无写锁或主 fd 信息，按交付不确定处理'}
@@ -10295,15 +10370,30 @@ def _auto_remind_deliver(job):
         if time.monotonic() - _t0 >= AUTO_REMIND_SEND_TIMEOUT:
             return {'ok': False, 'zero_submit': True,
                     'error': '终端提交前复核耗时超出截止时间，未写入任何字节'}
-        try:
-            n = os.write(fd, data)
-        except Exception as e:
-            return {'ok': False, 'uncertain': True, 'error': '终端写入异常（%s），按交付不确定处理' % e}
-        if n is None or n <= 0:
-            return {'ok': False, 'uncertain': True, 'error': '终端写入 0 字节，按交付不确定处理'}
-        if n < len(data):
+        deadline = _t0 + AUTO_REMIND_SEND_TIMEOUT
+        state, n, err = _pty_write_bounded(fd, text_b, deadline)
+        if state == 'zero':
+            return {'ok': False, 'zero_submit': True,
+                    'error': '终端未写入任何字节（%s），可重试' % err}
+        if state != 'ok':
+            try:
+                ts.input_dirty = True    # 文本已部分进入输入框：保守视为未提交输入
+            except Exception:
+                pass
             return {'ok': False, 'uncertain': True,
-                    'error': '终端短写（%d/%d，可能已提交部分字节），按交付不确定处理' % (n, len(data))}
+                    'error': '终端写入提醒文本失败（%s，已写 %d/%d 字节），按交付不确定处理' % (err, n, len(text_b))}
+        # 文本与回车必须分两笔写：Claude Code TUI 把一次性到达的长文本当粘贴，同包末尾的 \r 不触发提交，
+        # 文本会停在输入框里等用户手动回车（2026-12-25 真身探针证实：长文本同包 \r 不提交，分笔即提交）。
+        # 留出粘贴判定窗口后再单独发 \r；文本已进输入框后必须把这次提交走完（不再因复核取消而留半截）。
+        time.sleep(AUTO_REMIND_SUBMIT_GAP)
+        state2, n2, err2 = _pty_write_bounded(fd, b'\r', time.monotonic() + AUTO_REMIND_SEND_TIMEOUT)
+        if state2 != 'ok':
+            try:
+                ts.input_dirty = True    # 文本已进输入框但未提交：让输入保护看见
+            except Exception:
+                pass
+            return {'ok': False, 'uncertain': True,
+                    'error': '提醒文本已写入但回车未送达（%s，已写 %d/1 字节），按交付不确定处理' % (err2, n2)}
         try:
             ts.last_input_at = time.time()
             ts.input_dirty = False
