@@ -635,6 +635,9 @@ class ReplaceTests(AutoTestBase):
 
         close_calls = []
 
+        def fake_term_get(sid):
+            return new_info.get('term_obj') if sid == 'new-s1' else term_obj
+
         def close_owned(sid, pid, term_obj_=None):
             close_calls.append((sid, pid, term_obj_))
             if close_result:
@@ -647,6 +650,8 @@ class ReplaceTests(AutoTestBase):
              mock.patch.object(server, '_spawn_preflight', lambda cwd, via: ''), \
              mock.patch.object(server, '_spawn_managed', spawn_managed), \
              mock.patch.object(server, '_term_spawn', term_spawn), \
+             mock.patch.object(server, '_term_get', fake_term_get), \
+             mock.patch.object(server, '_term_deliver_initial_prompt', lambda ts, prompt, **kw: {'ok': True}), \
              mock.patch.object(server, '_managed_send', lambda sid, text, **kw: {'ok': True, 'via': 'stdin'}), \
              mock.patch.object(server, '_auto_confirm_delivery', lambda sid, pid, prompt, timeout=None: confirm), \
              mock.patch.object(server, '_auto_close_owned', close_owned), \

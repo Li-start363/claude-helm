@@ -42,17 +42,49 @@ class InterruptSessionTests(unittest.TestCase):
         self.assertEqual(r.get('code'), 'target_mismatch')
         self.assertEqual(stdin.getvalue(), '')
 
-    def test_external_sends_sigint_after_identity_check(self):
+    def test_external_interrupts_after_identity_check(self):
+        rec = {'sessionId': 's2', 'pid': 4321, 'procStart': 'x'}
+        killed = []
+        if sys.platform.startswith('win'):
+            import win_bridge
+            esc_calls = []
+            with mock.patch.object(server, '_managed_lookup', lambda sid: None), \
+                 mock.patch.object(server, '_live_records_for_sid', lambda sid: [rec]), \
+                 mock.patch.object(server, '_verify_external_pid', lambda rec, sid, pid_s, expected_start=None: ''), \
+                 mock.patch.object(win_bridge, 'try_console_esc', lambda pid: (esc_calls.append(pid) or (True, ''))), \
+                 mock.patch.object(server.os, 'kill', lambda pid, sig: killed.append((pid, sig))):
+                r = server.interrupt_session('s2', pid=4321)
+            self.assertTrue(r.get('ok'))
+            self.assertEqual(r.get('via'), 'console-esc')
+            self.assertEqual(esc_calls, [4321])
+            self.assertEqual(killed, [], 'Windows 外部中断绝不可调用 os.kill 强杀进程')
+        else:
+            with mock.patch.object(server, '_managed_lookup', lambda sid: None), \
+                 mock.patch.object(server, '_live_records_for_sid', lambda sid: [rec]), \
+                 mock.patch.object(server, '_verify_external_pid', lambda rec, sid, pid_s, expected_start=None: ''), \
+                 mock.patch.object(server.os, 'kill', lambda pid, sig: killed.append((pid, sig))):
+                r = server.interrupt_session('s2', pid=4321)
+            self.assertTrue(r.get('ok'))
+            self.assertEqual(r.get('via'), 'signal')
+            self.assertEqual(killed, [(4321, signal.SIGINT)])
+
+    def test_external_interrupt_console_unsupported_never_kills(self):
+        if not sys.platform.startswith('win'):
+            self.skipTest('Windows 专属：验证控制台中断不支持时不误杀外部进程')
+        import win_bridge
         rec = {'sessionId': 's2', 'pid': 4321, 'procStart': 'x'}
         killed = []
         with mock.patch.object(server, '_managed_lookup', lambda sid: None), \
              mock.patch.object(server, '_live_records_for_sid', lambda sid: [rec]), \
-             mock.patch.object(server, '_verify_external_pid', lambda rec, sid, pid_s, expected_start=None: ''), \
-             mock.patch.object(server.os, 'kill', lambda pid, sig: killed.append((pid, sig))):
+             mock.patch.object(server, '_verify_external_pid', lambda *a, **k: ''), \
+             mock.patch.object(win_bridge, 'try_console_esc', lambda pid: (False, 'ConPTY 拒绝附加')), \
+             mock.patch.object(server.os, 'kill', lambda pid, sig: killed.append((pid, sig))), \
+             mock.patch.object(win_bridge, 'terminate_tree', lambda pid: killed.append(('term', pid))):
             r = server.interrupt_session('s2', pid=4321)
-        self.assertTrue(r.get('ok'))
-        self.assertEqual(r.get('via'), 'signal')
-        self.assertEqual(killed, [(4321, signal.SIGINT)])
+        self.assertFalse(r.get('ok'))
+        self.assertEqual(r.get('code'), 'interrupt_console_unsupported')
+        self.assertIn('未结束目标进程', r.get('error') or '')
+        self.assertEqual(killed, [])
 
     def test_external_identity_mismatch_no_signal(self):
         rec = {'sessionId': 's2', 'pid': 4321}
@@ -77,16 +109,25 @@ class InterruptSessionTests(unittest.TestCase):
 class CloseExternalTests(unittest.TestCase):
     def test_close_external_success(self):
         rec = {'sessionId': 's2', 'pid': 4321}
-        killed = []
-        with mock.patch.object(server, '_managed_lookup', lambda sid: None), \
+        killed, terms = [], []
+        term_patch = None
+        if sys.platform.startswith('win'):
+            import win_bridge
+            term_patch = mock.patch.object(win_bridge, 'terminate_tree', lambda pid: terms.append(pid) or True)
+        else:
+            term_patch = mock.patch.object(server.os, 'kill', lambda pid, sig: killed.append((pid, sig)))
+        with term_patch, \
+             mock.patch.object(server, '_managed_lookup', lambda sid: None), \
              mock.patch.object(server, '_live_records_for_sid', lambda sid: [rec]), \
              mock.patch.object(server, '_verify_external_pid', lambda *a, **k: ''), \
-             mock.patch.object(server.os, 'kill', lambda pid, sig: killed.append((pid, sig))), \
              mock.patch.object(server, '_pid_alive', lambda pid: False):
             r = server.close_session('s2', pid=4321)
         self.assertTrue(r.get('ok'))
         self.assertTrue(r.get('external'))
-        self.assertEqual(killed, [(4321, signal.SIGTERM)])
+        if sys.platform.startswith('win'):
+            self.assertEqual(terms, [4321])
+        else:
+            self.assertEqual(killed, [(4321, signal.SIGTERM)])
 
     def test_close_external_rejects_bad_identity(self):
         rec = {'sessionId': 's2', 'pid': 4321}
@@ -110,10 +151,16 @@ class CloseExternalTests(unittest.TestCase):
 
     def test_close_external_still_alive_reports_failure(self):
         rec = {'sessionId': 's2', 'pid': 4321}
-        with mock.patch.object(server, '_managed_lookup', lambda sid: None), \
+        term_patch = None
+        if sys.platform.startswith('win'):
+            import win_bridge
+            term_patch = mock.patch.object(win_bridge, 'terminate_tree', lambda pid: True)
+        else:
+            term_patch = mock.patch.object(server.os, 'kill', lambda pid, sig: None)
+        with term_patch, \
+             mock.patch.object(server, '_managed_lookup', lambda sid: None), \
              mock.patch.object(server, '_live_records_for_sid', lambda sid: [rec]), \
              mock.patch.object(server, '_verify_external_pid', lambda *a, **k: ''), \
-             mock.patch.object(server.os, 'kill', lambda pid, sig: None), \
              mock.patch.object(server, '_pid_alive', lambda pid: True):
             r = server.close_session('s2', pid=4321)
         self.assertFalse(r.get('ok'))

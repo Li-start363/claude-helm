@@ -642,6 +642,7 @@ details.tool, details.thinking { margin-left: 35px; }
 .emoji-btn { border: none; background: transparent; font-size: 20px; padding: 4px; border-radius: 7px; cursor: pointer; line-height: 1.2; }
 .emoji-btn:hover { background: var(--accent-soft); }
 .avatar.user[data-user-avatar] { cursor: pointer; }
+#chat-avatar-btn.avatar-pick { width: 28px; height: 28px; font-size: 14px; margin: 0; border-radius: 6px; flex: none; }
 .avatar.user[data-user-avatar]:hover { filter: brightness(.95); }
 .ctx-menu-item.danger { color: var(--err); }
 .ctx-menu-sep { height: 1px; background: var(--c-efeae1); margin: 4px 0; }

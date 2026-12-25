@@ -540,6 +540,48 @@ class HeadlessSchedulerTests(unittest.TestCase):
             _kill_pid(self.pid)
         shutil.rmtree(self.home, ignore_errors=True)
 
+    def _listen_winpipe(self, pipe_name):
+        """Windows 命名管道模拟服务端：接收 _uds_send 经 win_bridge.named_pipe_send 写入的 auth+消息字节。"""
+        import ctypes
+        import ctypes.wintypes as wt
+        k = ctypes.WinDLL('kernel32', use_last_error=True)
+        k.CreateNamedPipeW.restype = wt.HANDLE
+        k.CreateNamedPipeW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, ctypes.c_void_p]
+        k.ConnectNamedPipe.argtypes = [wt.HANDLE, ctypes.c_void_p]
+        k.ReadFile.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+        k.DisconnectNamedPipe.argtypes = [wt.HANDLE]
+        k.CloseHandle.argtypes = [wt.HANDLE]
+
+        def loop():
+            while not self._stop.is_set():
+                hp = k.CreateNamedPipeW(pipe_name, 3, 0, 10, 65536, 65536, 0, None)
+                if not hp or hp == wt.HANDLE(-1).value:
+                    time.sleep(0.05)
+                    continue
+                try:
+                    if not k.ConnectNamedPipe(hp, None) and ctypes.get_last_error() != 535:
+                        continue
+                    buf = bytearray()
+                    while not self._stop.is_set():
+                        chunk = ctypes.create_string_buffer(65536)
+                        got = wt.DWORD(0)
+                        ok = k.ReadFile(hp, chunk, 65536, ctypes.byref(got), None)
+                        if got.value:
+                            buf.extend(chunk.raw[:got.value])
+                        if not ok:
+                            break
+                        # 客户端一次连接内写完所有字节后关闭
+                    if buf:
+                        text = bytes(buf).decode('utf-8', 'ignore')
+                        self.received.append(text)
+                        if '【定时任务】' in text:
+                            self.ev.set()
+                finally:
+                    k.DisconnectNamedPipe(hp)
+                    k.CloseHandle(hp)
+
+        threading.Thread(target=loop, daemon=True).start()
+
     def _listen_uds(self, path):
         if not hasattr(socket, 'AF_UNIX'):
             self.skipTest('当前平台 socket 无 AF_UNIX，跳过 POSIX UDS 钩子用例')
@@ -579,8 +621,12 @@ class HeadlessSchedulerTests(unittest.TestCase):
         threading.Thread(target=loop, daemon=True).start()
 
     def test_custom_task_fires_with_zero_http_requests(self):
-        self.uds = self.home / 'sched.sock'
-        self._listen_uds(self.uds)
+        if os.name == 'nt':
+            self.uds = r'\\.\pipe\LOCAL\helm-sched-test-' + str(time.time_ns())
+            self._listen_winpipe(self.uds)
+        else:
+            self.uds = self.home / 'sched.sock'
+            self._listen_uds(self.uds)
         self.pid, _, _ = _make_window(self.home, sid='sched-sid', extra={
             'messagingSocketPath': str(self.uds)})
         # 跨会话投递设置 + 逐窗口口令（_uds_send 读取 <pid>.*.key 的 peerToken）

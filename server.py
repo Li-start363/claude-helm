@@ -102,6 +102,18 @@ def _find_claude_bin():
 CLAUDE_BIN = _find_claude_bin()
 
 
+def _clean_child_env(base=None):
+    """剔除 PyInstaller onefile 私有变量，防止子 PyInstaller 可执行文件误判为旧实例的子进程而加载失败。"""
+    env = dict(os.environ if base is None else base)
+    for k in list(env.keys()):
+        ku = str(k).upper()
+        if ku.startswith('_PYI_') or ku.startswith('_MEIPASS'):
+            env.pop(k, None)
+        elif getattr(sys, 'frozen', False) and ku in ('PYTHONHOME', 'PYTHONPATH'):
+            env.pop(k, None)
+    return env
+
+
 def _cli_popen_kwargs():
     """Windows 下子进程不弹控制台窗口（Linux/macOS 返回空）。"""
     if IS_WIN:
@@ -1165,7 +1177,9 @@ def list_windows():
     wins = []
     hooks_check = _hooks_injection_status()
     with MANAGED_LOCK:
-        managed_pids = {v.get('pid'): v for v in MANAGED.values() if v.get('proc') is not None and v['proc'].poll() is None}
+        managed_list = [v for v in MANAGED.values() if v.get('proc') is not None and v['proc'].poll() is None]
+        managed_pids = {v.get('pid'): v for v in managed_list}
+    claimed_mroots = set()
     if SESS_DIR.is_dir():
         for f in sorted(SESS_DIR.glob('*.json')):
             try:
@@ -1201,6 +1215,16 @@ def list_windows():
             activity_ts = max([x for x in (mtime, updated_ts, last_ts) if x is not None], default=None)
             subs = _list_subagents(sid, sf.parent.name if sf else None)
             minfo = managed_pids.get(pid)
+            if minfo is None:
+                # Windows .cmd 包装会派生子 node/python 进程，sessions/*.json 记录的是子进程 pid
+                for cand in managed_list:
+                    if str(cand.get('sid')) != str(sid) or cand.get('pid') in claimed_mroots:
+                        continue
+                    if _managed_pid_matches(cand, pid):
+                        minfo = cand
+                        break
+            if minfo is not None:
+                claimed_mroots.add(minfo.get('pid'))
             model = (act or {}).get('model') or (act or {}).get('requested_model') or (minfo.get('model') if minfo else '') or ''
             limit = _context_limit(model)
             used = (act or {}).get('context_used')
@@ -1210,10 +1234,11 @@ def list_windows():
             except Exception as e:
                 sched_tasks = []
                 _log_err('bound scheduled tasks', e)
+            out_pid = minfo.get('pid') if minfo is not None else pid
             wins.append({
                 'kind': 'interactive', 'label': d.get('name') or sid[:8],
-                'key': (str(sid) + ':' + str(pid)) if sid else str(pid),
-                'sessionId': sid, 'pid': pid,
+                'key': (str(sid) + ':' + str(out_pid)) if sid else str(out_pid),
+                'sessionId': sid, 'pid': out_pid,
                 'status': raw_status, 'raw_status': d.get('status'), 'waitingFor': waiting_for,
                 'shell_flag': (raw_status or '').lower() == 'shell',
                 'state': st, 'state_label': STATE_LABELS.get(st, st),
@@ -1233,6 +1258,30 @@ def list_windows():
                 'subagents': subs,
                 'sched_tasks': sched_tasks,
             })
+    # 已存活但会话 sessions/*.json 尚未落盘的受管窗口（如新起的原生终端初始化中）：仍先按受管窗口展示
+    for info in managed_list:
+        ipid = info.get('pid')
+        if ipid in claimed_mroots:
+            continue
+        isid = str(info.get('sid') or '')
+        if not isid:
+            continue
+        claimed_mroots.add(ipid)
+        imodel = info.get('model') or ''
+        wins.append({
+            'kind': 'interactive', 'label': info.get('name') or isid[:8],
+            'key': isid + ':' + str(ipid), 'sessionId': isid, 'pid': ipid,
+            'status': 'idle', 'raw_status': 'idle', 'waitingFor': None, 'shell_flag': False,
+            'state': 'idle', 'state_label': STATE_LABELS.get('idle', '空闲'), 'state_reason': '窗口已启动',
+            'api_error': False, 'cwd': info.get('cwd') or '', 'startedAt': int((info.get('started') or now) * 1000),
+            'updatedAt': int((info.get('started') or now) * 1000), 'updated_ts': info.get('started') or now,
+            'opened_ts': info.get('started') or now, 'title': info.get('name') or isid[:8],
+            'responsibility': info.get('name') or '', 'project_key': None, 'file_id': None,
+            'mtime': None, 'size': 0, 'activity_ts': info.get('started') or now,
+            'managed': True, 'term': bool(info.get('term')), 'via_router': bool(info.get('via_router')),
+            'model': imodel, 'context_used': None, 'context_limit': _context_limit(imodel) if imodel else None,
+            'context_pct': None, 'hooks': dict(hooks_check), 'subagents': [], 'sched_tasks': [],
+        })
     if JOBS_DIR.is_dir():
         for jd in sorted(JOBS_DIR.iterdir()):
             sf = jd / 'state.json'
@@ -1861,6 +1910,23 @@ def _managed_lookup(sid):
     return info
 
 
+def _managed_pid_matches(info, pid):
+    """校验传入 pid 是否属于受管窗口：等于 MANAGED 登记根 pid，或是其在 Windows 下的 .cmd 派生子进程 pid。"""
+    if pid in (None, ''):
+        return True
+    if info is None:
+        return False
+    ipid = info.get('pid')
+    if str(ipid) == str(pid):
+        return True
+    if IS_WIN and ipid:
+        try:
+            return bool(_win_bridge().pid_in_tree(int(ipid), int(pid)))
+        except Exception:
+            return False
+    return False
+
+
 def _discard_managed(sid):
     """从 MANAGED 摘除记录并回收其进程（spawn 失败回滚用）。"""
     with MANAGED_LOCK:
@@ -1870,8 +1936,28 @@ def _discard_managed(sid):
     return _reap_proc(info.get('proc'))
 
 
+def _win_bridge():
+    """导入同级 win_bridge 模块（兼容 python -I 隐含 -P 不带脚本目录、以及 PyInstaller 冻结包）。"""
+    import importlib
+    try:
+        return importlib.import_module('win_bridge')
+    except ImportError:
+        import sys as _sys
+        d = str(Path(__file__).resolve().parent)
+        if d not in _sys.path:
+            _sys.path.insert(0, d)
+        return importlib.import_module('win_bridge')
+
+
 def _proc_start_utc(pid):
-    """进程启动时间（UTC / C locale，与 ~/.claude/sessions 记录的 procStart 同格式）。"""
+    """进程启动时间标识（macOS/Linux 为 UTC lstart，Windows 为内核创建 FILETIME 字符串，
+    均与 ~/.claude/sessions/<pid>.json 的 procStart 格式完全一致）。"""
+    if IS_WIN:
+        try:
+            win_bridge = _win_bridge()
+            return win_bridge.process_start_ft(pid)
+        except Exception:
+            return ''
     try:
         r = subprocess.run(['/bin/ps', '-p', str(int(pid)), '-o', 'lstart='],
                            capture_output=True, text=True, timeout=3,
@@ -1884,6 +1970,12 @@ def _proc_start_utc(pid):
 
 
 def _proc_is_claude(pid):
+    if IS_WIN:
+        try:
+            win_bridge = _win_bridge()
+            return win_bridge.is_claude_process(pid)
+        except Exception:
+            return False
     try:
         r = subprocess.run(['/bin/ps', '-p', str(int(pid)), '-o', 'args='],
                            capture_output=True, text=True, timeout=3)
@@ -1894,8 +1986,6 @@ def _proc_is_claude(pid):
 
 def _verify_external_pid(rec, sid, pid_s, expected_start=None):
     """终止外部 CLI 进程前复核身份；返回空串=通过，否则返回拒绝原因。"""
-    if IS_WIN:
-        return 'Windows 版暂不支持对外部终端窗口执行关闭/中断/替换（视图内窗口不受影响）'
     try:
         pid = int(str(pid_s))
     except Exception:
@@ -2042,7 +2132,8 @@ class TermSession:
         self.cond = threading.Condition()
         self.write_lock = threading.Lock()   # 同一 PTY 的写入串行化 + 与关闭互斥
         self.last_input_at = 0.0             # 最近一次 PTY 输入墙钟时间（自动接续输入保护）
-        self.input_dirty = False             # 有未提交的键入（直到回车/Ctrl+C 清除）
+        self.input_dirty = False             # 有未提交的键入（直到回车/Ctrl+C/清空编辑态）
+        self.input_pending = ''              # 仅统计可打印未提交字符（忽略方向键/鼠标转义序列，防误判）
 
     def append(self, data):
         with self.cond:
@@ -2064,6 +2155,8 @@ class TermSession:
         with self.write_lock:
             if self.closed:
                 return False
+            if getattr(self.proc, 'is_conpty', False):
+                return bool(self.proc.write_pty(bytes(view)))
             fd = self.master_fd
             total = 0
             try:
@@ -2088,10 +2181,17 @@ class TermSession:
                     self.closed = True
                     self.exit_code = code
             if first:
-                try:
-                    os.close(self.master_fd)
-                except OSError:
-                    pass
+                if getattr(self.proc, 'is_conpty', False):
+                    try:
+                        self.proc.close_pty()
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        if self.master_fd is not None and self.master_fd >= 0:
+                            os.close(self.master_fd)
+                    except OSError:
+                        pass
                 try:
                     self.master_fd = -1
                 except Exception:
@@ -2103,6 +2203,26 @@ class TermSession:
 def _term_reader(ts):
     """读线程：把 PTY 输出塞进环形缓冲并唤醒订阅者；进程退出后收尾。"""
     fd = ts.master_fd
+    if getattr(getattr(ts, 'proc', None), 'is_conpty', False):
+        try:
+            while True:
+                try:
+                    data = ts.proc.read_pty(65536)
+                except Exception:
+                    break
+                if data == b'0011Ignore':
+                    continue
+                if not data:
+                    break
+                ts.append(data)
+        finally:
+            code = None
+            try:
+                code = ts.proc.wait(timeout=2)
+            except Exception:
+                pass
+            ts.mark_closed(code)
+        return
     try:
         while True:
             try:
@@ -2141,7 +2261,13 @@ def _term_get(sid):
 
 
 def _term_supported():
-    """原生终端窗口用 PTY：macOS/Linux 可用，Windows 需另做 ConPTY。"""
+    """原生终端窗口用 PTY：macOS/Linux 用 pty；Windows 用 ConPTY（pywinpty，内置随包分发）。"""
+    if IS_WIN:
+        try:
+            win_bridge = _win_bridge()
+            return bool(win_bridge.conpty_available())
+        except Exception:
+            return False
     return (sys.platform == 'darwin' or sys.platform.startswith('linux')) and pty is not None and termios is not None and fcntl is not None
 
 
@@ -2280,7 +2406,8 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
     if name is not None and not isinstance(name, str):
         return {'ok': False, 'error': '窗口名称类型不合法'}
     if not _term_supported():
-        return {'ok': False, 'error': '原生终端窗口暂只支持 macOS / Linux（Windows 需另做 ConPTY）'}
+        return {'ok': False, 'error': ('原生终端组件 ConPTY 不可用（缺少 pywinpty 组件或系统不支持）' if IS_WIN
+                                       else '原生终端窗口暂只支持 macOS / Linux')}
     resume_sid = str(resume_sid or '').strip() or None
     if resume_sid and not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,80}', resume_sid):
         return {'ok': False, 'error': '会话 ID 不合法'}
@@ -2320,45 +2447,55 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
         cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
     env['TERM'] = 'xterm-256color'
     env['COLORTERM'] = 'truecolor'
-    # Claude Code 的启动吉祥物 Clawd 按 TERM_PROGRAM 选画法：无 TERM_PROGRAM 时走「全块 + 黑底」
-    # 分支，在 xterm.js 里显得黑块重；按 macOS Terminal.app 的既有环境变量走同一套简化画法，
-    # 与用户「外部直接打开」的终端保持一致（仅影响本 PTY 子进程环境，不改变文本框/主题）。
-    env['TERM_PROGRAM'] = 'Apple_Terminal'
-    env.setdefault('LANG', 'en_US.UTF-8')
-    try:
-        master_fd, slave_fd = pty.openpty()
-    except Exception as e:
-        return {'ok': False, 'error': f'创建 PTY 失败: {e}'}
-    try:
-        fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
-    except Exception:
-        pass
-
-    def _preexec():
+    if IS_WIN:
+        env['TERM_PROGRAM'] = 'Windows_Terminal'
+        env['PYTHONIOENCODING'] = 'utf-8'
         try:
-            os.setsid()
+            win_bridge = _win_bridge()
+            proc = win_bridge.spawn_conpty(cmd, cwd=cwd, env=env, rows=40, cols=120)
+        except Exception as e:
+            return {'ok': False, 'error': f'启动 ConPTY 终端失败: {e}'}
+        ts = TermSession(sid, proc, None, cwd=cwd, model=model, name=name or '')
+    else:
+        # Claude Code 的启动吉祥物 Clawd 按 TERM_PROGRAM 选画法：无 TERM_PROGRAM 时走「全块 + 黑底」
+        # 分支，在 xterm.js 里显得黑块重；按 macOS Terminal.app 的既有环境变量走同一套简化画法，
+        # 与用户「外部直接打开」的终端保持一致（仅影响本 PTY 子进程环境，不改变文本框/主题）。
+        env['TERM_PROGRAM'] = 'Apple_Terminal'
+        env.setdefault('LANG', 'en_US.UTF-8')
+        try:
+            master_fd, slave_fd = pty.openpty()
+        except Exception as e:
+            return {'ok': False, 'error': f'创建 PTY 失败: {e}'}
+        try:
+            fcntl.ioctl(master_fd, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 120, 0, 0))
         except Exception:
             pass
-        try:
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        except Exception:
-            pass
 
-    try:
-        proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
-                                close_fds=True, preexec_fn=_preexec)
-    except Exception as e:
-        for fd in (master_fd, slave_fd):
+        def _preexec():
             try:
-                os.close(fd)
+                os.setsid()
             except Exception:
                 pass
-        return {'ok': False, 'error': f'启动终端 CLI 失败: {e}'}
-    try:
-        os.close(slave_fd)
-    except Exception:
-        pass
-    ts = TermSession(sid, proc, master_fd, cwd=cwd, model=model, name=name or '')
+            try:
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            except Exception:
+                pass
+
+        try:
+            proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                                    close_fds=True, preexec_fn=_preexec)
+        except Exception as e:
+            for fd in (master_fd, slave_fd):
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            return {'ok': False, 'error': f'启动终端 CLI 失败: {e}'}
+        try:
+            os.close(slave_fd)
+        except Exception:
+            pass
+        ts = TermSession(sid, proc, master_fd, cwd=cwd, model=model, name=name or '')
     info = {'sid': sid, 'proc': proc, 'pid': proc.pid, 'cwd': cwd, 'model': model or '', 'name': name or '',
             'via_router': bool(via_router), 'skip_perms': bool(skip_perms), 'started': time.time(),
             'out_tail': [], 'err_tail': [], 'term': True, 'term_obj': ts}
@@ -2378,7 +2515,8 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
 def _term_resume(sid, pid=None):
     """把现有会话接续到原生终端窗口：先结束当前窗口进程（若有），再 claude --resume 起 PTY。"""
     if not _term_supported():
-        return {'ok': False, 'error': '原生终端窗口暂只支持 macOS / Linux（Windows 需另做 ConPTY）'}
+        return {'ok': False, 'error': ('原生终端组件 ConPTY 不可用（缺少 pywinpty 组件或系统不支持）' if IS_WIN
+                                       else '原生终端窗口暂只支持 macOS / Linux')}
     sid = str(sid or '').strip()
     if not sid:
         return {'ok': False, 'error': '缺少会话 ID'}
@@ -2420,20 +2558,134 @@ def _term_input(sid, data_b64):
     if not ts.write(raw):
         return {'ok': False, 'code': 'not_running', 'error': '写入终端失败'}
     try:
-        ts.last_input_at = time.time()
-        s = raw.decode('utf-8', 'ignore')
-        if ('\r' in s) or ('\n' in s) or ('\x03' in s) or s in ('\x1b',):
-            # 整段含回车/换行/Ctrl+C 视为提交/清除；单独 ESC 保守视为清空编辑态
-            host = s.replace('\r', '').replace('\n', '').replace('\x03', '').strip()
-            if not host:
-                ts.input_dirty = False
-            else:
-                ts.input_dirty = True
-        else:
-            ts.input_dirty = True   # 任何其他键入（含退格/方向键/粘贴）保守视为可能残留未提交内容
+        _term_track_input(ts, raw)
     except Exception:
         pass
     return {'ok': True}
+
+
+_ANSI_SEQ_RE = re.compile(
+    r'\x1b\[[0-?]*[ -/]*[@-~]'          # CSI（方向键/翻页/功能键/SGR 鼠标等）
+    r'|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)'  # OSC
+    r'|\x1bO[@-~]'                      # SS3（F1-F4/方向键变体）
+    r'|\x1bP[^\x1b]*\x1b\\'             # DCS
+)
+
+
+def _term_track_input(ts, raw):
+    """按终端实际输入语义维护未提交字符缓冲，消除鼠标点击/方向键/退格空按导致的 input_dirty 假阳性。
+
+    规则：可打印字符入缓冲；回车/换行/Ctrl+C/Ctrl+U/单独 Esc 清空；Backspace/Ctrl+W 删字符/词；
+    纯转义序列（方向键、鼠标点击上报等）不改变 input_dirty，也不刷新输入静默计时。
+    返回本次是否属于真实输入/编辑活动。
+    """
+    s = raw.decode('utf-8', 'ignore')
+    s = _ANSI_SEQ_RE.sub('', s)
+    pending = str(getattr(ts, 'input_pending', '') or '')
+    touched = False
+    for ch in s:
+        if ch in ('\r', '\n', '\x03', '\x15'):  # 回车提交 / Ctrl+C 取消 / Ctrl+U 清行
+            pending = ''
+            touched = True
+        elif ch == '\x1b':                      # 单独 ESC：退出当前编辑态
+            pending = ''
+            touched = True
+        elif ch in ('\x7f', '\x08'):            # 退格
+            if pending:
+                pending = pending[:-1]
+            touched = True
+        elif ch == '\x17':                      # Ctrl+W 删词
+            pending = pending.rstrip().rsplit(None, 1)[0] if ' ' in pending.strip() else ''
+            if pending and not pending.endswith(' '):
+                pending += ''
+            touched = True
+        elif ord(ch) >= 32 and ch != '\x7f':     # 可打印字符
+            pending += ch
+            touched = True
+        else:
+            # Tab/其他控制字符不计入未提交正文，也不误判为脏输入
+            continue
+        if len(pending) > 4096:
+            pending = pending[-4096:]
+    ts.input_pending = pending
+    ts.input_dirty = bool(pending.strip())
+    if touched:
+        ts.last_input_at = time.time()
+    return touched
+
+
+def _term_raw_write_locked(ts, data):
+    """调用方须已持有 ts.write_lock。完整写入全部字节；失败/短写返回 False。"""
+    if getattr(ts, 'closed', False):
+        return False
+    data = bytes(data)
+    if getattr(getattr(ts, 'proc', None), 'is_conpty', False):
+        return bool(ts.proc.write_pty(data))
+    fd = ts.master_fd
+    if fd is None:
+        return False
+    total = 0
+    view = memoryview(data)
+    while total < len(view):
+        try:
+            n = os.write(fd, view[total:])
+        except InterruptedError:
+            continue
+        except OSError:
+            return False
+        if not n or n <= 0:
+            return False
+        total += n
+    return True
+
+
+def _term_deliver_initial_prompt(ts, prompt, timeout=18.0):
+    """原生终端窗口首条提示词可靠投递（避免多行文本走 .cmd 位置参数被截断，也避免正文+回车同帧被当成粘贴换行）：
+    等信任确认页（若开启自动信任）处理完且终端输出静默稳定后，正文与回车分两次写入，交由转录对账确认。"""
+    text = str(prompt or '').strip()
+    if not text:
+        return {'ok': True}
+    if text.startswith('-'):
+        text = '任务：\n' + text
+    deadline = time.time() + timeout
+    # ① 等待信任确认页结束 + 终端画面输出稳定（连续 1.0s 无新增且至少 2.5s 启动时间）
+    time.sleep(2.0)
+    last_size = -1
+    last_change = time.time()
+    while time.time() < deadline:
+        if getattr(ts, 'closed', False):
+            return {'ok': False, 'zero_submit': True, 'error': '终端进程在初始化阶段退出，提示词未写入'}
+        low = _term_plain_tail(ts).lower()
+        if 'quicksafetycheck' in low and 'trustthisfolder' in low:
+            last_change = time.time()
+            time.sleep(0.5)
+            continue
+        cur_size = int(getattr(ts, 'end', 0) or 0)
+        if cur_size != last_size:
+            last_size = cur_size
+            last_change = time.time()
+        elif time.time() - last_change >= 1.0 and cur_size > 40:
+            break
+        time.sleep(0.25)
+    # ② 正文 → 延时 0.5s → 单独回车提交
+    lock = getattr(ts, 'write_lock', None)
+    if lock is None or not lock.acquire(timeout=AUTO_REMIND_SEND_TIMEOUT):
+        return {'ok': False, 'zero_submit': True, 'error': '终端写锁获取超时，提示词未写入'}
+    try:
+        if not _term_raw_write_locked(ts, text.encode('utf-8')):
+            return {'ok': False, 'zero_submit': True, 'error': '终端正文写入失败（0 字节）'}
+        time.sleep(0.5)
+        if not _term_raw_write_locked(ts, b'\r'):
+            return {'ok': False, 'uncertain': True, 'error': '终端回车提交写入失败（提示词可能已在输入框）'}
+        ts.input_pending = ''
+        ts.input_dirty = False
+        ts.last_input_at = time.time()
+        return {'ok': True}
+    finally:
+        try:
+            lock.release()
+        except Exception:
+            pass
 
 
 def _term_resize(sid, cols, rows):
@@ -2447,6 +2699,12 @@ def _term_resize(sid, cols, rows):
         return {'ok': False, 'error': '终端尺寸不合法'}
     if ts.closed:
         return {'ok': True, 'closed': True}
+    if getattr(getattr(ts, 'proc', None), 'is_conpty', False):
+        try:
+            ts.proc.resize_pty(cols, rows)
+            return {'ok': True, 'cols': cols, 'rows': rows}
+        except Exception as e:
+            return {'ok': False, 'error': f'设置 ConPTY 尺寸失败: {e}'}
     try:
         fcntl.ioctl(ts.master_fd, termios.TIOCSWINSZ, struct.pack('HHHH', rows, cols, 0, 0))
     except Exception as e:
@@ -2544,7 +2802,8 @@ def _find_live_record_by_sid(sid, pid=None):
 def _uds_send(rec, text):
     sock_path = rec.get('messagingSocketPath') or ''
     pid = rec.get('pid')
-    if not sock_path or not os.path.exists(sock_path):
+    is_win_pipe = bool(IS_WIN and sock_path and sock_path.lower().startswith('\\\\.\\pipe\\'))
+    if not sock_path or (not is_win_pipe and not os.path.exists(sock_path)):
         return {'ok': False, 'code': 'no_socket', 'error': '该窗口没有可用的消息套接字'}
     token = ''
     for kf in sorted(SESS_DIR.glob(f'{pid}.*.key')):
@@ -2561,6 +2820,15 @@ def _uds_send(rec, text):
            'message': {'role': 'user', 'content': content}, 'priority': 'next'}
     auth_line = json.dumps({'type': 'auth', 'token': token}, separators=(',', ':')) + '\n'
     data = (auth_line + json.dumps(msg, ensure_ascii=False) + '\n').encode('utf-8')
+    if is_win_pipe:
+        try:
+            win_bridge = _win_bridge()
+            ok, err = win_bridge.named_pipe_send(sock_path, data)
+        except Exception as e:
+            ok, err = False, str(e)
+        if not ok:
+            return {'ok': False, 'code': 'send_error', 'error': f'发送失败: {err}'}
+        return {'ok': True, 'via': 'named_pipe'}
     if not hasattr(socket, 'AF_UNIX'):
         return {'ok': False, 'code': 'no_socket', 'error': '当前平台不支持跨会话消息套接字'}
     try:
@@ -3124,13 +3392,15 @@ def _send_to_session_core(sid, text, pid=None, images=None, client_msg_id=None,
     if minfo and minfo.get('pid') is not None:
         cand_pids.add(str(minfo.get('pid')))
     for r in recs:
+        if minfo is not None and _managed_pid_matches(minfo, r.get('pid')):
+            continue
         cand_pids.add(str(r.get('pid')))
     pid_s = '' if pid in (None, '') else str(pid)
     target_pid = ''
     target_managed = False
     if pid_s:
-        if minfo is not None and str(minfo.get('pid')) == pid_s:
-            target_pid = pid_s
+        if minfo is not None and _managed_pid_matches(minfo, pid_s):
+            target_pid = str(minfo.get('pid')) if minfo.get('pid') is not None else pid_s
             target_managed = True
         else:
             recs2 = [r for r in recs if str(r.get('pid')) == pid_s]
@@ -3224,7 +3494,12 @@ def _close_external(sid, pid=None):
         return {'ok': False, 'code': 'identity_mismatch', 'error': '已拒绝关闭外部窗口：' + err}
     tpid = int(rec.get('pid'))
     try:
-        os.kill(tpid, signal.SIGTERM)
+        if IS_WIN:
+            win_bridge = _win_bridge()
+            if not win_bridge.terminate_tree(tpid):
+                return {'ok': False, 'code': 'close_failed', 'error': '结束外部窗口进程失败（进程树终止未生效）'}
+        else:
+            os.kill(tpid, signal.SIGTERM)
     except Exception as e:
         return {'ok': False, 'code': 'close_failed', 'error': f'结束外部窗口进程失败：{e}'}
     alive = True
@@ -3250,7 +3525,7 @@ def close_session(sid, pid=None):
                     MANAGED.pop(sid, None)
                 return {'ok': True, 'term': True}
         return _close_external(sid, pid)
-    if pid not in (None, '') and str(info.get('pid')) != str(pid):
+    if pid not in (None, '') and not _managed_pid_matches(info, pid):
         return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
     r = _reap_proc(info.get('proc'))
     if not r.get('ok'):
@@ -3268,7 +3543,7 @@ def interrupt_session(sid, pid=None):
     pid_s = '' if pid in (None, '') else str(pid)
     info = _managed_lookup(sid)
     if info is not None:
-        if pid_s and str(info.get('pid')) != pid_s:
+        if pid_s and not _managed_pid_matches(info, pid_s):
             return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
         if info.get('term'):
             ts = info.get('term_obj')
@@ -3298,6 +3573,19 @@ def interrupt_session(sid, pid=None):
     err = _verify_external_pid(rec, sid, pid_s)
     if err:
         return {'ok': False, 'code': 'identity_mismatch', 'error': '已拒绝向外部窗口发送停止信号：' + err}
+    if IS_WIN:
+        # 安全红线：Windows 的 os.kill(pid, SIGINT) 等同于 TerminateProcess 强杀进程，绝不能用于外部窗口中断。
+        # 改为向目标控制台注入 Esc 键中断当前 TUI 生成；对 Windows Terminal ConPTY 伪控制台若系统拒绝附加，
+        # 明确返回非致命提示由用户在该窗口按 Esc，绝不杀进程。
+        try:
+            win_bridge = _win_bridge()
+            ok, msg = win_bridge.try_console_esc(int(rec.get('pid')))
+        except Exception as e:
+            ok, msg = False, str(e)
+        if ok:
+            return {'ok': True, 'via': 'console-esc'}
+        return {'ok': False, 'code': 'interrupt_console_unsupported',
+                'error': 'Windows 外部窗口无法安全远程中断：' + str(msg) + '（未结束目标进程，可在「关闭窗口」中结束它）'}
     try:
         os.kill(int(rec.get('pid')), signal.SIGINT)
     except Exception as e:
@@ -4409,12 +4697,56 @@ def _app_make_redirect_handler():
     return _RH()
 
 
+def _app_system_proxies():
+    """显式构造 HTTP(S) 代理字典（优先标准 HTTP(S)_PROXY 环境变量，其次 Windows 系统代理注册表）。
+    禁止直接用 urllib.request.getproxies()：环境中只要存在任意其它 *_proxy 变量（非 http/https），
+    getproxies_environment() 返回非空 dict 就会使 `getproxies() = env or registry` 短路，彻底漏掉系统代理。"""
+    out = {}
+    for key, scheme in (('http_proxy', 'http'), ('HTTP_PROXY', 'http'),
+                        ('https_proxy', 'https'), ('HTTPS_PROXY', 'https')):
+        v = (os.environ.get(key) or '').strip()
+        if v:
+            out[scheme] = v
+    if 'http' not in out and 'https' in out:
+        out['http'] = out['https']
+    if not out and IS_WIN:
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                                r'Software\Microsoft\Windows\CurrentVersion\Internet Settings') as key:
+                en, _ = winreg.QueryValueEx(key, 'ProxyEnable')
+                srv, _ = winreg.QueryValueEx(key, 'ProxyServer')
+            if en and srv:
+                s = str(srv).strip()
+                parts = {}
+                if '=' in s:
+                    for seg in s.split(';'):
+                        if '=' in seg:
+                            kk, vv = seg.split('=', 1)
+                            parts[kk.strip().lower()] = vv.strip()
+                    hp = parts.get('http') or parts.get('https') or ''
+                    sp = parts.get('https') or hp
+                else:
+                    hp = sp = s
+                if hp and sp:
+                    if '://' not in hp:
+                        hp = 'http://' + hp
+                    if '://' not in sp:
+                        sp = 'http://' + sp
+                    out = {'http': hp, 'https': sp}
+        except Exception:
+            pass
+    return out
+
+
 def _app_open_url(req, timeout=8, direct=False):
     import urllib.request
     handlers = [_app_make_redirect_handler()]
     if direct:
         # 绕过系统 HTTP 代理直连：公共代理出口 IP 的 GitHub API 匿名额度常被共享耗尽（403）
         handlers.append(urllib.request.ProxyHandler({}))
+    else:
+        handlers.append(urllib.request.ProxyHandler(_app_system_proxies()))
     if str(req.full_url).startswith('https://'):
         handlers.append(urllib.request.HTTPSHandler(context=_app_ssl_context()))
     opener = urllib.request.build_opener(*handlers)
@@ -4773,7 +5105,7 @@ def _app_read_last_apply():
         if not p.is_file():
             return None
         out = {}
-        for line in p.read_text(encoding='utf-8', errors='ignore').splitlines():
+        for line in p.read_text(encoding='utf-8-sig', errors='ignore').splitlines():
             if '=' in line:
                 k, v = line.split('=', 1)
                 out[k.strip()] = v.strip()
@@ -4788,21 +5120,52 @@ def _app_version_state(force=False):
     cur = _app_version()
     mode = 'app' if _app_bundle_path() else 'source'
     if IS_WIN:
-        # Windows 版与 macOS 版独立发布：不读 macOS 发布通道（避免两边更新互相串台），不提供应用内自动更新
+        # Windows 独立发布通道（windows-v* Pre-release，只匹配 win-x64.zip，绝不拉 mac 的 DMG / releases/latest）
+        mode = 'app' if getattr(sys, 'frozen', False) else 'source'
+        install_dir = _win_app_install_dir()
+        rel, err = _win_latest_release(force=force)
+        latest = (rel or {}).get('version') or ''
+        cur_v, lat_v = _semver_tuple(cur), _semver_tuple(latest)
+        has_update = bool(cur_v and lat_v and lat_v > cur_v)
+        asset, sha, reason, asset_err = None, '', '', ''
+        if rel:
+            asset, sha, _sums_text, asset_err = _win_asset_and_sha(rel)
+            if not asset:
+                reason = f'最新 Windows 版本没有 win-x64.zip 安装包，请前往发布页下载'
+            elif not sha:
+                reason = asset_err or '发布包缺少 SHA-256 校验值，无法自动更新，请前往发布页手动下载'
+        if not reason and err:
+            reason = f'检查更新失败：{err}'
+        if not reason and mode != 'app':
+            reason = '源码运行模式不支持应用内整包更新；请到 Windows 发布页下载 zip 解压覆盖，或 git pull'
+        if not reason and (install_dir is None or not (install_dir / 'Claude Helm.exe').is_file()):
+            reason = '未找到 Windows 桌面安装目录（Claude Helm.exe），请前往发布页手动下载 zip 覆盖安装'
+        if not reason and install_dir is not None and not os.access(str(install_dir.parent), os.W_OK):
+            reason = f'没有写入 {install_dir.parent} 的权限，请手动下载新版本覆盖安装'
+        can_install = bool(has_update and asset and sha and not reason and err == '' )
+        channel_ahead = bool(cur_v and lat_v and cur_v > lat_v)
+        with _APP_LOCK:
+            fetched_ts = float(_APP_RELEASE_CACHE.get('win_ts') or 0.0)
         return {
-            'ok': True, 'app_version': cur, 'current_version': cur,
-            'latest_version': '', 'latest': '',
-            'has_update': False, 'channel_ahead': False,
-            'tag': '', 'release_url': APP_WINDOWS_RELEASES_PAGE,
-            'release_name': '', 'published_at': '',
-            'asset_name': '', 'asset_size': 0, 'sha256': '',
-            'mode': 'app' if getattr(sys, 'frozen', False) else 'source',
-            'platform': _app_arch(), 'installed_bundle': '',
-            'can_install': False,
-            'disabled_reason': 'Windows 版独立发布，不支持应用内自动更新；请到 Windows 专用发布页下载新版本',
-            'error': '', 'checked_at': time.time(), 'checked_now': time.time(),
+            'ok': bool(rel),
+            'app_version': cur, 'current_version': cur,
+            'latest_version': latest, 'latest': latest,
+            'has_update': has_update, 'channel_ahead': channel_ahead,
+            'tag': (rel or {}).get('tag') or '',
+            'release_url': (rel or {}).get('html_url') or APP_WINDOWS_RELEASES_PAGE,
+            'release_name': (rel or {}).get('name') or '',
+            'published_at': (rel or {}).get('published_at') or '',
+            'asset_name': (asset or {}).get('name') or '',
+            'asset_size': int((asset or {}).get('size') or 0),
+            'sha256': sha or '',
+            'mode': mode, 'platform': _app_arch(),
+            'installed_bundle': str(install_dir) if install_dir else '',
+            'can_install': can_install,
+            'disabled_reason': '' if can_install else (reason or ''),
+            'error': err or '',
+            'checked_at': fetched_ts or time.time(), 'checked_now': time.time(),
             'update': _app_update_state(),
-            'last_apply': None,
+            'last_apply': _app_read_last_apply(),
             'active_work': _app_active_work_summary(),
         }
     rel, err = _app_latest_release(force=force)
@@ -4948,6 +5311,476 @@ def _app_update_state():
             APP_UPDATE['confirm_token'] = ''
             APP_UPDATE['confirm_expires'] = 0.0
         return dict(APP_UPDATE)
+
+
+# ---- Windows 独立发布通道：应用内检查/下载/校验/自替换更新 ----
+_WIN_UPDATES_API = 'https://api.github.com/repos/Li-start363/claude-helm/releases?per_page=30'
+
+
+def _win_parse_releases(raw_list):
+    """从 GitHub releases 列表中挑出最高版本号的 windows-vX.Y.Z（含 Pre-release），忽略 macOS v* 与草稿。"""
+    best = None
+    best_v = None
+    if not isinstance(raw_list, list):
+        raise ValueError('Windows Release 列表格式错误')
+    for raw in raw_list:
+        if not isinstance(raw, dict) or raw.get('draft'):
+            continue
+        tag = str(raw.get('tag_name') or '').strip()
+        m = re.fullmatch(r'windows-v(\d+\.\d+\.\d+)', tag)
+        if not m:
+            continue
+        ver = m.group(1)
+        vt = _semver_tuple(ver)
+        if vt is None or (best_v is not None and vt <= best_v):
+            continue
+        best_v = vt
+        best = raw
+    if not best:
+        return None
+    assets = []
+    for a in (best.get('assets') or []):
+        if not isinstance(a, dict):
+            continue
+        url = str(a.get('browser_download_url') or a.get('url') or '')
+        if url and _app_url_allowed(url):
+            assets.append({'name': str(a.get('name') or ''), 'url': url,
+                           'size': int(a.get('size') or 0), 'digest': str(a.get('digest') or '')})
+    html_url = str(best.get('html_url') or '')
+    if not _app_url_allowed(html_url):
+        html_url = APP_WINDOWS_RELEASES_PAGE
+    return {
+        'version': str(best.get('tag_name') or '').strip()[len('windows-v'):],
+        'tag': str(best.get('tag_name') or ''),
+        'html_url': html_url,
+        'name': str(best.get('name') or ''),
+        'body': str(best.get('body') or '')[:1500],
+        'published_at': str(best.get('published_at') or ''),
+        'assets': assets,
+    }
+
+
+def _win_latest_release(force=False):
+    now = time.time()
+    with _APP_LOCK:
+        cached = _APP_RELEASE_CACHE.get('win_rel')
+        ts = float(_APP_RELEASE_CACHE.get('win_ts') or 0.0)
+    if (not force) and cached and (now - ts) < APP_VER_TTL:
+        return cached, ''
+    if (not force) and not cached:
+        try:
+            cf = APP_UPDATES_DIR / 'win_latest_release.json'
+            d = json.loads(cf.read_text(encoding='utf-8'))
+            if isinstance(d.get('release'), dict) and (now - float(d.get('ts') or 0)) < APP_VER_TTL:
+                with _APP_LOCK:
+                    _APP_RELEASE_CACHE['win_rel'] = d['release']
+                    _APP_RELEASE_CACHE['win_ts'] = float(d['ts'])
+                return d['release'], ''
+        except Exception:
+            pass
+    try:
+        api_url = (os.environ.get('CLAUDE_HELM_WIN_RELEASES_API') or '').strip() if os.environ.get('CLAUDE_HELM_ALLOW_LOCAL_UPDATE_URL') == '1' else ''
+        raw = _app_http_get(api_url or _WIN_UPDATES_API, timeout=8)
+        rel = _win_parse_releases(json.loads(raw.decode('utf-8')))
+    except Exception as e:
+        return None, _app_http_error_text(e)
+    if not rel:
+        return None, 'Windows 发布通道暂无 windows-v* 版本'
+    with _APP_LOCK:
+        _APP_RELEASE_CACHE['win_rel'] = rel
+        _APP_RELEASE_CACHE['win_ts'] = now
+    try:
+        _app_safe_write_text(APP_UPDATES_DIR / 'win_latest_release.json',
+                             json.dumps({'ts': now, 'release': rel}, ensure_ascii=False), 0o600)
+    except Exception:
+        pass
+    return rel, ''
+
+
+def _win_asset_and_sha(rel):
+    """返回 (zip_asset, sha256, sums_text, err)。优先读 SHA256SUMS-windows.txt，并与 GitHub asset digest 交叉核对。"""
+    if not rel:
+        return None, '', '', '缺少 Release 信息'
+    assets = rel.get('assets') or []
+    ver = str(rel.get('version') or '')
+    want = f'Claude-Helm-{ver}-win-x64.zip'
+    asset = next((a for a in assets if a.get('name') == want), None)
+    if not asset:
+        asset = next((a for a in assets if re.fullmatch(r'Claude-Helm-[\d.]+-win-x64\.zip', str(a.get('name') or ''))), None)
+    if not asset:
+        return None, '', '', '未找到 win-x64.zip 安装包'
+    chk = next((a for a in assets if a.get('name') == 'SHA256SUMS-windows.txt'), None)
+    sha, sums_text, sums_err = '', '', ''
+    if chk and _app_url_allowed(chk.get('url') or ''):
+        try:
+            raw = _app_http_get(chk['url'], timeout=5, accept='text/plain', max_bytes=APP_JSON_MAX)
+            sums_text = raw.decode('utf-8', 'replace')
+            sha = _app_parse_sums_sha(sums_text, asset['name'])
+        except Exception as e:
+            sums_err = _app_http_error_text(e)
+    dsha = _app_sha_from_digest(asset)
+    if not sha and dsha:
+        # SUMS 拉取失败或未列出时，回退到 GitHub API 资产自带 digest（同为 SHA-256）
+        sha = dsha
+    if sha and dsha and sha != dsha:
+        return asset, '', '', '安装包摘要与 SHA256SUMS-windows.txt 不一致'
+    if not sha:
+        return asset, '', '', (f'校验文件读取失败：{sums_err}' if sums_err else '校验清单中未找到 Windows zip 的 SHA-256 摘要')
+    return asset, sha, sums_text, ''
+
+
+def _win_app_install_dir():
+    """Windows 安装包运行模式下返回含 Claude Helm.exe 与 ccview-server.exe 的安装目录；否则返回 None。"""
+    if not IS_WIN or not getattr(sys, 'frozen', False):
+        return None
+    try:
+        exe_dir = Path(sys.executable).resolve().parent
+        for cand in (exe_dir, exe_dir.parent):
+            if (cand / 'Claude Helm.exe').is_file() and (cand / 'ccview-server.exe').is_file():
+                return cand
+    except Exception:
+        return None
+    return None
+
+
+def _win_safe_extract_zip(zip_path, dest_dir):
+    import zipfile
+    dest_dir = Path(dest_dir)
+    if dest_dir.exists():
+        shutil.rmtree(str(dest_dir), ignore_errors=True)
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(str(zip_path), 'r') as zf:
+        bad = zf.testzip()
+        if bad:
+            raise ValueError(f'zip 包内文件损坏：{bad}')
+        for info in zf.infolist():
+            name = (info.filename or '').replace('\\', '/')
+            if not name or name.startswith('/') or re.match(r'^[A-Za-z]:', name) or '..' in name.split('/'):
+                raise ValueError(f'zip 包含非法路径成员：{name[:80]}')
+        zf.extractall(str(dest_dir))
+    # 在解压根目录或其第一层子目录中定位含完整程序三件套的那一层
+    roots = [dest_dir] + [p for p in sorted(dest_dir.iterdir()) if p.is_dir()]
+    for r in roots:
+        if (r / 'Claude Helm.exe').is_file() and (r / 'ccview-server.exe').is_file() and (r / 'VERSION').is_file():
+            return r
+    raise ValueError('zip 包缺少 Claude Helm.exe / ccview-server.exe / VERSION')
+
+
+_WIN_UPDATER_PS1 = r'''param([Parameter(Mandatory=$true)][string]$ConfigPath)
+$ErrorActionPreference = 'Continue'
+$cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+$logPath = [string]$cfg.logPath
+$resPath = [string]$cfg.resultPath
+$installDir = [string]$cfg.installDir
+$stagedRoot = [string]$cfg.stagedRoot
+try { [Environment]::CurrentDirectory = $env:TEMP; Set-Location -LiteralPath $env:TEMP -ErrorAction SilentlyContinue } catch {}
+$backupDir = [string]$cfg.backupDir
+$ver = [string]$cfg.version
+$port = [int]$cfg.port
+$shellExe = Join-Path $installDir 'Claude Helm.exe'
+
+function Log($m) {
+  try { Add-Content -LiteralPath $logPath -Value (((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) + ' ' + [string]$m) -Encoding UTF8 } catch {}
+}
+function Write-Res([string]$ok, [string]$err, [string]$rb) {
+  $epoch = [int]((Get-Date) - [DateTime]'1970-01-01').TotalSeconds
+  $lines = @("ok=$ok", "version=$ver", "error=$err", "rollback=$rb", "ts=$epoch", "backup=$backupDir")
+  try { [System.IO.File]::WriteAllLines($resPath, $lines, (New-Object System.Text.UTF8Encoding($false))) } catch {}
+}
+function Stop-InstallProcs() {
+  foreach ($pidTarget in @([int]$cfg.shellPid, [int]$cfg.serverPid)) {
+    if ($pidTarget -gt 0 -and $pidTarget -ne $PID) {
+      Stop-Process -Id $pidTarget -Force -ErrorAction SilentlyContinue
+    }
+  }
+  for ($k=0; $k -lt 30; $k++) {
+    $left = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+      $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installDir, [System.StringComparison]::OrdinalIgnoreCase)
+    })
+    if ($left.Count -eq 0) { break }
+    foreach ($p in $left) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep -Milliseconds 500
+  }
+  Start-Sleep -Seconds 1
+}
+function Start-HelmShell() {
+  try {
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $shellExe
+    $psi.WorkingDirectory = $installDir
+    $psi.UseShellExecute = $false
+    $psi.EnvironmentVariables['CLAUDE_HELM_PORT'] = [string]$port
+    $p = [System.Diagnostics.Process]::Start($psi)
+    if ($p -ne $null) { return $true }
+  } catch { Log ("Start-HelmShell psi failed: " + $_.Exception.Message) }
+  $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = ('"' + $shellExe + '"'); CurrentDirectory = $installDir } -ErrorAction SilentlyContinue
+  if ($r -and $r.ReturnValue -eq 0) { return $true }
+  try { Start-Process -FilePath $shellExe -WorkingDirectory $installDir | Out-Null; return $true } catch { return $false }
+}
+function Restore-Old([string]$why) {
+  Log ("Rollback: " + $why)
+  Stop-InstallProcs
+  if (Test-Path -LiteralPath $installDir) {
+    try { Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction Stop } catch { Log ("remove failed new dir: " + $_.Exception.Message) }
+  }
+  if ((Test-Path -LiteralPath $backupDir) -and (-not (Test-Path -LiteralPath $installDir))) {
+    try { [System.IO.Directory]::Move($backupDir, $installDir) } catch { Log ("restore backup move failed: " + $_.Exception.Message) }
+  }
+  if (Test-Path -LiteralPath $shellExe) { [void](Start-HelmShell) }
+  Write-Res '0' $why 'ok'
+}
+
+Log ("Updater started. version=" + $ver + " installDir=" + $installDir)
+Start-Sleep -Milliseconds 1200
+Stop-InstallProcs
+New-Item -ItemType Directory -Force -Path (Split-Path $backupDir -Parent) -ErrorAction SilentlyContinue | Out-Null
+$moved = $false
+for ($i=0; $i -lt 20; $i++) {
+  try {
+    [System.IO.Directory]::Move($installDir, $backupDir)
+    $moved = $true
+    break
+  } catch {
+    Log ("rename old dir retry " + $i + ": " + $_.Exception.Message)
+    Stop-InstallProcs
+    Start-Sleep -Milliseconds 500
+  }
+}
+if (-not $moved) {
+  Log "Could not move install dir to backup; restarting original shell without replacing files"
+  if (Test-Path -LiteralPath $shellExe) { [void](Start-HelmShell) }
+  Write-Res '0' 'install_dir_busy' 'not_needed'
+  exit 1
+}
+try {
+  New-Item -ItemType Directory -Path $installDir -Force -ErrorAction Stop | Out-Null
+  Copy-Item -Path (Join-Path $stagedRoot '*') -Destination $installDir -Recurse -Force -ErrorAction Stop
+} catch {
+  Log ("copy staged files failed: " + $_.Exception.Message)
+  Restore-Old 'install_copy_failed'
+  exit 1
+}
+$verFile = Join-Path $installDir 'VERSION'
+$gotVer = ''
+if (Test-Path -LiteralPath $verFile) {
+  $gotVer = ((Get-Content -LiteralPath $verFile -Raw -Encoding UTF8).Trim().Split(' '))[0]
+}
+if ((-not (Test-Path -LiteralPath $shellExe)) -or (-not (Test-Path -LiteralPath (Join-Path $installDir 'ccview-server.exe'))) -or ($gotVer -ne $ver)) {
+  Log ("installed verification failed: VERSION=" + $gotVer)
+  Restore-Old 'install_verify_failed'
+  exit 1
+}
+if (-not (Start-HelmShell)) {
+  Restore-Old 'new_shell_launch_failed'
+  exit 1
+}
+$healthy = $false
+for ($t=0; $t -lt 30; $t++) {
+  Start-Sleep -Seconds 1.5
+  try {
+    $r = Invoke-RestMethod -Uri ("http://127.0.0.1:" + $port + "/api/app/version") -Proxy $null -TimeoutSec 2 -ErrorAction Stop
+    $av = [string]$r.app_version
+    if ($av -eq $ver) { $healthy = $true; break }
+  } catch {}
+}
+if ($healthy) {
+  Log "Health check passed on v" + $ver
+  Write-Res '1' '' 'none'
+  try { Remove-Item -LiteralPath $stagedRoot -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+  exit 0
+}
+Log "Health check timed out"
+Restore-Old 'health_check_timeout'
+exit 1
+'''
+
+
+def _win_update_worker(version, asset, sha256_expected):
+    tmp = APP_UPDATES_DIR / f'download-{version}-win.zip.part'
+    staged_dir = APP_UPDATES_DIR / 'staged' / f'win-{version}'
+    verified_zip = APP_UPDATES_DIR / f'verified-{version}-win.zip'
+    try:
+        _app_ensure_updates_dir()
+        _app_download(asset, tmp, version)
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'staging', 'percent': 92, 'message': '正在校验 Windows zip SHA-256…'})
+        actual = _app_sha256_file(tmp)
+        if actual.lower() != str(sha256_expected).lower():
+            raise ValueError(f'SHA-256 校验失败（期望 {str(sha256_expected)[:12]}…，实际 {actual[:12]}…）')
+        os.replace(str(tmp), str(verified_zip))
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'staging', 'percent': 95, 'message': '正在解包并核对程序文件…'})
+        pkg_root = _win_safe_extract_zip(verified_zip, staged_dir)
+        got_v = (pkg_root / 'VERSION').read_text(encoding='utf-8').strip().split()[0]
+        if got_v != str(version):
+            raise ValueError(f'安装包内版本号不匹配（期望 {version}，实际 {got_v}）')
+        ts_now = time.time()
+        meta = {'version': version, 'staged_root': str(pkg_root), 'staged_dir': str(staged_dir),
+                'asset_name': (asset or {}).get('name') or '', 'sha256': sha256_expected, 'ts': ts_now}
+        _app_safe_write_text(APP_UPDATES_DIR / 'win_staged.json', json.dumps(meta, ensure_ascii=False), 0o600)
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'ready', 'percent': 100,
+                               'message': '已下载并通过校验，可重启更新',
+                               'error': '', 'staged_app': str(pkg_root), 'staged_dir': str(staged_dir),
+                               'sha256': sha256_expected, 'staged_ts': ts_now, 'finished_at': time.time()})
+    except Exception as e:
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'error', 'error': str(e), 'message': '更新准备失败', 'finished_at': time.time()})
+        for p in (tmp, staged_dir):
+            try:
+                if p.is_file():
+                    p.unlink()
+                elif p.is_dir():
+                    shutil.rmtree(str(p), ignore_errors=True)
+            except Exception:
+                pass
+        _app_release_lock()
+
+
+def _win_update_start(version=None):
+    global _APP_UPDATE_THREAD
+    with APP_UPDATE_LOCK:
+        if APP_UPDATE.get('phase') in ('downloading', 'staging', 'applying'):
+            return {'ok': False, 'error': '已有更新任务正在进行，请稍候', 'update': dict(APP_UPDATE)}
+        if APP_UPDATE.get('phase') == 'ready':
+            want = str(version or APP_UPDATE.get('version') or '').lstrip('vV')
+            if not want or want == APP_UPDATE.get('version'):
+                return {'ok': True, 'already_ready': True, 'update': _app_update_state()}
+        install_dir = _win_app_install_dir()
+        if not install_dir:
+            return {'ok': False, 'error': '源码运行模式不支持应用内整包更新；请到 Windows 发布页下载 zip 解压覆盖，或 git pull',
+                    'update': _app_update_state()}
+    st = _app_version_state(force=True)
+    if st.get('error'):
+        return {'ok': False, 'error': '检查更新失败，已取消（不使用过期缓存）：' + str(st.get('error')), 'state': st}
+    latest = st.get('latest_version') or ''
+    if not latest:
+        return {'ok': False, 'error': '未找到可用的 Windows Release', 'state': st}
+    if version and str(version).lstrip('vV') != latest:
+        return {'ok': False, 'error': f'目标版本与最新 Windows Release 不一致（最新 {latest}）', 'state': st}
+    if not st.get('has_update'):
+        return {'ok': False, 'error': '当前已是最新版本', 'state': st}
+    if not st.get('can_install'):
+        return {'ok': False, 'error': st.get('disabled_reason') or '当前无法自动更新', 'state': st}
+    rel, rel_err = _win_latest_release(force=False)
+    asset, sha, _sums, aerr = _win_asset_and_sha(rel) if (rel and not rel_err) else (None, '', '', rel_err)
+    if not (asset and sha):
+        return {'ok': False, 'error': aerr or '缺少安装包或校验值', 'state': st}
+    lock = _app_try_lock()
+    if not lock:
+        return {'ok': False, 'error': '另一个更新事务正在进行，请稍候', 'update': _app_update_state()}
+    try:
+        _app_ensure_updates_dir()
+    except Exception as e:
+        _app_release_lock()
+        return {'ok': False, 'error': f'无法创建更新目录：{e}'}
+    with APP_UPDATE_LOCK:
+        APP_UPDATE.update({'phase': 'downloading', 'version': latest, 'percent': 0,
+                           'downloaded': 0, 'total': int(asset.get('size') or 0),
+                           'message': '准备下载…', 'error': '', 'asset_name': asset.get('name') or '',
+                           'staged_app': '', 'staged_dir': '', 'started_at': time.time(),
+                           'finished_at': 0.0, 'from': _app_version(), 'config_backup': '',
+                           'sha256': sha, 'staged_ts': 0.0})
+    t = threading.Thread(target=_win_update_worker, args=(latest, asset, sha), daemon=True, name='helm-win-updater')
+    _APP_UPDATE_THREAD = t
+    t.start()
+    return {'ok': True, 'update': _app_update_state(), 'state': st}
+
+
+def _win_update_apply(d):
+    d = d if isinstance(d, dict) else {}
+    token = str(d.get('token') or '')
+    want_ver = str(d.get('version') or '').lstrip('vV')
+    with APP_UPDATE_LOCK:
+        if APP_UPDATE.get('phase') == 'applying':
+            return {'ok': False, 'error': '正在应用更新，请稍候', 'update': _app_update_state()}
+        if APP_UPDATE.get('phase') != 'ready':
+            return {'ok': False, 'error': '没有已下载并校验完成的新版本', 'update': _app_update_state()}
+        if (not token or token != APP_UPDATE.get('confirm_token')
+                or float(APP_UPDATE.get('confirm_expires') or 0) < time.time()):
+            return {'ok': False, 'error': '更新确认已失效，请重新确认更新', 'update': _app_update_state()}
+        version = str(APP_UPDATE.get('version') or '')
+        if not want_ver or want_ver != version:
+            return {'ok': False, 'error': '确认的版本缺失或与暂存版本不一致，请重新检查更新', 'update': _app_update_state()}
+        if (time.time() - float(APP_UPDATE.get('staged_ts') or 0.0)) > APP_STAGED_TTL:
+            APP_UPDATE.update({'phase': 'error', 'error': '暂存更新已过期，请重新检查更新', 'message': '更新已过期'})
+            return {'ok': False, 'error': '暂存更新已超过 24 小时有效期，请重新检查更新', 'update': _app_update_state()}
+        install_dir = _win_app_install_dir()
+        if not install_dir:
+            return {'ok': False, 'error': '当前不是 Windows 桌面安装包运行模式，无法自动安装', 'update': _app_update_state()}
+        staged_root = Path(str(APP_UPDATE.get('staged_app') or ''))
+        staged_base = APP_UPDATES_DIR / 'staged'
+        if (staged_root.is_symlink() or not staged_root.is_dir()
+                or not _app_is_safe_subpath(staged_root, staged_base)
+                or not (staged_root / 'Claude Helm.exe').is_file()
+                or not (staged_root / 'ccview-server.exe').is_file()):
+            return {'ok': False, 'error': '暂存的更新包不存在或路径异常，请重新下载', 'update': _app_update_state()}
+        cur_v, new_v = _semver_tuple(_app_version()), _semver_tuple(version)
+        if not (new_v and cur_v and new_v > cur_v):
+            return {'ok': False, 'error': '暂存版本号无效或不是升级版本', 'update': _app_update_state()}
+        if not os.access(str(install_dir.parent), os.W_OK):
+            return {'ok': False, 'error': f'没有写入 {install_dir.parent} 的权限', 'update': _app_update_state()}
+        work = _app_active_work_summary()
+        if (work.get('unknown') or work.get('managed_windows') or work.get('pending_messages')) and not d.get('confirm_active'):
+            msg = f'当前有 {work.get("managed_windows", 0)} 个运行中的托管窗口、{work.get("pending_messages", 0)} 条待发消息；更新会中断它们，请确认后重试'
+            return {'ok': False, 'error': msg, 'active_work': work, 'update': _app_update_state()}
+        lock = _app_try_lock()
+        if not lock:
+            return {'ok': False, 'error': '另一个更新事务正在进行，请稍候', 'update': _app_update_state()}
+        APP_UPDATE.update({'phase': 'applying', 'percent': 100, 'message': '正在准备重启并安装…', 'error': '',
+                           'confirm_token': '', 'confirm_expires': 0.0})
+    try:
+        _app_ensure_updates_dir()
+        ts_tag = time.strftime('%Y%m%d-%H%M%S')
+        snap = _app_snapshot_configs(ts_tag)
+        backup_dir = APP_UPDATES_DIR / 'backup' / f'win-{install_dir.name}-{ts_tag}'
+        ps1_path = APP_UPDATES_DIR / 'helm_win_updater.ps1'
+        cfg_path = APP_UPDATES_DIR / f'win_update_{version}_{ts_tag}.json'
+        cfg = {
+            'shellPid': int(_app_pid() or 0),
+            'serverPid': int(os.getpid()),
+            'installDir': str(install_dir),
+            'stagedRoot': str(staged_root),
+            'backupDir': str(backup_dir),
+            'version': version,
+            'port': int(os.environ.get('CLAUDE_HELM_PORT') or SERVER_PORT),
+            'logPath': str(APP_UPDATES_DIR / 'win_update.log'),
+            'resultPath': str(APP_UPDATES_DIR / 'last_apply.txt'),
+        }
+        # 纯 ASCII 脚本 + UTF-8 JSON 配置：彻底规避 Windows PowerShell 5.1 中文脚本编码问题
+        with open(str(ps1_path), 'wb') as f:
+            f.write(_WIN_UPDATER_PS1.encode('ascii'))
+        with open(str(cfg_path), 'wb') as f:
+            f.write(json.dumps(cfg, ensure_ascii=False).encode('utf-8'))
+        ps_exe = os.path.join(os.environ.get('SystemRoot', r'C:\Windows'), 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+        if not os.path.isfile(ps_exe):
+            ps_exe = shutil.which('powershell.exe') or 'powershell.exe'
+        res_file = APP_UPDATES_DIR / 'last_apply.txt'
+        try:
+            if res_file.is_file():
+                res_file.unlink()
+        except Exception:
+            pass
+        flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+        proc = subprocess.Popen([ps_exe, '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+                                 '-File', str(ps1_path), '-ConfigPath', str(cfg_path)],
+                                cwd=str(APP_UPDATES_DIR), env=_clean_child_env(),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                creationflags=flags, close_fds=True)
+        time.sleep(0.35)
+        if proc.poll() is not None:
+            res = _app_read_last_apply() or {}
+            raise RuntimeError('Windows 更新器提前退出：' + str(res.get('error') or f'退出码 {proc.returncode}'))
+        _app_release_lock()
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'config_backup': snap})
+        return {'ok': True, 'quit': True, 'update': _app_update_state(),
+                'message': '更新器已启动，Claude Helm 即将重启并更新到 v' + version}
+    except Exception as e:
+        _app_release_lock()
+        with APP_UPDATE_LOCK:
+            APP_UPDATE.update({'phase': 'ready', 'message': '准备更新失败，可重试', 'error': f'启动更新器失败：{e}'})
+        return {'ok': False, 'error': f'启动更新器失败：{e}', 'update': _app_update_state()}
 
 
 def _app_download(asset, dest, version):
@@ -5110,8 +5943,7 @@ def _app_update_worker(version, asset, sha256_expected):
 def _app_update_start(version=None):
     global _APP_UPDATE_THREAD
     if IS_WIN:
-        return {'ok': False, 'error': 'Windows 版独立发布，不支持应用内更新；请到 Windows 专用发布页下载新版本',
-                'update': _app_update_state()}
+        return _win_update_start(version=version)
     with APP_UPDATE_LOCK:
         if APP_UPDATE.get('phase') in ('downloading', 'staging', 'applying'):
             return {'ok': False, 'error': '已有更新任务正在进行，请稍候', 'update': dict(APP_UPDATE)}
@@ -5177,17 +6009,24 @@ def _app_try_lock():
     global _APP_FLOCK_FILE
     if _APP_FLOCK_FILE is not None:
         return _APP_FLOCK_FILE
-    try:
-        import fcntl
-    except Exception:
-        return None
+    if not IS_WIN:
+        try:
+            import fcntl
+        except Exception:
+            return None
+    else:
+        import msvcrt
     try:
         if APP_UPDATES_DIR.is_symlink():
             return None
         APP_UPDATES_DIR.mkdir(parents=True, exist_ok=True)
         f = open(APP_UPDATES_DIR / 'update.lock', 'a+')
         try:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            f.seek(0)
+            if IS_WIN:
+                msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             f.close()
             return None
@@ -5203,6 +6042,13 @@ def _app_release_lock():
     _APP_FLOCK_FILE = None
     if f not in (None, True):
         try:
+            if IS_WIN:
+                import msvcrt
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
             f.close()
         except Exception:
             pass
@@ -5438,8 +6284,7 @@ def _app_restore_script_text(swap_tool, app_path, backup_app, old_ver):
 
 def _app_update_apply(d=None):
     if IS_WIN:
-        return {'ok': False, 'error': 'Windows 版独立发布，不支持应用内更新；请到 Windows 专用发布页下载新版本',
-                'update': _app_update_state()}
+        return _win_update_apply(d)
     d = d if isinstance(d, dict) else {}
     token = str(d.get('token') or '')
     want_ver = str(d.get('version') or '').lstrip('vV')
@@ -9650,11 +10495,19 @@ def _replace_window_with_prompt(sid, pid, prompt, auto=False, snapshot=None):
         spawn_prompt = prompt
         if spawn_prompt.startswith('-'):
             spawn_prompt = '接续任务：\n' + spawn_prompt
-        res = _term_spawn(text=spawn_prompt, cwd=cwd, model=model, name=name,
+        # Windows 下多行提示词作 .cmd 位置参数会被换行截断，改为先起交互终端再正文+单独回车注入
+        spawn_via_cli_arg = not IS_WIN
+        res = _term_spawn(text=(spawn_prompt if spawn_via_cli_arg else None), cwd=cwd, model=model, name=name,
                           via_router=via, skip_perms=skip,
                           auto_trust=(not _claude_dir_trusted(cwd) and _term_auto_trust_allowed(cwd)))
         if not res.get('ok'):
             return res
+        if not spawn_via_cli_arg:
+            _ts_new = _term_get(str(res.get('sessionId') or ''))
+            _tres = _term_deliver_initial_prompt(_ts_new, prompt) if _ts_new is not None else {'ok': False, 'zero_submit': True, 'error': '新终端对象缺失'}
+            if not _tres.get('ok'):
+                _discard_managed(res.get('sessionId'))
+                return {'ok': False, 'code': 'spawn_failed', 'error': '新终端提示词投递失败：' + str(_tres.get('error') or '')}
     else:
         res = _spawn_managed(text=None, cwd=cwd, model=model, name=name,
                              via_router=via, skip_perms=skip)
@@ -10270,9 +11123,9 @@ def _auto_remind_deliver(job):
     ts = minfo.get('term_obj')
     if ts is None or getattr(ts, 'closed', True):
         return {'ok': False, 'zero_submit': True, 'error': '终端窗口已退出，已取消注入'}
-    data = (job['text'] + '\r').encode('utf-8')
     lock = getattr(ts, 'write_lock', None)
-    if lock is None or getattr(ts, 'master_fd', None) is None:
+    is_conpty = bool(getattr(getattr(ts, 'proc', None), 'is_conpty', False))
+    if lock is None or (not is_conpty and getattr(ts, 'master_fd', None) is None):
         return {'ok': False, 'uncertain': True, 'error': '终端无写锁或主 fd 信息，按交付不确定处理'}
     try:
         acquired = lock.acquire(timeout=AUTO_REMIND_SEND_TIMEOUT)
@@ -10291,6 +11144,28 @@ def _auto_remind_deliver(job):
             return {'ok': False, 'zero_submit': True, 'error': '终端窗口已退出，已取消注入'}
         if not _auto_remind_prewrite_ok(job):
             return {'ok': False, 'zero_submit': True, 'error': '提交前复核未通过（登记/开关/限频已变化），未写入任何字节'}
+        if is_conpty:
+            try:
+                ok_body = bool(ts.proc.write_pty(job['text'].encode('utf-8')))
+            except Exception as e:
+                return {'ok': False, 'zero_submit': True, 'error': f'ConPTY 正文写入异常（{e}），未提交提醒'}
+            if not ok_body:
+                return {'ok': False, 'zero_submit': True, 'error': 'ConPTY 正文写入失败，未提交提醒'}
+            # 正文与回车分开两帧发送，避免 Claude Code TUI 把同帧尾部回车当换行粘贴、停在输入框等人手动提交
+            time.sleep(0.45)
+            try:
+                ok_enter = bool(ts.proc.write_pty(b'\r'))
+            except Exception as e:
+                return {'ok': False, 'uncertain': True, 'error': f'ConPTY 回车提交异常（{e}），正文可能已入输入框'}
+            if not ok_enter:
+                return {'ok': False, 'uncertain': True, 'error': 'ConPTY 回车提交失败，正文可能已留在输入框'}
+            try:
+                ts.last_input_at = time.time()
+                ts.input_dirty = False
+                ts.input_pending = ''
+            except Exception:
+                pass
+            return {'ok': True, 'via': 'conpty'}
         fd = ts.master_fd
         _t0 = time.monotonic()
         try:
@@ -10310,18 +11185,15 @@ def _auto_remind_deliver(job):
         if time.monotonic() - _t0 >= AUTO_REMIND_SEND_TIMEOUT:
             return {'ok': False, 'zero_submit': True,
                     'error': '终端提交前复核耗时超出截止时间，未写入任何字节'}
-        try:
-            n = os.write(fd, data)
-        except Exception as e:
-            return {'ok': False, 'uncertain': True, 'error': '终端写入异常（%s），按交付不确定处理' % e}
-        if n is None or n <= 0:
-            return {'ok': False, 'uncertain': True, 'error': '终端写入 0 字节，按交付不确定处理'}
-        if n < len(data):
-            return {'ok': False, 'uncertain': True,
-                    'error': '终端短写（%d/%d，可能已提交部分字节），按交付不确定处理' % (n, len(data))}
+        if not _term_raw_write_locked(ts, job['text'].encode('utf-8')):
+            return {'ok': False, 'zero_submit': True, 'error': '终端正文写入失败，未提交提醒'}
+        time.sleep(0.45)
+        if not _term_raw_write_locked(ts, b'\r'):
+            return {'ok': False, 'uncertain': True, 'error': '终端回车提交失败（正文可能已留在输入框）'}
         try:
             ts.last_input_at = time.time()
             ts.input_dirty = False
+            ts.input_pending = ''
         except Exception:
             pass
         return {'ok': True, 'via': 'pty'}
@@ -11166,7 +12038,7 @@ def _list_dirs(path):
 
 def _session_compact(sid, pid=None):
     info = _managed_lookup(sid)
-    if info is not None and pid not in (None, '') and str(info.get('pid')) != str(pid):
+    if info is not None and pid not in (None, '') and not _managed_pid_matches(info, pid):
         return {'ok': False, 'code': 'target_mismatch', 'error': '目标窗口进程与当前选中的窗口不一致，已取消'}
     if not info:
         if _live_records_for_sid(sid):
@@ -11234,7 +12106,12 @@ def _continuation_apply(d):
             _discard_managed(new_sid)
             return {'ok': False, 'code': 'identity_mismatch', 'error': '已拒绝终止外部窗口进程：' + id_err2}
         try:
-            os.kill(int(tpid), 15)
+            if IS_WIN:
+                win_bridge = _win_bridge()
+                if not win_bridge.terminate_tree(int(tpid)):
+                    raise RuntimeError('进程树终止未生效')
+            else:
+                os.kill(int(tpid), 15)
         except Exception as e:
             _discard_managed(new_sid)
             return {'ok': False, 'error': f'结束外部窗口进程失败: {e}'}
@@ -11537,10 +12414,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/term/new':
                 _sp = d.get('skip_perms')
-                res = _term_spawn(text=d.get('text'), cwd=d.get('cwd'), model=d.get('model'),
+                _tx0 = d.get('text')
+                _use_arg_tx = bool(_tx0 and str(_tx0).strip()) and not IS_WIN and not d.get('resume')
+                res = _term_spawn(text=(_tx0 if _use_arg_tx else None), cwd=d.get('cwd'), model=d.get('model'),
                                   name=d.get('name'), via_router=bool(d.get('via_router')),
                                   skip_perms=(bool(_sp) if _sp is not None else None),
                                   resume_sid=d.get('resume'))
+                if res.get('ok') and _tx0 and str(_tx0).strip() and not _use_arg_tx:
+                    _ts0 = _term_get(str(res.get('sessionId') or ''))
+                    if _ts0 is not None:
+                        threading.Thread(target=_term_deliver_initial_prompt, args=(_ts0, str(_tx0)),
+                                         daemon=True, name='helm-term-init-prompt').start()
                 if res.get('ok'):
                     try:
                         if d.get('resume'):

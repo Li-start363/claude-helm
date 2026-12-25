@@ -127,23 +127,39 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(r.get('ok'))
 
     # ---- 外部进程身份复核 ----
-    @unittest.skipIf(sys.platform.startswith('win'), 'Windows 版按设计暂不支持外部终端窗口关闭/中断/替换')
     def test_verify_external_pid(self):
+        from unittest import mock
         tmp = tempfile.mkdtemp(prefix='helm-test-')
-        link = os.path.join(tmp, 'claude_sleeper')
+        link = None
         try:
-            os.symlink('/bin/sleep', link)
-            p = subprocess.Popen([link, '30'])
+            if sys.platform.startswith('win'):
+                p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
+                                     creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            else:
+                link = os.path.join(tmp, 'claude_sleeper')
+                os.symlink('/bin/sleep', link)
+                p = subprocess.Popen([link, '30'])
             try:
                 start = server._proc_start_utc(p.pid)
+                self.assertTrue(start)
                 rec = {'sessionId': 's-ext', 'pid': p.pid, 'procStart': start}
+                extra = []
+                if sys.platform.startswith('win'):
+                    extra = [mock.patch.object(server, '_proc_is_claude', lambda pid: int(pid) == p.pid)]
+                    for e in extra:
+                        e.start()
                 self.assertEqual(server._verify_external_pid(rec, 's-ext', str(p.pid)), '')
-                bad = dict(rec, procStart='Thu Jan  1 00:00:00 1970')
+                bad = dict(rec, procStart='0')
                 self.assertIn('启动时间', server._verify_external_pid(bad, 's-ext', str(p.pid)))
                 self.assertIn('会话记录', server._verify_external_pid(rec, 'other', str(p.pid)))
                 self.assertIn('PID', server._verify_external_pid(rec, 's-ext', 'abc'))
                 self.assertIn('自身', server._verify_external_pid(rec, 's-ext', str(os.getpid())))
+                if extra:
+                    for e in extra:
+                        e.stop()
             finally:
+                if sys.platform.startswith('win'):
+                    subprocess.run(['taskkill', '/PID', str(p.pid), '/T', '/F'], capture_output=True)
                 p.terminate()
                 p.wait(timeout=3)
         finally:

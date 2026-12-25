@@ -558,7 +558,7 @@
     const pct = w.context_pct != null ? w.context_pct + '%' : '?';
     m.innerHTML = `<div class="ctx-menu-head">${esc(w.label)} · 上下文 ${pct}${w.context_pct >= 80 ? ' · ⚠ 已超过 80%' : ''}</div>
       <button class="ctx-menu-item" data-win-action="open">打开会话</button>
-      ${w.sessionId && w.kind !== 'background' && !IS_WIN_UI ? '<button class="ctx-menu-item" data-win-action="term-resume">原生终端接续（实验）：结束本窗 → 真终端 claude --resume</button>' : ''}
+      ${w.sessionId && w.kind !== 'background' ? '<button class="ctx-menu-item" data-win-action="term-resume">原生终端接续（实验）：结束本窗 → 原生终端 claude --resume</button>' : ''}
       <div class="ctx-menu-sep"></div>
       <button class="ctx-menu-item" data-win-action="cont-open">接续：生成提示词（可选发送到新窗口 / 填入本窗口）</button>
       ${w.managed ? '<div class="ctx-menu-sep"></div><button class="ctx-menu-item danger" data-win-action="close-win">关闭窗口</button>' : ''}`;
@@ -1105,7 +1105,7 @@
       const menuHtml = menuOpen ? `<div class="win-menu-inline" data-menu-for="${esc(mkey)}">
           <div class="wim-head">${isBg ? '后台任务' : '窗口功能'}${w.context_pct >= 80 ? ' · <b class="wim-warn">上下文已超 80%</b>' : ''}</div>
           <button class="wim-item" data-win-action="open" data-sid="${esc(w.sessionId || '')}" data-win="${esc(key)}">${isBg ? '查看任务' : '打开会话'}</button>
-          ${!isBg && w.sessionId && !IS_WIN_UI ? `<button class="wim-item" data-win-action="term-resume" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">原生终端接续（实验）</span><span class="wim-d">结束本窗进程 → 在 Helm 里用真终端（claude --resume）打开同一会话</span></button>` : ''}
+          ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="term-resume" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">原生终端接续（实验）</span><span class="wim-d">结束本窗进程 → 在 Helm 里用原生终端（claude --resume）打开同一会话</span></button>` : ''}
           ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="cont-open" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">接续（生成提示词）…</span><span class="wim-d">生成后可选：发送到新窗口（保留本窗），或填入本窗口（上下文归零）</span></button>` : ''}
           ${!isBg && w.sessionId ? `<button class="wim-item" data-win-action="compact" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">压缩当前会话（compact）</span><span class="wim-d">${w.managed ? '调用 Claude Code 原生 /compact：摘要历史对话、压缩上下文，窗口保留继续运行（不清空、不换窗）' : '外部 CLI 窗口请在对应终端输入 /compact（视图不能代发斜杠命令）'}</span></button>` : ''}
           ${!isBg && w.sessionId ? `<button class="wim-item danger" data-win-action="close-win" data-sid="${esc(w.sessionId)}" data-pid="${esc(w.pid || '')}"><span class="wim-t">关闭窗口</span>${w.managed ? '' : '<span class="wim-d">结束该外部 CLI 窗口进程（会话转录保留）</span>'}</button>` : ''}
@@ -1630,7 +1630,7 @@
     state.nwStage = '正在等待终端窗口就绪';
     for (let i = 0; i < 16; i++) {
       await refreshAll();
-      const w = state.windows.find((x) => x.sessionId === sid && x.kind !== 'background');
+      const w = state.windows.find((x) => x.sessionId === sid && x.term && x.kind !== 'background');
       if (w) { openWindow(winKey(w)); return true; }
       await new Promise((r) => setTimeout(r, 400));
     }
@@ -3441,6 +3441,8 @@
     setTimeout(() => { if (_term && _term.gen === gen) _termFit(); }, 300);
   }
   function renderTermWindow(w) {
+    _detailSeq += 1;   // 作废任何尚未返回的 loadDetail，避免旧转录响应晚到把刚打开的 xterm 拆掉
+    state.selected = null; state.detail = null; state.detailMtime = null;
     state.chatKey = '';
     state.viewingSub = null;
     els.viewChat.classList.add('term-mode');
@@ -3543,6 +3545,7 @@
   }
 
   function renderNoSessionWindow(w) {
+    _detailSeq += 1;   // 进入无会话窗口空态时同样作废在途旧详情请求
     _termHide();
     _setCliBannerVer('');
     const m = sm(w);
@@ -3599,8 +3602,8 @@
   function openWindow(key, opts = {}) {
     let w = state.windows.find((x) => winKey(x) === key);
     if (!w && key.startsWith('i:')) {
-      const sid = key.slice(2);
-      const s = state.sessions.find((x) => x.id === sid);
+      const rest = key.slice(2);
+      const s = state.sessions.find((x) => x.id === rest || rest.startsWith(x.id + ':'));
       if (s) { selectSession(s.project_key, s.id, { ...opts, windowKey: key }); return; }
     }
     if (!w) return;
@@ -3918,6 +3921,14 @@
   /* ---------- refresh loop ---------- */
   async function ensureCurrentDetail() {
     if (state.viewingSub) return;
+    if (els.viewChat && els.viewChat.classList.contains('term-mode') && _term && _term.sid) {
+      const tw = state.windows.find((x) => x.term && String(x.sessionId) === String(_term.sid));
+      if (tw) {
+        state.selected = null; state.detail = null;
+        state.selectedWinKey = winKey(tw);
+        return;   // 原生终端仍存活：周期刷新保持 xterm 视图，绝不切回会话详情把终端隐藏
+      }
+    }
     if (state.selected) {
       const now = state.sessions.find((s) => s.project_key === state.selected.project && s.id === state.selected.id);
       if (now && now.mtime !== state.detailMtime) await loadDetail(state.selected.project, state.selected.id);
@@ -4147,8 +4158,8 @@
       else if (lat) line += `${cur ? ' · ' : ''}已是最新版本（最新 v${esc(lat)}）`;
       if (!lat && v.error) line = `${cur ? `当前版本 <b>v${esc(cur)}</b> · ` : ''}<span class="err">检查更新失败：${esc(v.error)}</span>`;
       if (v.error) extra += `<div class="cli-ver-time">${esc(v.error)}</div>`;
-      if (v.mode === 'source') extra += `<div class="cli-ver-time">源码运行模式：不支持应用内整包更新；可到发布页下载 DMG 或 git pull。</div>`;
-      if (v.disabled_reason && /Windows/.test(v.disabled_reason)) extra += `<div class="cli-ver-time">${esc(v.disabled_reason)}</div>`;
+      if (v.mode === 'source') extra += `<div class="cli-ver-time">${IS_WIN_UI ? '源码运行模式：不支持应用内整包更新；可到发布页下载 Windows zip 解压覆盖，或 git pull。' : '源码运行模式：不支持应用内整包更新；可到发布页下载 DMG 或 git pull。'}</div>`;
+      if (v.disabled_reason && v.mode !== 'source' && /Windows/.test(v.disabled_reason)) extra += `<div class="cli-ver-time">${esc(v.disabled_reason)}</div>`;
       if (v.last_apply && v.last_apply.ok === '0' && v.last_apply.error) {
         const la = v.last_apply;
         const rb = la.rollback || '';
@@ -4214,7 +4225,7 @@
     const lat = v.latest_version || v.latest || '';
     if (!lat) return;
     const sz = v.asset_size ? `（约 ${fmtSize(v.asset_size)}）` : '';
-    if (!confirm(`将下载 Claude Helm v${lat}${sz} 并校验 SHA-256 与发布签名；下载完成后可选择重启并更新。\n\n配置与历史记录不会改动。现在开始下载？`)) return;
+    if (!confirm(`将下载 Claude Helm v${lat}${sz} 并${IS_WIN_UI ? '校验 SHA-256' : '校验 SHA-256 与发布签名'}；下载完成后可选择重启并更新。\n\n配置与历史记录不会改动。现在开始下载？`)) return;
     state.appStarting = true;
     if (state.tab === 'contact') renderAppVersion();
     let res;
@@ -4278,8 +4289,14 @@
       state.appApplying = false;
       try {
         const d = await fetchJsonTimeout('/api/app/version', {}, 8000);
-        state.appVer = d;
-        if (d.update) state.appUpd = d.update;
+        if (d && (d.app_version === tv || d.current_version === tv)) {
+          state.appApplying = false;
+          state.appVer = d;
+          if (d.update) state.appUpd = d.update;
+          updateContactTabBadge();
+          if (state.tab === 'contact') renderAppVersion();
+          return;
+        }
       } catch (e) {}
       updateContactTabBadge();
       if (state.tab === 'contact') renderAppVersion();
@@ -4723,6 +4740,8 @@
     });
 
     document.addEventListener('input', (e) => { if (e.target && e.target.closest && e.target.closest('#task-modal')) updateTaskPreview(); });
+    const _cab = document.getElementById('chat-avatar-btn');
+    if (_cab) _cab.textContent = state.userEmoji || '🧑';
     els.composerSend.addEventListener('click', sendComposer);
     if (els.composerStop) els.composerStop.addEventListener('click', stopCurrentWork);
     els.composerInput.addEventListener('keydown', (e) => {

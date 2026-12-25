@@ -23,7 +23,7 @@ cp -r "$REPO/static" "$REPO/vendor" "$BUILD_SRC/"
 mkdir -p "$BUILD_SRC/dist" "$BUILD_SRC/work"
 
 # 1) 服务端 ccview-server.exe（Windows x64，单文件）
-CMD="$WINE64 C:/Python312/python.exe -m PyInstaller --noconfirm --clean --onefile --name ccview-server --distpath C:/helm-build/src/dist --workpath C:/helm-build/src/work --specpath C:/helm-build/src --add-data 'C:/helm-build/src/static;static' --add-data 'C:/helm-build/src/vendor;vendor' --add-data 'C:/helm-build/src/VERSION;.' --add-data 'C:/helm-build/src/RELEASE_PUBKEY.pem;.' --hidden-import certifi --collect-data certifi C:/helm-build/src/server.py"
+CMD="$WINE64 C:/Python312/python.exe -m PyInstaller --noconfirm --clean --onefile --name ccview-server --distpath C:/helm-build/src/dist --workpath C:/helm-build/src/work --specpath C:/helm-build/src --add-data 'C:/helm-build/src/static;static' --add-data 'C:/helm-build/src/vendor;vendor' --add-data 'C:/helm-build/src/VERSION;.' --add-data 'C:/helm-build/src/RELEASE_PUBKEY.pem;.' --hidden-import certifi --collect-data certifi --hidden-import win_bridge --collect-all winpty C:/helm-build/src/server.py"
 script -qec "$CMD" "$OUT/pyinstaller.log" >/dev/null 2>&1 || { echo "PyInstaller 构建失败，见 $OUT/pyinstaller.log"; exit 1; }
 [ -s "$BUILD_SRC/dist/ccview-server.exe" ] || { echo "缺少 ccview-server.exe"; exit 1; }
 cp "$BUILD_SRC/dist/ccview-server.exe" "$PKG/ccview-server.exe"

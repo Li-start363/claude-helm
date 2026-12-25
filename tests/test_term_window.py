@@ -83,9 +83,17 @@ class TermInputResizeTests(unittest.TestCase):
         with mock.patch.dict(server.TERMS, {'sid1': ts}, clear=True):
             self.assertFalse(server._term_resize('sid1', 'x', 24).get('ok'))
 
-    @unittest.skipIf(sys.platform.startswith('win'), '原生 PTY（fcntl/termios）在 Windows 版暂不支持')
     def test_resize_clamps_and_ioctl(self):
         ts = FakeTerm()
+        if sys.platform.startswith('win'):
+            ts.proc = mock.Mock()
+            ts.master_fd = None
+            with mock.patch.dict(server.TERMS, {'sid1': ts}, clear=True):
+                r = server._term_resize('sid1', 9999, 1)
+            self.assertTrue(r.get('ok'))
+            self.assertEqual((r.get('cols'), r.get('rows')), (400, 5))
+            ts.proc.resize_pty.assert_called_once_with(400, 5)
+            return
         calls = []
 
         def fake_ioctl(fd, req, data):
@@ -110,18 +118,65 @@ class TermSpawnValidationTests(unittest.TestCase):
         self.assertFalse(server._term_spawn(name=123).get('ok'))
 
     def test_windows_unsupported(self):
-        with mock.patch.object(server.sys, 'platform', 'win32'):
+        with mock.patch.object(server, '_term_supported', return_value=False):
             r = server._term_spawn(cwd='/tmp')
         self.assertFalse(r.get('ok'))
-        self.assertIn('Windows', r.get('error') or '')
+        self.assertIn('原生终端', r.get('error') or '')
+
+    def test_windows_conpty_spawn_path(self):
+        """Windows ConPTY 分支：调用 win_bridge.spawn_conpty 并把 TermSession 接入 TERMS/MANAGED。"""
+        if not server.IS_WIN:
+            self.skipTest('Windows ConPTY 分支专属')
+        seen = {}
+        class Proc:
+            pid = 4242
+            is_conpty = True
+            stdin = stdout = stderr = None
+            def poll(self):
+                return None
+            def wait(self, timeout=None):
+                return 0
+            def terminate(self):
+                pass
+        class TS:
+            pass
+        class Th:
+            def __init__(self, *a, **k):
+                pass
+            def start(self):
+                pass
+        sid_holder = {}
+        def fake_ts(sid, *a, **k):
+            sid_holder['sid'] = sid
+            return TS()
+        with mock.patch.object(server, '_term_supported', return_value=True), \
+             mock.patch.object(server, '_spawn_preflight', lambda c, v: ''), \
+             mock.patch.object(server, '_active_provider_env', lambda: {}), \
+             mock.patch.object(server, '_default_skip_perms', lambda: False), \
+             mock.patch('win_bridge.spawn_conpty', lambda cmd, cwd=None, env=None, rows=40, cols=120: (seen.update(env=env, cmd=cmd) or Proc())), \
+             mock.patch.object(server, 'TermSession', fake_ts), \
+             mock.patch.object(server.threading, 'Thread', Th):
+            r = server._term_spawn(cwd='/tmp', text='hello')
+        try:
+            self.assertTrue(r.get('ok'), r)
+            self.assertTrue(r.get('term'))
+            self.assertEqual(seen['env'].get('TERM_PROGRAM'), 'Windows_Terminal')
+            self.assertIn('--session-id', seen['cmd'])
+        finally:
+            sid = sid_holder.get('sid')
+            with server.MANAGED_LOCK:
+                server.MANAGED.pop(sid, None)
+            with server.TERMS_LOCK:
+                server.TERMS.pop(sid, None)
 
     def test_resume_missing_sid(self):
         self.assertFalse(server._term_resume('').get('ok'))
 
 
-    @unittest.skipIf(sys.platform.startswith('win'), '原生 PTY（pty.openpty/fcntl）在 Windows 版暂不支持')
     def test_spawn_env_mimics_terminal_app_for_mascot(self):
-        """Clawd 吉祥物按 TERM_PROGRAM 选画法：Helm 原生终端模拟 Terminal.app，避免全块黑底显得发黑。"""
+        """Clawd 吉祥物按 TERM_PROGRAM 选画法：POSIX 模拟 Terminal.app，Windows ConPTY 模拟 Windows_Terminal。"""
+        if sys.platform.startswith('win'):
+            return self.test_windows_conpty_spawn_path()
         seen = {}
 
         class Proc:

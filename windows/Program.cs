@@ -73,6 +73,12 @@ static class Program
                 StandardOutputEncoding = Encoding.UTF8,
                 StandardErrorEncoding = Encoding.UTF8,
             };
+            foreach (string key in psi.Environment.Keys.ToList())
+            {
+                var ku = key.ToUpperInvariant();
+                if (ku.StartsWith("_PYI_") || ku.StartsWith("_MEIPASS") || ku == "PYTHONHOME" || ku == "PYTHONPATH")
+                    psi.Environment.Remove(key);
+            }
             psi.Environment["CCVIEW_FROM_DESKTOP_APP"] = "1";
             psi.Environment["CCVIEW_NO_OPEN"] = "1";
             psi.Environment["CLAUDE_HELM_APP_PID"] = Environment.ProcessId.ToString();

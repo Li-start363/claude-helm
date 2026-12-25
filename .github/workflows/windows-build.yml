@@ -19,8 +19,8 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install PyInstaller
-        run: python -m pip install --upgrade pip pyinstaller certifi
+      - name: Install PyInstaller and ConPTY backend
+        run: python -m pip install --upgrade pip pyinstaller certifi pywinpty
 
       - name: Build ccview-server.exe
         shell: pwsh
@@ -29,7 +29,8 @@ jobs:
           python -m PyInstaller --noconfirm --clean --onefile --name ccview-server `
             --distpath "$root\build\windows\pyi-dist" --workpath "$root\build\windows\pyi-work" --specpath "$root\build\windows" `
             --add-data "$root\static;static" --add-data "$root\vendor;vendor" --add-data "$root\VERSION;." --add-data "$root\RELEASE_PUBKEY.pem;." `
-            --hidden-import certifi --collect-data certifi "$root\server.py"
+            --hidden-import certifi --collect-data certifi `
+            --hidden-import win_bridge --collect-all winpty "$root\server.py"
 
       - uses: actions/setup-dotnet@v4
         with:
@@ -77,9 +78,9 @@ jobs:
           包内容：Claude Helm.exe（WinForms + WebView2 外壳）、ccview-server.exe（服务端单文件）、VERSION。
           用法：解压后双击 Claude Helm.exe（Win10/11 x64，需 Edge WebView2 Runtime，一般自带）；本机需已装 Claude Code CLI（%USERPROFILE%\.local\bin\claude.exe 或 %APPDATA%\npm\claude.cmd）。
 
-          与 macOS 隔离：Windows 端 /api/app/version 不请求 GitHub 发布接口，应用内更新入口关闭；macOS App 的 releases/latest 不会看到本 Pre-release。
+          与 macOS 隔离：Windows 端检查更新只读取 windows-v* 独立通道，不会串到 macOS 的 DMG / releases/latest。
 
-          当前限制：原生终端窗口（PTY，暂缺 ConPTY）不可用；外部既有 CLI 窗口可只读，关闭/中断/替换暂拒；跨会话 UDS 消息不可用；不支持应用内自动更新（请到 windows-v* 发布页下载）。真实 Windows 上 WebView2 渲染与真 CLI 交互待实机确认。
+          原生能力：原生终端窗口与「原生终端接续」已基于 Windows ConPTY 实现；支持外部 CLI 窗口身份复核后的关闭与替换（外部窗口中断优先向控制台发送 Esc，Windows Terminal 伪控制台拒绝附加时会明确提示且不杀进程）；跨会话消息已支持连接 Claude Code Windows 命名管道；安装包运行模式下支持检查更新并应用内自动安装（下载校验 SHA-256SUMS-windows.txt、自动备份并在健康检查失败时回滚）。
 
           校验：SHA256SUMS-windows.txt（与 macOS 的 SHA256SUMS.txt 分开命名）。
           "@
