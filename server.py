@@ -4114,6 +4114,10 @@ APP_JSON_MAX = 2 * 1024 * 1024
 APP_DOWNLOAD_MAX = 512 * 1024 * 1024
 APP_DOWNLOAD_TOTAL_TIMEOUT = 300
 APP_UPDATE_TIMEOUT = 30
+# 更新检查 / 校验文件下载：国内经系统代理到 GitHub 常 4–9 秒，旧 8 秒死线会卡边界偶发「请求超时」
+APP_HTTP_TIMEOUT = 30
+APP_HTTP_ATTEMPTS = 2
+APP_HTTP_RETRY_GAP = 0.5
 APP_BUNDLE_ID = 'com.li-start363.claude-helm'
 APP_UPDATES_DIR = HOME / '.config' / 'claude-local-view' / 'updates'
 APP_UPDATE_LOCK = threading.RLock()
@@ -4525,7 +4529,8 @@ def _app_open_url(req, timeout=8, direct=False):
     return opener.open(req, timeout=timeout)
 
 
-def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_bytes=APP_JSON_MAX):
+def _app_http_get(url, timeout=APP_HTTP_TIMEOUT, headers=None, accept='application/json', max_bytes=APP_JSON_MAX,
+                  attempts=APP_HTTP_ATTEMPTS):
     import urllib.error
     import urllib.request
     hdrs = {
@@ -4534,12 +4539,13 @@ def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_b
     }
     if headers:
         hdrs.update(headers)
-    deadline = time.monotonic() + float(timeout)
 
     def _once(direct):
         req = urllib.request.Request(url, headers=hdrs)
         chunks = []
         total = 0
+        # 每次尝试独立计时：重试不吃上一次的预算
+        deadline = time.monotonic() + float(timeout)
         with _app_open_url(req, timeout=timeout, direct=direct) as r:
             while True:
                 if time.monotonic() > deadline:
@@ -4553,18 +4559,25 @@ def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_b
                 chunks.append(chunk)
         return b''.join(chunks)
 
-    try:
-        return _once(False)
-    except urllib.error.HTTPError as e:
-        # 系统代理出口 IP 命中 GitHub 匿名 API 限流（403/429）时，改走直连重试一次；
-        # 直连也不通则把直连错误抛给上层（与原先的报错路径一致）。
-        if e.code in (403, 429):
-            try:
-                e.close()
-            except Exception:
-                pass
-            return _once(True)
-        raise
+    tries = max(1, int(attempts or 1))
+    for i in range(tries):
+        try:
+            return _once(False)
+        except urllib.error.HTTPError as e:
+            # 系统代理出口 IP 命中 GitHub 匿名 API 限流（403/429）时，改走直连重试一次；
+            # 直连也不通则把直连错误抛给上层（与原先的报错路径一致）。
+            if e.code in (403, 429):
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                return _once(True)
+            raise
+        except (TimeoutError, OSError):
+            # 超时 / 网络瞬断：间隔后再试一次；次数用尽仍失败则照旧抛给上层
+            if i + 1 >= tries:
+                raise
+            time.sleep(APP_HTTP_RETRY_GAP)
 
 
 def _app_http_error_text(e):
@@ -4664,7 +4677,7 @@ def _app_latest_release(force=False):
     if not _app_url_allowed(APP_RELEASE_API):
         return None, 'Release API 地址不在允许的 GitHub/测试本机白名单内'
     try:
-        raw = json.loads(_app_http_get(APP_RELEASE_API, timeout=8,
+        raw = json.loads(_app_http_get(APP_RELEASE_API, timeout=APP_HTTP_TIMEOUT,
                                        accept='application/vnd.github+json').decode('utf-8', 'replace'))
         rel = _app_normalize_release(raw)
         ts = time.time()
@@ -4790,9 +4803,9 @@ def _app_signed_manifest(rel, asset):
     cached = _APP_CHECKSUM_CACHE.get(cache_key)
     if not cached or (now - float(cached.get('ts') or 0)) > APP_CHECKSUM_TTL:
         try:
-            raw_chk = _app_http_get(chk['url'], timeout=8, accept='application/octet-stream',
+            raw_chk = _app_http_get(chk['url'], timeout=APP_HTTP_TIMEOUT, accept='application/octet-stream',
                                     max_bytes=APP_JSON_MAX)
-            raw_sig = _app_http_get(sig['url'], timeout=8, accept='application/octet-stream',
+            raw_sig = _app_http_get(sig['url'], timeout=APP_HTTP_TIMEOUT, accept='application/octet-stream',
                                     max_bytes=1024 * 1024)
         except Exception as e:
             return '', b'', b'', f'校验文件下载失败：{_app_http_error_text(e)}'

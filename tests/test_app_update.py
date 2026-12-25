@@ -284,6 +284,25 @@ class AppVersionStateTests(_UpdateBase):
         self.assertFalse(st['can_install'])
         self.assertIn('联网检查失败', st['error'])
 
+    def test_release_and_checksum_fetches_use_relaxed_timeout(self):
+        """更新检查 + 校验清单/签名都走 30 秒超时（不再 8 秒卡边界）。"""
+        payload = _release_payload('1.1.0')
+        seen = []
+        inner = _http_mock(payload)
+
+        def spy(url, timeout=8, **kw):
+            seen.append(timeout)
+            return inner(url, timeout=timeout, **kw)
+
+        with mock.patch.object(server, '_app_http_get', side_effect=spy):
+            st = server._app_version_state(force=True)
+        self.assertTrue(st['can_install'])
+        self.assertGreaterEqual(len(seen), 3)
+        for t in seen:
+            self.assertEqual(t, server.APP_HTTP_TIMEOUT)
+        self.assertGreaterEqual(server.APP_HTTP_TIMEOUT, 30)
+        self.assertEqual(server.APP_HTTP_ATTEMPTS, 2)
+
     def test_stale_cache_on_error_blocks_auto_install(self):
         payload = _release_payload('1.1.0')
         st1 = self._state(payload)
@@ -886,6 +905,36 @@ class HttpProxyFallbackTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError):
                 server._app_http_get('https://api.github.com/x', timeout=3)
         self.assertEqual(calls, [False])
+
+    def test_http_get_retries_once_after_timeout(self):
+        calls = []
+
+        def fake_open(req, timeout=8, direct=False):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise TimeoutError('请求超时')
+            return _FakeResp(b'ok')
+
+        with mock.patch.object(server, '_app_open_url', side_effect=fake_open), \
+                mock.patch('time.sleep', return_value=None) as sl:
+            data = server._app_http_get('https://api.github.com/repos/Li-start363/claude-helm/releases/latest')
+        self.assertEqual(data, b'ok')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], server.APP_HTTP_TIMEOUT)
+        self.assertTrue(sl.called)
+
+    def test_http_get_gives_up_after_last_retry(self):
+        calls = []
+
+        def fake_open(req, timeout=8, direct=False):
+            calls.append(1)
+            raise OSError('network unreachable')
+
+        with mock.patch.object(server, '_app_open_url', side_effect=fake_open), \
+                mock.patch('time.sleep', return_value=None):
+            with self.assertRaises(OSError):
+                server._app_http_get('https://api.github.com/x')
+        self.assertEqual(len(calls), server.APP_HTTP_ATTEMPTS)
 
     def test_app_open_url_direct_disables_system_proxy(self):
         seen = []

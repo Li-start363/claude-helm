@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.3.12（2026-12-25 · 更新器联网超时放宽 + 重试：不再偶发「校验文件下载失败：请求超时」）
+
+- 修复：**自动更新偶发「校验文件下载失败：联网检查失败：请求超时」**——更新检查（GitHub Release API）与校验清单/签名（`SHA256SUMS.txt`、`SHA256SUMS.txt.sig`）下载的 `_app_http_get` 单次总超时原为 8 秒；国内经系统代理到 GitHub 实测 4–9 秒波动，8 秒死线卡边界就会偶发超时（2026-12-25 本机连测 8.3 / 4.3 / 5.6 秒）。现单次超时放宽为 `APP_HTTP_TIMEOUT=30` 秒，并对超时/网络瞬断（`TimeoutError`/`OSError`）重试一次（`APP_HTTP_ATTEMPTS=2`，间隔 `APP_HTTP_RETRY_GAP=0.5` 秒，每次尝试独立计时）；403/429 走直连的既有回退不变。Contact me 页「检查更新」等待上限 15 秒→200 秒，覆盖重试耗时。
+- 测试：`tests/test_app_update.py` 新增 3 项（超时后重试一次成功并等待；重试耗尽仍抛出；Release API / 校验清单 / 签名三处 fetch 均为 30 秒超时且重试次数=2）；该文件 47 项全过，全量测试通过。
+
 ## v1.3.11（2026-12-25 · 启动 PATH 补齐：托管窗口里的 MCP 不再 ENOENT 掉线）
 
 - 修复：**从 Finder/launchd 启动 Helm 时，托管窗口里基于 `uvx`/`npx` 的 MCP 服务器全部连不上（掉线）**——GUI 进程 PATH 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，视图窗口与原生终端窗口里的 claude 继承后找不到 `uvx`、`npx`（ENOENT），arxiv、playwright、tavily、mac-gui、peekaboo 等 MCP 启动即失败。`server.py` 启动时新增 `_augment_user_path()`：把已存在的用户工具目录（`~/.local/bin`、`/opt/homebrew/bin`、`/opt/homebrew/sbin`、`/usr/local/bin`、`~/.npm-global/bin`、`~/.nvm/versions/node/*/bin` 等）补进本进程 PATH，所有子进程自动继承；不改 `~/.claude.json`、不改用户配置。本次只改这一处。
