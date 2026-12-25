@@ -110,6 +110,7 @@ def _http_mock(payload, sha='a' * 64, sig=b'FAKE-SIG'):
     return fake_get
 
 
+@unittest.skipIf(sys.platform != 'darwin', 'macOS 应用内更新专属测试（DMG/codesign/.app），非 macOS 跳过')
 class _UpdateBase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix='helm-upd-test-'))
@@ -776,6 +777,7 @@ class OriginValidationTests(unittest.TestCase):
         self.assertFalse(server._origin_ok(self._H('127.0.0.1:8765', 'null')))
 
 
+@unittest.skipIf(sys.platform != 'darwin', 'macOS 应用内更新专属测试（Windows/其他平台不走 macOS 发布接口）')
 class AppVersionHttpTests(unittest.TestCase):
     def _free_port(self):
         s = socket.socket()

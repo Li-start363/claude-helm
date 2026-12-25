@@ -65,6 +65,8 @@ class _ServerProc:
             env.pop(k, None)
         env['NO_PROXY'] = '127.0.0.1,localhost'
         env['HOME'] = str(self.home)
+        if os.name == 'nt':
+            env['USERPROFILE'] = str(self.home)
         env['CLAUDE_HELM_PROXY_PORT'] = str(self.proxy_port)
         env['CCVIEW_NO_OPEN'] = '1'
         for k in ('ANTHROPIC_MODEL', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_API_KEY'):
@@ -165,7 +167,8 @@ _SLEEP_PROCS = {}
 
 def _sleep_proc():
     """一个存活且不会自己退出的子进程，用来充当「运行中的 CLI 窗口 pid」。"""
-    p = subprocess.Popen(['/bin/sleep', '120'])
+    cmd = [sys.executable, '-c', 'import time; time.sleep(120)'] if os.name == 'nt' else ['/bin/sleep', '120']
+    p = subprocess.Popen(cmd)
     _SLEEP_PROCS[p.pid] = p
     return p.pid
 
@@ -297,7 +300,7 @@ class HeadlessCoreTests(unittest.TestCase):
     """无前端连接时：窗口列表 / 子代理 1 分钟过期 / 诊断 / 路由判定 / 打分 / 注入回滚。"""
 
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp(prefix='helmh_', dir='/tmp'))
+        self.home = Path(tempfile.mkdtemp(prefix='helmh_', dir=tempfile.gettempdir()))
         self.pid = None
         self.srv = None
 
@@ -515,7 +518,7 @@ class HeadlessSchedulerTests(unittest.TestCase):
     """定时任务：服务进程启动后由进程内调度线程到点投递，全程不打开页面、不发任何 HTTP 请求。"""
 
     def setUp(self):
-        self.home = Path(tempfile.mkdtemp(prefix='helmh_', dir='/tmp'))
+        self.home = Path(tempfile.mkdtemp(prefix='helmh_', dir=tempfile.gettempdir()))
         self.pid = None
         self.srv = None
         self.uds = None
@@ -538,6 +541,8 @@ class HeadlessSchedulerTests(unittest.TestCase):
         shutil.rmtree(self.home, ignore_errors=True)
 
     def _listen_uds(self, path):
+        if not hasattr(socket, 'AF_UNIX'):
+            self.skipTest('当前平台 socket 无 AF_UNIX，跳过 POSIX UDS 钩子用例')
         self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self._sock.bind(str(path))
         self._sock.listen(5)
@@ -619,7 +624,7 @@ class ScoringAndCronUnitTests(unittest.TestCase):
     """进程内单元：打分线程独立跑完/失败收口；cron 星期 7=周日。"""
 
     def test_scoring_thread_runs_and_finishes_without_requests(self):
-        marker = Path(tempfile.mkdtemp(prefix='helmh_', dir='/tmp')) / 'scored.flag'
+        marker = Path(tempfile.mkdtemp(prefix='helmh_', dir=tempfile.gettempdir())) / 'scored.flag'
         orig_load, orig_proxy, orig_log = server._load_switchkit, server._proxy_ok, server._log_err
 
         class Fake:

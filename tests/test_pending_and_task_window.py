@@ -11,6 +11,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -286,7 +287,11 @@ class DesktopCacheTests(unittest.TestCase):
         try:
             t0 = time.time()
             mech = server.list_mechanisms()
-            tasks = server._tasks_list()
+            with tempfile.TemporaryDirectory() as _td:
+                _tp = Path(_td) / 'scheduled_tasks.json'
+                _tp.write_text(json.dumps({'tasks': [{'id': 't1', 'prompt': '缓存隔离测试任务', 'cron': '0 9 * * *', 'createdAt': 1700000000}]}, ensure_ascii=False), encoding='utf-8')
+                with mock.patch.object(server, '_native_tasks_path', lambda: _tp):
+                    tasks = server._tasks_list()
             dt = time.time() - t0
             self.assertLess(dt, 3.0)
             self.assertIsNone(mech.get('task_state'))

@@ -69,13 +69,22 @@ def classify(text):
         if pat.search(text or ""): return {"label": label, "color": color, "key": label}
     return {"label": "通用", "color": "#6b7280", "key": "通用"}
 
+_SSL_CTX_CACHE = None
+_SSL_CTX_LOCK = threading.Lock()
+
 def _ssl_ctx():
-    import ssl
-    try:
-        import certifi
-        return ssl.create_default_context(cafile=certifi.where())
-    except Exception:
-        return ssl.create_default_context()
+    # Windows 下每次 load_verify_locations(certifi) 约耗时 1 秒；同一进程内缓存复用一次即可
+    global _SSL_CTX_CACHE
+    if _SSL_CTX_CACHE is None:
+        with _SSL_CTX_LOCK:
+            if _SSL_CTX_CACHE is None:
+                import ssl
+                try:
+                    import certifi
+                    _SSL_CTX_CACHE = ssl.create_default_context(cafile=certifi.where())
+                except Exception:
+                    _SSL_CTX_CACHE = ssl.create_default_context()
+    return _SSL_CTX_CACHE
 
 def call_layer(layer_name, cfg, system_prompt, user_prompt, task_id):
     key = read_key(cfg.get("key_file", ""))

@@ -127,6 +127,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertFalse(r.get('ok'))
 
     # ---- 外部进程身份复核 ----
+    @unittest.skipIf(sys.platform.startswith('win'), 'Windows 版按设计暂不支持外部终端窗口关闭/中断/替换')
     def test_verify_external_pid(self):
         tmp = tempfile.mkdtemp(prefix='helm-test-')
         link = os.path.join(tmp, 'claude_sleeper')

@@ -83,6 +83,7 @@ class TermInputResizeTests(unittest.TestCase):
         with mock.patch.dict(server.TERMS, {'sid1': ts}, clear=True):
             self.assertFalse(server._term_resize('sid1', 'x', 24).get('ok'))
 
+    @unittest.skipIf(sys.platform.startswith('win'), '原生 PTY（fcntl/termios）在 Windows 版暂不支持')
     def test_resize_clamps_and_ioctl(self):
         ts = FakeTerm()
         calls = []
@@ -118,6 +119,7 @@ class TermSpawnValidationTests(unittest.TestCase):
         self.assertFalse(server._term_resume('').get('ok'))
 
 
+    @unittest.skipIf(sys.platform.startswith('win'), '原生 PTY（pty.openpty/fcntl）在 Windows 版暂不支持')
     def test_spawn_env_mimics_terminal_app_for_mascot(self):
         """Clawd 吉祥物按 TERM_PROGRAM 选画法：Helm 原生终端模拟 Terminal.app，避免全块黑底显得发黑。"""
         seen = {}

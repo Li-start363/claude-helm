@@ -121,9 +121,10 @@ def _proc_terminate(proc):
     """结束子进程。Windows 下用 taskkill /T /F 连子进程树一起结束（cmd.exe 包装的 claude.cmd 需要）。"""
     if IS_WIN:
         try:
-            subprocess.run(['taskkill', '/PID', str(int(proc.pid)), '/T', '/F'],
-                           capture_output=True, timeout=10, **_cli_popen_kwargs())
-            return
+            r = subprocess.run(['taskkill', '/PID', str(int(proc.pid)), '/T', '/F'],
+                               capture_output=True, timeout=10, **_cli_popen_kwargs())
+            if r.returncode == 0:
+                return
         except Exception:
             pass
     proc.terminate()
@@ -7031,9 +7032,13 @@ def _start_switchkit_server():
                 return
             return super().do_POST()
 
+    class GuardedHTTPServer(ThreadingHTTPServer):
+        # Windows 下 SO_REUSEADDR 会允许抢占已占用的监听端口，必须关闭才能触发端口身份守卫
+        allow_reuse_address = False
+
     def run():
         try:
-            srv = ThreadingHTTPServer(('127.0.0.1', SWITCHKIT_PORT), GuardedHandler)
+            srv = GuardedHTTPServer(('127.0.0.1', SWITCHKIT_PORT), GuardedHandler)
             srv.daemon_threads = True
             PROXY_STATE.update(ok=True, error='', provenance='helm')
             srv.serve_forever()
@@ -10136,12 +10141,17 @@ def _view_stdin_write_bounded(minfo, text, timeout, precheck=None):
                 return 'uncertain', '视图窗口输入写入超时（已写 %d/%d 字节），按交付不确定处理' % (written, len(raw))
             try:
                 _r, sel_w, _x = select.select([], [fd], [], remain)
+                sel_ready = bool(sel_w)
             except Exception as e:
-                if written == 0:
-                    return 'zero_submit', '视图窗口可写性检测异常（%s），未写入任何字节，可重试' % e
-                minfo['stdin_broken'] = True
-                return 'uncertain', '视图窗口可写性检测异常（%s；已写 %d/%d），按交付不确定处理' % (e, written, len(raw))
-            if not sel_w:
+                if IS_WIN and isinstance(e, OSError) and getattr(e, 'winerror', None) == 10038:
+                    # Windows 的 select 只支持套接字不支持匿名管道；fd 已设为非阻塞，交非阻塞 os.write 判定
+                    sel_ready = True
+                else:
+                    if written == 0:
+                        return 'zero_submit', '视图窗口可写性检测异常（%s），未写入任何字节，可重试' % e
+                    minfo['stdin_broken'] = True
+                    return 'uncertain', '视图窗口可写性检测异常（%s；已写 %d/%d），按交付不确定处理' % (e, written, len(raw))
+            if not sel_ready:
                 continue
             if written == 0 and precheck is not None:
                 try:
@@ -10157,6 +10167,7 @@ def _view_stdin_write_bounded(minfo, text, timeout, precheck=None):
             try:
                 n = os.write(fd, view)
             except BlockingIOError:
+                time.sleep(0.01)
                 continue
             except Exception as e:
                 minfo['stdin_broken'] = True
@@ -10284,9 +10295,13 @@ def _auto_remind_deliver(job):
         _t0 = time.monotonic()
         try:
             sel_r, sel_w, _ = select.select([], [fd], [], AUTO_REMIND_SEND_TIMEOUT)
+            sel_ok = bool(sel_w)
         except Exception as e:
-            return {'ok': False, 'uncertain': True, 'error': '终端可写性检测异常（%s），按交付不确定处理' % e}
-        if not sel_w:
+            if IS_WIN and isinstance(e, OSError) and getattr(e, 'winerror', None) == 10038:
+                sel_ok = True  # Windows 管道 fd 不支持 select，由后续非阻塞/截止复核兜底
+            else:
+                return {'ok': False, 'uncertain': True, 'error': '终端可写性检测异常（%s），按交付不确定处理' % e}
+        if not sel_ok:
             return {'ok': False, 'zero_submit': True,
                     'error': '终端缓冲在 %.0f 秒内不可写，未写入任何字节，可重试' % AUTO_REMIND_SEND_TIMEOUT}
         if not _auto_remind_prewrite_ok(job):
