@@ -292,6 +292,45 @@ class WinUpdateStateTests(unittest.TestCase):
         self.assertEqual(r.get('via'), 'conpty')
         self.assertEqual(written, ['继续任务'.encode('utf-8'), b'\r'])
 
+    def test_managed_send_term_splits_text_and_enter(self):
+        class TS:
+            closed = False
+            input_dirty = True
+            input_pending = '继续'
+            last_input_at = 0.0
+            writes = []
+            def write(self, data):
+                self.writes.append(bytes(data))
+                return True
+        ts = TS()
+        ts.writes = []
+        info = {'pid': 100, 'term': True, 'term_obj': ts}
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info), \
+             mock.patch.object(server.time, 'sleep', lambda _s: None):
+            r = server._managed_send('s1', '/compact 压缩上下文')
+        self.assertTrue(r.get('ok'), r)
+        self.assertEqual(ts.writes, ['/compact 压缩上下文'.encode('utf-8'), b'\r'])
+        self.assertFalse(ts.input_dirty)
+        self.assertEqual(ts.input_pending, '')
+
+    def test_managed_send_term_enter_failure_marks_dirty(self):
+        seq = {'n': 0}
+        class TS:
+            closed = False
+            input_dirty = False
+            last_input_at = 0.0
+            def write(self, data):
+                seq['n'] += 1
+                return seq['n'] == 1
+        ts = TS()
+        info = {'pid': 100, 'term': True, 'term_obj': ts}
+        with mock.patch.object(server, '_managed_lookup', lambda sid: info), \
+             mock.patch.object(server.time, 'sleep', lambda _s: None):
+            r = server._managed_send('s1', 'hello')
+        self.assertFalse(r.get('ok'))
+        self.assertEqual(r.get('code'), 'submit_failed')
+        self.assertTrue(ts.input_dirty)
+
     def test_worker_success_builds_staged_and_ready(self):
         zpath = self.tmp / 'pkg.zip'
         with zipfile.ZipFile(str(zpath), 'w') as zf:

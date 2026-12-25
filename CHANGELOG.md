@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.3.10（2026-12-25 · Windows 同步 Mac：分笔写提交增强 + 协议应答白名单 + 自定义标题继承）
+
+- 同步 Mac v1.3.10 **阈值提醒分笔写加固**：统一 `AUTO_REMIND_SUBMIT_GAP=0.3s`（ConPTY 与 POSIX 分支一致），POSIX 路径引入 `_pty_write_bounded` 有界状态写入；文本部分写入或回车未送达时标 `input_dirty=True` 并按交付不确定处理（禁止自动重发、避免带残留文本替换窗口）；`_managed_send` 终端分支（/compact、跨会话发消息）同步分两笔写，回车未送达返回 `submit_failed` 并标脏。
+- 同步 Mac v1.3.10 **协议应答不标脏**：新增 `_term_is_protocol_reply()` 白名单（焦点 `\x1b[I`/`\x1b[O`、DA1/DA2、DSR、DECRQM、OSC 颜色、尺寸报告），协议应答照常转发 PTY 但不改 `input_dirty`/`input_pending`/`last_input_at`；混有真实键入照旧标脏。
+- 同步 Mac v1.3.10 **自定义窗口标题随接续继承**：总览 ✎ 编辑过的标题在「本窗接续 / 自动接续替换」（视图与原生终端均含）后由新窗口沿用；未编辑过照旧自动生成；「发送到新窗口」不继承。
+- 测试：移植 Mac 新增协议应答/标题继承/分笔写有界状态测试，另增 ConPTY `_managed_send` 分笔写与回车失败标脏测试。
+
 ## v1.3.9（2026-12-24 · 视图窗口纳入阈值提醒 + 自动接续文案精简 + 模块级 ?）
 
 - 新增：**视图托管窗口纳入阈值提醒**——此前仅原生终端窗口生效。现视图窗口（`-p --input-format stream-json`）在忙窗达标时，Helm 经其 stdin 投递一条 stream-json user 消息（CLI 以 `queued_command` 在步骤边界吸收，不是用户输入行、不打断当前工具）；投递前复核 pid 与进程存活，写异常=交付不确定（禁止自动重发），进程退出/通道缺失=零提交（可重试）。
