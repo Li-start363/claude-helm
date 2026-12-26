@@ -1,5 +1,10 @@
 # 更新日志
 
+## v1.3.13（2026-12-26 · 定时任务窗口归属守卫：别窗的定时任务/接力不再在本窗执行）
+
+- 新增（漏洞修复）：**定时任务窗口归属守卫**——2026-12-26 实锤：窗口 B 用 Claude Code `CronCreate` 建的 durable 一次性「夜班接力」任务到点后被投到另一个空闲托管窗口（`~/.claude/scheduled_tasks.lock` 被该窗持有）并被直接执行，导致双窗同写同一任务状态、重复派发 GPT 任务等后果。现 Helm 启动托管窗口（视图窗口 + 原生终端窗口）时经 `--settings` 注入 UserPromptSubmit hook（随包脚本 `static/helm_sched_guard.py`）：收到的 prompt 若与 `~/.claude/scheduled_tasks.json` 中某条任务完全一致（空白归一化），且该任务 `createdBySessionId` 属于**另一个仍活动的窗口**（`~/.claude/sessions/<pid>.json` 有记录且 pid 存活，或 `createdByPid` 为活 claude 进程）→ `exit 2` 阻断本次提交并在窗口显示归属提示；同窗任务、创建窗已退出（每日情报/周评等全局任务、或自动接续替换后的继任窗）、普通用户输入一律放行。阻断记录写 `~/.config/claude-local-view/sched_guard.log`。不改 Claude Code 调度本体，不改 `~/.claude.json` 与用户 hooks。
+- 测试：新增 `tests/test_sched_guard.py` 11 项（别窗活动阻断+提示+日志 / 同窗放行 / 创建窗已退出放行 / 无记录旧任务放行 / 普通输入放行 / 空白归一化 / 同 prompt 多条任务任一撞上即阻断 / 坏输入不炸 / `--settings` 注入结构 3 项）；真身冒烟：真实 Claude Code 2.1.337 带 Helm 注入的 `--settings` 跑异窗活动任务 prompt → UserPromptSubmit 被 hook 阻断、模型未被调用、guard 日志落盘。
+
 ## v1.3.12（2026-12-25 · 更新器联网超时放宽 + 重试：不再偶发「校验文件下载失败：请求超时」）
 
 - 修复：**自动更新偶发「校验文件下载失败：联网检查失败：请求超时」**——更新检查（GitHub Release API）与校验清单/签名（`SHA256SUMS.txt`、`SHA256SUMS.txt.sig`）下载的 `_app_http_get` 单次总超时原为 8 秒；国内经系统代理到 GitHub 实测 4–9 秒波动，8 秒死线卡边界就会偶发超时（2026-12-25 本机连测 8.3 / 4.3 / 5.6 秒）。现单次超时放宽为 `APP_HTTP_TIMEOUT=30` 秒，并对超时/网络瞬断（`TimeoutError`/`OSError`）重试一次（`APP_HTTP_ATTEMPTS=2`，间隔 `APP_HTTP_RETRY_GAP=0.5` 秒，每次尝试独立计时）；403/429 走直连的既有回退不变。Contact me 页「检查更新」等待上限 15 秒→200 秒，覆盖重试耗时。

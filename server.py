@@ -58,6 +58,31 @@ SETTINGS_PATH = HOME / '.claude' / 'settings.json'
 HERE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent)))
 STATIC = HERE / 'static'
 VENDOR = HERE / 'vendor'
+SCHED_GUARD_FILE = 'helm_sched_guard.py'
+
+
+def _sched_guard_command():
+    """窗口归属守卫脚本（随 Helm 打包；文件不在时不注入，返回空串）。"""
+    try:
+        p = STATIC / SCHED_GUARD_FILE
+        if p.is_file():
+            return 'python3 -I ' + shlex.quote(str(p))
+    except Exception:
+        pass
+    return ''
+
+
+def _window_settings_dict(cli_env=None):
+    """托管窗口的 --settings JSON：保留 env 覆盖，并注入定时任务窗口归属守卫 hook。
+    守卫行为见 static/helm_sched_guard.py：别窗（仍活动）的定时任务在本窗被 exit 2 阻断。"""
+    cfg = {}
+    if cli_env:
+        cfg['env'] = cli_env
+    guard = _sched_guard_command()
+    if guard:
+        cfg['hooks'] = {'UserPromptSubmit': [{'matcher': '', 'hooks': [
+            {'type': 'command', 'command': guard, 'timeout': 10}]}]}
+    return cfg
 
 
 def _augment_user_path():
@@ -2010,8 +2035,9 @@ def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False,
         # 仅本子进程：把 Anthropic 协议端点指到内置 switchkit 代理（决策/执行双层由路由层决定）
         cli_env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
         env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
-    if cli_env:
-        cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
+    settings_cfg = _window_settings_dict(cli_env)
+    if settings_cfg:
+        cmd += ['--settings', json.dumps(settings_cfg, ensure_ascii=False)]
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1, encoding='utf-8', errors='replace',
@@ -2375,8 +2401,9 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
             return {'ok': False, 'error': f'路由代理不可用：{PROXY_STATE.get("error") or "8787 未就绪"}，无法创建经双层路由的窗口'}
         cli_env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
         env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
-    if cli_env:
-        cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
+    settings_cfg = _window_settings_dict(cli_env)
+    if settings_cfg:
+        cmd += ['--settings', json.dumps(settings_cfg, ensure_ascii=False)]
     env['TERM'] = 'xterm-256color'
     env['COLORTERM'] = 'truecolor'
     # Claude Code 的启动吉祥物 Clawd 按 TERM_PROGRAM 选画法：无 TERM_PROGRAM 时走「全块 + 黑底」
