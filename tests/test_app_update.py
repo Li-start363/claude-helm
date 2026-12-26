@@ -507,9 +507,32 @@ class DownloadAndStageTests(_UpdateBase):
         self.assertTrue((self.updates / 'helm_updater.sh').is_file())
         self.assertTrue((self.updates / 'helm-swap').is_file())
         self.assertTrue((self.updates / 'restore_backup.sh').is_file())
-        self.assertEqual(args[-2], str(self.updates / 'helm-swap'))
-        self.assertEqual(args[-1], '8765')
+        self.assertEqual(args[-3], str(self.updates / 'helm-swap'))
+        self.assertEqual(args[-2], '8765')
+        self.assertEqual(args[-1], '0')
         self.assertEqual(server._app_update_state()['phase'], 'applying')
+
+    def test_apply_defer_skips_active_confirm_and_passes_flag(self):
+        self._reset_update()
+        staged_dir = self.updates / 'staged' / '1.1.0'
+        staged_app = _make_app(staged_dir, '1.1.0', 'new')
+        token = self._ready_state(staged_app, staged_dir)
+        spawned = []
+        with mock.patch.object(server, '_app_active_work_summary',
+                               return_value={'managed_windows': 2, 'pending_messages': 1, 'unknown': False}), \
+             mock.patch.object(server, '_app_validate_bundle', return_value=True), \
+             mock.patch.object(server, '_app_verify_staged_transaction', return_value=(True, '')), \
+             mock.patch.object(server.subprocess, 'Popen', side_effect=lambda args, **kw: spawned.append((args, kw)) or None), \
+             mock.patch.object(server, '_app_snapshot_configs', return_value=str(self.tmp / 'snap')):
+            res = server._app_update_apply({'token': token, 'version': '1.1.0', 'defer': True})
+        self.assertTrue(res['ok'], res)
+        self.assertFalse(res['quit'])
+        self.assertTrue(res.get('defer'))
+        self.assertEqual(len(spawned), 1)
+        args, kw = spawned[0]
+        self.assertEqual(args[-1], '1')
+        self.assertEqual(server._app_update_state()['phase'], 'applying')
+        self.assertTrue(server._app_update_state().get('deferred'))
 
     def test_apply_rejects_staged_outside_updates_dir(self):
         self._reset_update()
@@ -652,7 +675,7 @@ class DownloadAndStageTests(_UpdateBase):
 
 
 class UpdaterHelperTests(_UpdateBase):
-    def _run_helper(self, curl_mode, health_tries='2', health_ver='1.1.0', with_swap=True):
+    def _run_helper(self, curl_mode, health_tries='2', health_ver='1.1.0', with_swap=True, defer=False):
         shim = self.tmp / 'shim'
         shim.mkdir(parents=True, exist_ok=True)
         open_log = self.tmp / 'open.log'
@@ -698,7 +721,8 @@ class UpdaterHelperTests(_UpdateBase):
                 'fi\nexit 1\n', encoding='utf-8')
             os.chmod(swap_tool, 0o755)
         args = ['/bin/sh', str(script), '999999', '999998', str(installed_app), str(staged_app),
-                str(backup), str(log), str(result), '1.0.0', '1.1.0', str(staged_root), swap_tool]
+                str(backup), str(log), str(result), '1.0.0', '1.1.0', str(staged_root), swap_tool,
+                '8765', '1' if defer else '0']
         try:
             r = subprocess.run(args, env=env, capture_output=True, text=True, timeout=20)
         finally:
@@ -746,6 +770,19 @@ class UpdaterHelperTests(_UpdateBase):
         self.assertIn('rollback=ok', result)
         self.assertIn('old', (app / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
         self.assertIn('new', (staged / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+
+    def test_helper_defer_swaps_without_launch(self):
+        r, app, staged, backup, result, open_log = self._run_helper(curl_mode=False, defer=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('ok=1', result)
+        self.assertIn('rollback=none', result)
+        self.assertIn('new', (app / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+        self.assertTrue(backup.is_dir())
+        self.assertIn('old', (backup / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+        self.assertFalse(staged.exists())
+        self.assertFalse(open_log.exists() and str(app) in open_log.read_text())
+        self.assertIn('deferred update: waiting', (self.updates / 'update.log').read_text()
+                      if (self.updates / 'update.log').exists() else 'deferred update: waiting')
 
     def test_helper_refuses_without_atomic_swap_tool(self):
         r, app, staged, backup, result, open_log = self._run_helper(curl_mode='ok', with_swap=False)

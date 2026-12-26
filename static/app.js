@@ -2350,8 +2350,12 @@
     const cards = servers.map((s) => {
       const st = s.disabled ? '已停用' : (s.running ? '运行中' : '未运行');
       const cls = s.disabled ? 'unknown' : (s.running ? 'running' : 'waiting');
-      return `<article class="mcp-card ${s.running ? 'on' : ''}" title="${esc(s.command || '')} ${esc((s.args || []).join(' '))}">
-        <div class="mcp-head"><b>${esc(s.name)}</b><span class="state-chip ${cls}">${st}</span></div>
+      const busy = state.mcpToggling === s.name;
+      const tog = busy
+        ? '<button class="btn-ghost sm" disabled>处理中…</button>'
+        : `<button class="btn-ghost sm" data-mcp-toggle="${esc(s.name)}" data-mcp-enable="${s.disabled ? '1' : '0'}" title="只对新开窗口生效">${s.disabled ? '开启' : '关闭'}</button>`;
+      return `<article class="mcp-card ${s.running && !s.disabled ? 'on' : ''}" title="${esc(s.command || '')} ${esc((s.args || []).join(' '))}">
+        <div class="mcp-head"><b>${esc(s.name)}</b><span style="display:flex;align-items:center;gap:6px"><span class="state-chip ${cls}">${st}</span>${tog}</span></div>
         <div class="mcp-desc">${esc(s.desc || '暂无描述，点「刷新描述」从 GitHub 查找')}</div>
         <div class="mcp-meta"><span>${esc(s.scope || '')}</span><span>${esc(s.type || '')}</span>${s.desc_source ? `<span>来源：${esc(s.desc_source)}</span>` : ''}</div>
       </article>`;
@@ -2362,7 +2366,22 @@
           <button class="btn-ghost" id="mcp-refresh">${state.mcpRefreshing ? '查找中…' : '↻ 刷新描述'}</button>
           <button class="btn-primary" id="mcp-new">＋ 新增 MCP</button>
         </div></div></div>
+      <div class="mcp-hint">关闭后从 Claude 配置中摘除该 MCP（配置会暂存，随时可再开启）；开关只对<strong>新开窗口</strong>生效，已打开的窗口保持原样。</div>
       <div class="ov-grid">${cards}</div>`;
+  }
+
+  async function toggleMcp(name, enable) {
+    if (state.mcpToggling) return;
+    state.mcpToggling = name; state.mcpMsg = '';
+    if (state.tab === 'mcp') renderMcp();
+    let res;
+    try { res = await postJson('/api/mcp/toggle', { name, enabled: !!enable }); }
+    catch (e) { res = { ok: false, error: e.message }; }
+    state.mcpToggling = '';
+    if (!res.ok) state.mcpMsg = '操作失败：' + (res.error || '');
+    else state.mcpMsg = (enable ? `已开启 ${name}` : `已关闭 ${name}`) + '（对新开窗口生效，已开窗口不变）';
+    try { const r = await fetch('/api/mcp'); state.mcp = await r.json(); } catch (e) {}
+    if (state.tab === 'mcp') renderMcp();
   }
 
   /* ---------- memory tab ---------- */
@@ -4190,10 +4209,14 @@
         actions = '';
       } else if (phase === 'ready') {
         const tv = u.version || lat;
-        prompt = `<div class="cli-ver-prompt"><span>Claude Helm <b>v${esc(tv)}</b> 已下载并通过校验。重启 App 后生效，配置与历史记录不会丢失。</span><span class="cli-ver-btns"><button class="btn-primary sm" id="app-upd-apply" type="button"${state.appApplying ? ' disabled' : ''}>${state.appApplying ? '正在重启…' : '立即重启并更新'}</button></span></div>`;
+        prompt = `<div class="cli-ver-prompt"><span>Claude Helm <b>v${esc(tv)}</b> 已下载并通过校验：立即更新会重启 App，<b>当前托管窗口会被关闭</b>；选“稍后更新”则本次不重启，下次退出 Claude Helm 后自动换到新版本。</span><span class="cli-ver-btns"><button class="btn-primary sm" id="app-upd-apply" type="button"${state.appApplying ? ' disabled' : ''}>${state.appApplying ? '正在重启…' : '立即重启并更新'}</button><button class="btn-ghost sm" id="app-upd-defer" type="button"${state.appApplying ? ' disabled' : ''}>稍后更新（下次退出后生效）</button></span></div>`;
         actions = '';
       } else if (phase === 'applying') {
-        prompt = `<div class="app-upd-progress"><div class="app-upd-bar"><div class="app-upd-fill" style="width:100%"></div></div><div class="app-upd-meta">${esc(u.message || '正在重启并更新 Claude Helm…')}（如长时间无响应，请手动退出并重新打开 App）</div></div>`;
+        if (u.deferred) {
+          prompt = `<div class="cli-ver-prompt"><span>已安排延迟更新：本次不重启，当前窗口不受影响；下次退出 Claude Helm 时会自动把 v${esc(u.version || lat)} 换到位，再打开即为新版本。</span></div>`;
+        } else {
+          prompt = `<div class="app-upd-progress"><div class="app-upd-bar"><div class="app-upd-fill" style="width:100%"></div></div><div class="app-upd-meta">${esc(u.message || '正在重启并更新 Claude Helm…')}（如长时间无响应，请手动退出并重新打开 App）</div></div>`;
+        }
         actions = '';
       } else if (phase === 'error') {
         const err = u.error || '未知错误';
@@ -4244,8 +4267,8 @@
     const tv = u.version || (state.appVer && (state.appVer.latest_version || state.appVer.latest)) || '新版本';
     const aw = (fresh && fresh.active_work) || (state.appVer && state.appVer.active_work) || {};
     let awNote = '';
-    if (aw.unknown) awNote = '当前无法确认活跃窗口/待发消息状态，更新可能中断正在进行的任务。\n';
-    else if (aw.managed_windows || aw.pending_messages) awNote = `当前有 ${aw.managed_windows || 0} 个运行中的托管窗口、${aw.pending_messages || 0} 条待发消息，更新会中断它们。\n`;
+    if (aw.unknown) awNote = '当前无法确认活跃窗口/待发消息状态，更新可能关闭正在进行的窗口和任务。\n';
+    else if (aw.managed_windows || aw.pending_messages) awNote = `当前有 ${aw.managed_windows || 0} 个运行中的托管窗口、${aw.pending_messages || 0} 条待发消息：更新会关闭这些窗口，正在进行的任务会中断（重启后需重新打开窗口；若不想打断，可取消后选“稍后更新”）。\n`;
     if (!confirm(`将退出 Claude Helm 并用 v${tv} 替换当前应用，随后自动重新打开。\n\n${awNote}正在运行的任务和 8787 双层路由会短暂中断；配置、会话历史与设置不受影响。\n\n现在重启并更新？`)) return;
     state.appApplying = true;
     if (state.tab === 'contact') renderAppVersion();
@@ -4285,6 +4308,33 @@
       if (state.tab === 'contact') renderAppVersion();
       alert('更新器未能在预期时间内退出 App；请查看 ~/.config/claude-local-view/updates/update.log 或手动退出后重新打开 App。');
     }, 20000);
+  }
+
+  async function deferAppUpdate() {
+    if (state.appApplying) return;
+    let fresh = null;
+    try { fresh = await fetchJsonTimeout('/api/app/update/status', {}, 6000); } catch (e) {}
+    if (fresh) state.appUpd = fresh;
+    const u = state.appUpd || {};
+    const tv = u.version || (state.appVer && (state.appVer.latest_version || state.appVer.latest)) || '新版本';
+    if (!confirm(`将把 v${tv} 放进更新队列：\n\n· 现在不重启，当前窗口不受影响；\n· 下次你退出 Claude Helm 时自动完成替换，再打开即为新版本；\n· 3 天内未退出则本次安排失效，可重新检查更新。\n\n确定稍后更新？`)) {
+      if (!u.deferred) { try { state.appUpd = await fetchJsonTimeout('/api/app/update/status', {}, 6000); } catch (e) {} }
+      return;
+    }
+    state.appApplying = true;
+    if (state.tab === 'contact') renderAppVersion();
+    const payload = { token: (u && u.confirm_token) || '', version: tv, confirm_active: true, defer: true };
+    let res;
+    try { res = await postJsonTimeout('/api/app/update/apply', payload, 20000); }
+    catch (e) { res = { ok: false, error: (e && e.message) || '请求超时或网络错误' }; }
+    state.appApplying = false;
+    if (!res.ok) {
+      alert('无法安排延迟更新：' + (res.error || '未知错误'));
+    } else if (res.update) {
+      state.appUpd = res.update;
+    }
+    if (state.tab === 'contact') renderAppVersion();
+    updateContactTabBadge();
   }
 
   function setTab(tab) {
@@ -4530,6 +4580,8 @@
       if (e.target.closest('#mcp-modal-close') || e.target.closest('#mcp-cancel') || e.target === document.getElementById('mcp-modal')) { closeMcpModal(); return; }
       const mcpAddBtn = e.target.closest('[data-mcp-add]');
       if (mcpAddBtn) { addRecommendedMcp(mcpAddBtn.dataset.mcpAdd); return; }
+      const mcpTog = e.target.closest('[data-mcp-toggle]');
+      if (mcpTog) { toggleMcp(mcpTog.dataset.mcpToggle, mcpTog.dataset.mcpEnable === '1'); return; }
       if (e.target.closest('#mcp-rec-refresh')) { fetchMcpCatalog(true); return; }
       if (e.target.closest('#mcp-refresh')) {
         state.mcpRefreshing = true; state.mcpMsg = ''; renderMcp();
@@ -4612,6 +4664,7 @@
       }
       if (e.target.closest('#app-upd-install')) { startAppUpdate(); return; }
       if (e.target.closest('#app-upd-apply')) { applyAppUpdate(); return; }
+      if (e.target.closest('#app-upd-defer')) { deferAppUpdate(); return; }
       if (e.target.closest('#app-upd-skip')) {
         try { localStorage.setItem('helm_app_skip_version', (state.appVer && (state.appVer.latest_version || state.appVer.latest)) || ''); } catch (err) {}
         updateContactTabBadge();

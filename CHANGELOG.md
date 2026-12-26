@@ -1,8 +1,14 @@
 # 更新日志
 
+## v1.3.14（2026-12-26 · MCP 开关 + 更新可延迟到下次退出：不打断当前窗口）
+
+- 新增：**MCP 页每项增加开启/关闭开关**——关闭 = 从 `~/.claude.json` 的 `mcpServers`（或项目节点）摘除该 MCP 配置，并暂存完整定义到 `~/.config/claude-local-view/mcp_disabled.json`（改动前在 `~/.claude/snapshot-*-mcp-toggle/` 留备份）；开启 = 按原作用域（user / project）写回原位置并清掉停用记录。Claude Code 在会话启动时读取 MCP 配置，因此**只对新开窗口生效**：关闭后新开窗口不再加载该 MCP，已打开的窗口保持原样；页面提示文案写明这点。已停用的条目仍列在 MCP 页（标“已停用”），可随时再开启。
+- 新增：**Contact me 更新新增“稍后更新（下次退出后生效）”**——把更新排进队列但**本次不重启**，当前托管窗口不受影响；下次退出 Claude Helm 后由更新器在后台完成原子换包并校验（不自动重开，3 天内未退出则安排自动失效）。原“立即重启并更新”行为不变。
+- 变更：**立即更新的确认弹窗与提示文案更直白**——明确写出“更新会关闭运行中的托管窗口、正在进行的任务会中断，重启后需重新打开窗口”，并提示可取消后改用“稍后更新”；配置、会话历史与设置不受影响（对话历史可用 `--resume` 续接）。
+- 测试：新增 `tests/test_mcp_toggle.py` 8 项（关闭摘除+暂存+列表已停用 / 开启按原配置写回 / project 级恢复回项目节点 / 幂等 / 非法与未知名称 / 快照备份 / 缺 ~/.claude.json 处理）；`tests/test_app_update.py` +2（defer 应用跳过活跃窗口确认并传 defer 标志；助手延迟模式换包校验成功且不启动新 App、清理暂存与旧包）共 49 项全过；全量 16 个测试文件通过。
 ## v1.3.13（2026-12-26 · 定时任务窗口归属守卫：别窗的定时任务/接力不再在本窗执行）
 
-- 新增（漏洞修复）：**定时任务窗口归属守卫**——2026-12-26 实锤：窗口 B 用 Claude Code `CronCreate` 建的 durable 一次性「夜班接力」任务到点后被投到另一个空闲托管窗口（`~/.claude/scheduled_tasks.lock` 被该窗持有）并被直接执行，导致双窗同写同一任务状态、重复派发 GPT 任务等后果。现 Helm 启动托管窗口（视图窗口 + 原生终端窗口）时经 `--settings` 注入 UserPromptSubmit hook（随包脚本 `static/helm_sched_guard.py`）：收到的 prompt 若与 `~/.claude/scheduled_tasks.json` 中某条任务完全一致（空白归一化），且该任务 `createdBySessionId` 属于**另一个仍活动的窗口**（`~/.claude/sessions/<pid>.json` 有记录且 pid 存活，或 `createdByPid` 为活 claude 进程）→ `exit 2` 阻断本次提交并在窗口显示归属提示；同窗任务、创建窗已退出（每日情报/周评等全局任务、或自动接续替换后的继任窗）、普通用户输入一律放行。阻断记录写 `~/.config/claude-local-view/sched_guard.log`。不改 Claude Code 调度本体，不改 `~/.claude.json` 与用户 hooks。
+- 新增（漏洞修复）：**定时任务窗口归属守卫**——2026-12-26 实锤：窗口 B 用 Claude Code `CronCreate` 建的 durable 一次性“夜班接力”任务到点后被投到另一个空闲托管窗口（`~/.claude/scheduled_tasks.lock` 被该窗持有）并被直接执行，导致双窗同写同一任务状态、重复派发 GPT 任务等后果。现 Helm 启动托管窗口（视图窗口 + 原生终端窗口）时经 `--settings` 注入 UserPromptSubmit hook（随包脚本 `static/helm_sched_guard.py`）：收到的 prompt 若与 `~/.claude/scheduled_tasks.json` 中某条任务完全一致（空白归一化），且该任务 `createdBySessionId` 属于**另一个仍活动的窗口**（`~/.claude/sessions/<pid>.json` 有记录且 pid 存活，或 `createdByPid` 为活 claude 进程）→ `exit 2` 阻断本次提交并在窗口显示归属提示；同窗任务、创建窗已退出（每日情报/周评等全局任务、或自动接续替换后的继任窗）、普通用户输入一律放行。阻断记录写 `~/.config/claude-local-view/sched_guard.log`。不改 Claude Code 调度本体，不改 `~/.claude.json` 与用户 hooks。
 - 测试：新增 `tests/test_sched_guard.py` 11 项（别窗活动阻断+提示+日志 / 同窗放行 / 创建窗已退出放行 / 无记录旧任务放行 / 普通输入放行 / 空白归一化 / 同 prompt 多条任务任一撞上即阻断 / 坏输入不炸 / `--settings` 注入结构 3 项）；真身冒烟：真实 Claude Code 2.1.337 带 Helm 注入的 `--settings` 跑异窗活动任务 prompt → UserPromptSubmit 被 hook 阻断、模型未被调用、guard 日志落盘。
 
 ## v1.3.12（2026-12-25 · 更新器联网超时放宽 + 重试：不再偶发「校验文件下载失败：请求超时」）

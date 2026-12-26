@@ -204,6 +204,7 @@ PREFS_CFG = HOME / '.config' / 'claude-local-view' / 'prefs.json'
 CCSWITCH_DB = HOME / '.cc-switch' / 'cc-switch.db'
 LIVE_SETTINGS = HOME / '.claude' / 'ccswitch-live' / 'settings.json'
 MCP_DESC_CACHE = HOME / '.config' / 'claude-local-view' / 'mcp_desc.json'
+MCP_DISABLED_CFG = HOME / '.config' / 'claude-local-view' / 'mcp_disabled.json'
 WINDOW_TITLES_CFG = HOME / '.config' / 'claude-local-view' / 'window_titles.json'
 PENDING_CFG = HOME / '.config' / 'claude-local-view' / 'pending_queue.json'
 TASK_TITLES_CFG = HOME / '.config' / 'claude-local-view' / 'task_titles.json'
@@ -3547,6 +3548,27 @@ def _mcp_builtin_for(s):
     return ''
 
 
+def _mcp_disabled_load():
+    """被 Helm 开关停用的 MCP：{name: {'scope': 'user'|'project', 'config': {...}, 'disabled_at': ts}}。"""
+    try:
+        if MCP_DISABLED_CFG.is_file() and not MCP_DISABLED_CFG.is_symlink():
+            d = json.loads(MCP_DISABLED_CFG.read_text(encoding='utf-8'))
+            if isinstance(d, dict):
+                return {k: v for k, v in d.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _mcp_disabled_save(store):
+    try:
+        MCP_DISABLED_CFG.parent.mkdir(parents=True, exist_ok=True)
+        MCP_DISABLED_CFG.write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding='utf-8')
+        return True
+    except Exception:
+        return False
+
+
 def _mcp_read_servers():
     cjf = HOME / '.claude.json'
     if not cjf.is_file():
@@ -3570,6 +3592,14 @@ def _mcp_read_servers():
             servers[name] = {'name': name, 'scope': 'project', 'type': cfg.get('type') or ('stdio' if cfg.get('command') else 'http'),
                              'command': cfg.get('command') or '', 'args': cfg.get('args') or [],
                              'url': cfg.get('url') or '', 'disabled': False}
+    for name, rec in _mcp_disabled_load().items():
+        if name in servers:
+            continue
+        cfg = rec.get('config') if isinstance(rec.get('config'), dict) else {}
+        servers[name] = {'name': name, 'scope': rec.get('scope') or 'user',
+                         'type': cfg.get('type') or ('stdio' if cfg.get('command') else 'http'),
+                         'command': cfg.get('command') or '', 'args': cfg.get('args') or [],
+                         'url': cfg.get('url') or '', 'disabled': True}
     return cj, servers, None
 
 
@@ -3599,7 +3629,7 @@ def _mcp_list():
             toks.append(str(s.get('command')))
         hit = any(t and t in psout for t in toks)
         s['running'] = bool(hit)
-        s['disabled'] = s['name'] in disabled
+        s['disabled'] = bool(s.get('disabled')) or (s['name'] in disabled)
         s['active'] = s['running'] and not s['disabled']
         q = _mcp_query_for(s)
         builtin = _mcp_builtin_for(s)
@@ -3700,6 +3730,82 @@ def _mcp_add(d):
     except Exception as e:
         return {'ok': False, 'error': f'写入失败: {e}'}
     return {'ok': True, 'name': name, 'updated': existed, 'backup': backup}
+
+
+def _mcp_toggle(d):
+    """开启/关闭一个 MCP：关闭=从 ~/.claude.json 摘除配置并暂存到 mcp_disabled.json；开启=写回原位置。
+    改动只在下次新开窗口时生效（Claude Code 在会话启动时读取配置）。"""
+    name = str(d.get('name') or '').strip()
+    if not re.fullmatch(r'[A-Za-z0-9._-]{1,40}', name or ''):
+        return {'ok': False, 'error': '名称只能包含字母数字._-（1-40 字符）'}
+    enable = bool(d.get('enabled'))
+    cjf = HOME / '.claude.json'
+    try:
+        cj = json.loads(cjf.read_text(encoding='utf-8')) if cjf.is_file() else {}
+    except Exception as e:
+        return {'ok': False, 'error': f'读不到 ~/.claude.json: {e}'}
+    if not isinstance(cj, dict):
+        return {'ok': False, 'error': '~/.claude.json 格式异常，已取消'}
+    proj = (cj.get('projects') or {}).get(str(HOME))
+    if not isinstance(proj, dict):
+        proj = None
+    user_srv = cj.get('mcpServers') if isinstance(cj.get('mcpServers'), dict) else None
+    proj_srv = (proj or {}).get('mcpServers') if proj and isinstance(proj.get('mcpServers'), dict) else None
+    store = _mcp_disabled_load()
+    backup = ''
+    try:
+        bdir = HOME / '.claude' / f'snapshot-{time.strftime("%Y%m%d-%H%M%S")}-mcp-toggle'
+        bdir.mkdir(parents=True, exist_ok=True)
+        if cjf.is_file():
+            shutil.copy2(str(cjf), str(bdir / 'claude.json'))
+            backup = str(bdir / 'claude.json')
+    except Exception:
+        pass
+    if not enable:
+        cfg = None
+        scope = ''
+        if user_srv and name in user_srv:
+            cfg = user_srv.pop(name)
+            scope = 'user'
+        elif proj_srv and name in proj_srv:
+            cfg = proj_srv.pop(name)
+            scope = 'project'
+        elif name in store:
+            return {'ok': True, 'name': name, 'enabled': False, 'scope': store[name].get('scope') or 'user', 'already': True}
+        if cfg is None:
+            return {'ok': False, 'error': f'没有名为 {name} 的 MCP 配置'}
+        store[name] = {'scope': scope, 'config': cfg, 'disabled_at': time.time()}
+        try:
+            cjf.write_text(json.dumps(cj, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+        except Exception as e:
+            return {'ok': False, 'error': f'写入 ~/.claude.json 失败: {e}'}
+        if not _mcp_disabled_save(store):
+            return {'ok': False, 'error': f'写入停用记录失败: {MCP_DISABLED_CFG}'}
+        return {'ok': True, 'name': name, 'enabled': False, 'scope': scope, 'backup': backup}
+    rec = store.get(name)
+    if rec is None:
+        if (user_srv and name in user_srv) or (proj_srv and name in proj_srv):
+            return {'ok': True, 'name': name, 'enabled': True, 'already': True}
+        return {'ok': False, 'error': f'没有可恢复的已停用 MCP: {name}'}
+    if (user_srv and name in user_srv) or (proj_srv and name in proj_srv):
+        store.pop(name, None)
+        _mcp_disabled_save(store)
+        return {'ok': True, 'name': name, 'enabled': True, 'already': True}
+    cfg = rec.get('config') if isinstance(rec.get('config'), dict) else {}
+    scope = rec.get('scope') or 'user'
+    if scope == 'project':
+        if proj is None:
+            return {'ok': False, 'error': '~/.claude.json 缺少当前项目节点，无法恢复 project 级配置'}
+        proj.setdefault('mcpServers', {})[name] = cfg
+    else:
+        cj.setdefault('mcpServers', {})[name] = cfg
+    try:
+        cjf.write_text(json.dumps(cj, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    except Exception as e:
+        return {'ok': False, 'error': f'写入 ~/.claude.json 失败: {e}'}
+    store.pop(name, None)
+    _mcp_disabled_save(store)
+    return {'ok': True, 'name': name, 'enabled': True, 'scope': scope, 'backup': backup}
 
 
 # ---- MCP 推荐目录（精选已知来源；GitHub 元数据 24h 缓存） ----
@@ -4168,6 +4274,7 @@ UPDATER_SH = r'''#!/bin/sh
 set -u
 APP_PID="$1"; SERVER_PID="$2"; APP_PATH="$3"; STAGED_APP="$4"
 BACKUP_APP="$5"; LOG="$6"; RESULT="$7"; OLD_VER="$8"; NEW_VER="$9"; STAGED_DIR="${10:-}"; SWAP_TOOL="${11:-}"; HEALTH_PORT="${12:-8765}"
+DEFER="${13:-0}"
 if ! exec >>"$LOG" 2>&1; then exec >/dev/null 2>&1; fi
 log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
 write_result() {
@@ -4264,19 +4371,33 @@ if [ -z "$SWAP_TOOL" ] || [ ! -x "$SWAP_TOOL" ]; then
   exit 1
 fi
 write_txn "phase=waiting_old_exit"
-if ! wait_gone "$APP_PID" 50; then
-  log "app still alive after 10s; sending TERM"
-  kill -TERM "$APP_PID" 2>/dev/null || true
-  if ! wait_gone "$APP_PID" 25; then
-    log "app still alive after TERM; sending KILL"
-    kill -KILL "$APP_PID" 2>/dev/null || true
-    wait_gone "$APP_PID" 10 || true
+if [ "$DEFER" = "1" ]; then
+  log "deferred update: waiting for user to quit app pid=$APP_PID (no forced exit)"
+  _dw=0
+  while kill -0 "$APP_PID" 2>/dev/null; do
+    sleep 2
+    _dw=$((_dw + 1))
+    if [ "$_dw" -ge 129600 ]; then
+      log "deferred wait expired after 3 days; abort before modifying files"
+      write_result 0 "deferred_expired" none
+      exit 1
+    fi
+  done
+else
+  if ! wait_gone "$APP_PID" 50; then
+    log "app still alive after 10s; sending TERM"
+    kill -TERM "$APP_PID" 2>/dev/null || true
+    if ! wait_gone "$APP_PID" 25; then
+      log "app still alive after TERM; sending KILL"
+      kill -KILL "$APP_PID" 2>/dev/null || true
+      wait_gone "$APP_PID" 10 || true
+    fi
   fi
-fi
-if ! wait_gone "$APP_PID" 5; then
-  log "old app did not exit; abort before modifying files"
-  write_result 0 "old_app_not_stopped" none
-  exit 1
+  if ! wait_gone "$APP_PID" 5; then
+    log "old app did not exit; abort before modifying files"
+    write_result 0 "old_app_not_stopped" none
+    exit 1
+  fi
 fi
 if ! wait_gone "$SERVER_PID" 25; then
   log "server still alive; sending TERM"
@@ -4343,6 +4464,32 @@ ATOMIC=1
 # 交换成功后：APP_PATH=新 App，SIBLING=旧 App，BACKUP_APP=旧 App 独立副本
 xattr -dr com.apple.quarantine "$APP_PATH" >/dev/null 2>&1 || true
 log "atomic swap succeeded"
+if [ "$DEFER" = "1" ]; then
+  if verify_app "$APP_PATH" "$NEW_VER"; then
+    log "deferred swap verified (version $NEW_VER); takes effect on next launch"
+    rm -rf "$SIBLING" 2>/dev/null || true
+    write_txn "phase=done"
+    write_result 1 "" none
+    UPDATES_DIR="$(dirname "$LOG")"
+    EXPECTED_STAGED="$UPDATES_DIR/staged/$NEW_VER"
+    if [ -n "$STAGED_DIR" ] && [ "$STAGED_DIR" = "$EXPECTED_STAGED" ] \
+       && [ -d "$UPDATES_DIR/staged" ] && [ ! -L "$UPDATES_DIR/staged" ] \
+       && [ -d "$STAGED_DIR" ] && [ ! -L "$STAGED_DIR" ]; then
+      rm -rf "$STAGED_DIR" 2>/dev/null || true
+    fi
+    exit 0
+  fi
+  log "deferred swap verification failed; rolling back"
+  write_txn "phase=rolling_back"
+  if rollback_new; then
+    write_txn "phase=rolled_back"
+    write_result 0 "verify_failed" ok
+  else
+    write_txn "phase=rollback_failed"
+    write_result 0 "verify_failed_rollback_failed" failed
+  fi
+  exit 1
+fi
 write_txn "phase=launching_new"
 NEW_PID="$("$SWAP_TOOL" launch "$APP_PATH" 2>/dev/null || true)"
 case "$NEW_PID" in
@@ -5587,6 +5734,7 @@ def _app_update_apply(d=None):
     d = d if isinstance(d, dict) else {}
     token = str(d.get('token') or '')
     want_ver = str(d.get('version') or '').lstrip('vV')
+    defer = bool(d.get('defer'))
     with APP_UPDATE_LOCK:
         if APP_UPDATE.get('phase') == 'applying':
             return {'ok': False, 'error': '正在应用更新，请稍候', 'update': dict(APP_UPDATE)}
@@ -5651,7 +5799,7 @@ def _app_update_apply(d=None):
             return {'ok': False, 'error': '无法定位 Claude Helm App 进程；请手动退出 App 后再打开完成更新',
                     'update': dict(APP_UPDATE)}
         work = _app_active_work_summary()
-        if (work.get('unknown') or work.get('managed_windows') or work.get('pending_messages')) and not d.get('confirm_active'):
+        if (not defer) and (work.get('unknown') or work.get('managed_windows') or work.get('pending_messages')) and not d.get('confirm_active'):
             if work.get('unknown'):
                 msg = '暂时无法确认当前活跃窗口/待发消息状态；更新可能中断它们，请确认后重试'
             else:
@@ -5661,7 +5809,8 @@ def _app_update_apply(d=None):
         if not lock:
             return {'ok': False, 'error': '另一个更新事务正在进行，请稍候', 'update': _app_update_state()}
         APP_UPDATE.update({'phase': 'applying', 'percent': 100,
-                           'message': '正在准备重启并安装…', 'error': '',
+                           'message': (f'已安排：退出 Claude Helm 后自动安装 v{version}，本次不重启，当前窗口不受影响' if defer else '正在准备重启并安装…'),
+                           'error': '', 'deferred': defer,
                            'confirm_token': '', 'confirm_expires': 0.0})
     try:
         _app_ensure_updates_dir()
@@ -5689,7 +5838,8 @@ def _app_update_apply(d=None):
         _app_safe_write_text(restore_sh, restore_body, 0o700)
         args = ['/bin/sh', str(helper), str(pid), str(os.getpid()), str(app_path),
                 str(staged_app), str(backup_app), str(log_path), str(result_path),
-                _app_version(), version, str(staged_dir), swap_tool, str(SERVER_PORT)]
+                _app_version(), version, str(staged_dir), swap_tool, str(SERVER_PORT),
+                '1' if defer else '0']
         popen_kwargs = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
         fd = lock.fileno() if (lock is not True and hasattr(lock, 'fileno')) else None
@@ -5726,6 +5876,9 @@ def _app_update_apply(d=None):
                     pass
         else:
             _app_release_lock()
+        if defer:
+            return {'ok': True, 'quit': False, 'defer': True, 'update': _app_update_state(),
+                    'message': '已安排延迟更新：本次不重启，退出 Claude Helm 后自动安装新版本'}
         return {'ok': True, 'quit': True, 'update': _app_update_state(),
                 'message': '更新器已启动，Claude Helm 即将退出并重新打开'}
     except Exception as e:
@@ -5733,7 +5886,7 @@ def _app_update_apply(d=None):
         _app_clear_txn()
         with APP_UPDATE_LOCK:
             APP_UPDATE.update({'phase': 'ready', 'message': '准备更新失败，可重试',
-                               'error': f'启动更新器失败：{e}'})
+                               'deferred': False, 'error': f'启动更新器失败：{e}'})
         return {'ok': False, 'error': f'启动更新器失败：{e}', 'update': _app_update_state()}
 
 
@@ -11843,6 +11996,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/mcp/add_catalog':
                 self._send(200, _mcp_add_catalog(d))
+                return
+            if path == '/api/mcp/toggle':
+                self._send(200, _mcp_toggle(d))
                 return
             if path == '/api/route/config':
                 self._send(200, _route_save(d))

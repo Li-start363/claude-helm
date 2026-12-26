@@ -479,6 +479,7 @@ mark.hl { background: var(--c-f7dd8a); color: inherit; border-radius: 2px; paddi
 .mcp-head .state-chip { margin-left: 0; }
 .mcp-cmd { font-size: 10.5px; color: var(--c-6d675e); margin-top: 6px; word-break: break-all; }
 .mcp-meta { display: flex; gap: 8px; font-size: 10px; color: var(--muted); margin-top: 4px; }
+.mcp-hint { font-size: 11px; color: var(--muted); margin: 2px 0 10px; }
 
 /* memory */
 .mem-grid { display: grid; grid-template-columns: 340px minmax(0, 1fr); gap: 14px; align-items: start; }
