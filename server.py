@@ -8,6 +8,7 @@
 import argparse
 import base64
 import errno
+import glob
 import hashlib
 import json
 import math
@@ -58,6 +59,115 @@ SETTINGS_PATH = HOME / '.claude' / 'settings.json'
 HERE = Path(getattr(sys, '_MEIPASS', str(Path(__file__).resolve().parent)))
 STATIC = HERE / 'static'
 VENDOR = HERE / 'vendor'
+SCHED_GUARD_FILE = 'helm_sched_guard.py'
+_SCHED_GUARD_PY_CACHE = {}
+
+
+def _sched_guard_python_prefix():
+    """Windows 下寻找真实可用的 Python 解释器 argv 前缀（结果进程内缓存）。
+
+    避开 WindowsApps 的 python/python3 微软商店占位 stub、PyInstaller 自身 EXE 和 _MEIPASS。
+    返回 [] 表示未找到。
+    """
+    if '_prefix' in _SCHED_GUARD_PY_CACHE:
+        return _SCHED_GUARD_PY_CACHE['_prefix']
+    frozen = bool(getattr(sys, 'frozen', False))
+    cands = []
+    exe = sys.executable or ''
+    exe_name = os.path.basename(exe).lower()
+    if (not frozen and exe and os.path.isfile(exe)
+            and 'windowsapps' not in exe.lower() and exe_name not in ('ccview-server.exe', 'claude helm.exe')):
+        cands.append(( [exe], True ))
+    py_launcher = shutil.which('py')
+    if py_launcher and os.path.isfile(py_launcher):
+        cands.append(([py_launcher, '-3'], False))
+    w_python = shutil.which('python') or ''
+    if w_python and 'windowsapps' not in w_python.lower() and os.path.isfile(w_python):
+        cands.append(([w_python], False))
+    # 兜底：开始菜单/快捷方式启动时 PATH 可能不含用户 Python，扫常见安装目录
+    search_roots = [os.environ.get('LOCALAPPDATA') or '', os.environ.get('ProgramFiles') or '']
+    for sr in search_roots:
+        if not sr:
+            continue
+        for sub in ('Programs' + os.sep + 'Python', 'Python'):
+            base = os.path.join(sr, sub)
+            try:
+                hits = sorted(glob.glob(os.path.join(base, 'Python3*', 'python.exe')), reverse=True)
+            except Exception:
+                hits = []
+            for h in hits:
+                if 'windowsapps' not in h.lower() and os.path.isfile(h):
+                    cands.append(([h], False))
+    chosen = []
+    for pre, is_self in cands:
+        ok = False
+        try:
+            if is_self:
+                ok = True
+            else:
+                r = subprocess.run(pre + ['-c', 'pass'], stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=8, env=_clean_child_env(),
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+                ok = (r.returncode == 0)
+        except Exception:
+            ok = False
+        if ok:
+            chosen = pre
+            break
+    _SCHED_GUARD_PY_CACHE['_prefix'] = chosen
+    return chosen
+
+
+def _sched_guard_command():
+    """窗口归属守卫脚本命令（随 Helm 打包；文件不在或无解释器时不注入，返回空串）。"""
+    try:
+        p = STATIC / SCHED_GUARD_FILE
+        if not p.is_file():
+            return ''
+        if IS_WIN:
+            # 打包 onefile 下脚本在 _MEIPASS 临时目录：同步到持久配置目录，防止主程序重启/退出清理后
+            # 幸存的 Claude 终端执行 hook 找不到文件而 Python 以 exit 2 退出（exit 2 会阻断一切输入）。
+            target = p
+            if getattr(sys, 'frozen', False):
+                try:
+                    dst = HOME / '.config' / 'claude-local-view' / SCHED_GUARD_FILE
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    src_bytes = p.read_bytes()
+                    if not dst.is_file() or dst.read_bytes() != src_bytes:
+                        tmp = dst.with_name(f'{SCHED_GUARD_FILE}.{os.getpid()}.tmp')
+                        tmp.write_bytes(src_bytes)
+                        os.replace(str(tmp), str(dst))
+                    target = dst
+                except Exception:
+                    target = p
+            pre = _sched_guard_python_prefix()
+            if not pre:
+                return ''
+            # Claude Code Windows hook 默认用 Git Bash 执行 command：未加引号的反斜杠路径会被 bash 当转义符
+            # 吃掉导致命令 127 未执行（非 2 退出码属非阻断错误会放行任务！）。解释器与脚本统一正斜杠+双引号，
+            # 在 Git Bash 与 cmd.exe 下均实测可执行。
+            parts = []
+            for item in list(pre) + ['-I', '-B', '-X', 'utf8', target.as_posix()]:
+                s_item = str(item).replace('\\', '/')
+                parts.append('"' + s_item + '"' if (s_item.lower().endswith(('.exe', '.py'))) else s_item)
+            return ' '.join(parts)
+        return 'python3 -I ' + shlex.quote(str(p))
+    except Exception:
+        return ''
+
+
+def _window_settings_dict(cli_env=None):
+    """托管窗口的 --settings JSON：保留 env 覆盖，并注入定时任务窗口归属守卫 hook。
+    守卫行为见 static/helm_sched_guard.py：别窗（仍活动）的定时任务在本窗被 exit 2 阻断。"""
+    cfg = {}
+    if cli_env:
+        cfg['env'] = cli_env
+    guard = _sched_guard_command()
+    if guard:
+        cfg['hooks'] = {'UserPromptSubmit': [{'matcher': '', 'hooks': [
+            {'type': 'command', 'command': guard, 'timeout': 10}]}]}
+    return cfg
+
 def _find_claude_bin():
     cands = [
         HOME / '.local' / 'bin' / 'claude',
@@ -2063,8 +2173,9 @@ def _spawn_managed(text=None, cwd=None, model=None, name=None, via_router=False,
         # 仅本子进程：把 Anthropic 协议端点指到内置 switchkit 代理（决策/执行双层由路由层决定）
         cli_env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
         env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
-    if cli_env:
-        cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
+    settings_cfg = _window_settings_dict(cli_env)
+    if settings_cfg:
+        cmd += ['--settings', json.dumps(settings_cfg, ensure_ascii=False)]
     try:
         proc = subprocess.Popen(cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, text=True, bufsize=1, encoding='utf-8', errors='replace',
@@ -2465,8 +2576,9 @@ def _term_spawn(text=None, cwd=None, model=None, name=None, via_router=False, sk
             return {'ok': False, 'error': f'路由代理不可用：{PROXY_STATE.get("error") or "8787 未就绪"}，无法创建经双层路由的窗口'}
         cli_env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
         env['ANTHROPIC_BASE_URL'] = f'http://127.0.0.1:{SWITCHKIT_PORT}'
-    if cli_env:
-        cmd += ['--settings', json.dumps({'env': cli_env}, ensure_ascii=False)]
+    settings_cfg = _window_settings_dict(cli_env)
+    if settings_cfg:
+        cmd += ['--settings', json.dumps(settings_cfg, ensure_ascii=False)]
     env['TERM'] = 'xterm-256color'
     env['COLORTERM'] = 'truecolor'
     if IS_WIN:
@@ -4400,6 +4512,10 @@ APP_JSON_MAX = 2 * 1024 * 1024
 APP_DOWNLOAD_MAX = 512 * 1024 * 1024
 APP_DOWNLOAD_TOTAL_TIMEOUT = 300
 APP_UPDATE_TIMEOUT = 30
+# 更新检查 / 校验文件下载：国内经系统代理到 GitHub 常 4–9 秒，旧 8 秒死线会卡边界偶发「请求超时」
+APP_HTTP_TIMEOUT = 30
+APP_HTTP_ATTEMPTS = 2
+APP_HTTP_RETRY_GAP = 0.5
 APP_BUNDLE_ID = 'com.li-start363.claude-helm'
 APP_UPDATES_DIR = HOME / '.config' / 'claude-local-view' / 'updates'
 APP_UPDATE_LOCK = threading.RLock()
@@ -4855,7 +4971,8 @@ def _app_open_url(req, timeout=8, direct=False):
     return opener.open(req, timeout=timeout)
 
 
-def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_bytes=APP_JSON_MAX):
+def _app_http_get(url, timeout=APP_HTTP_TIMEOUT, headers=None, accept='application/json', max_bytes=APP_JSON_MAX,
+                  attempts=APP_HTTP_ATTEMPTS):
     import urllib.error
     import urllib.request
     hdrs = {
@@ -4864,12 +4981,13 @@ def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_b
     }
     if headers:
         hdrs.update(headers)
-    deadline = time.monotonic() + float(timeout)
 
     def _once(direct):
         req = urllib.request.Request(url, headers=hdrs)
         chunks = []
         total = 0
+        # 每次尝试独立计时：重试不吃上一次的预算
+        deadline = time.monotonic() + float(timeout)
         with _app_open_url(req, timeout=timeout, direct=direct) as r:
             while True:
                 if time.monotonic() > deadline:
@@ -4883,18 +5001,25 @@ def _app_http_get(url, timeout=8, headers=None, accept='application/json', max_b
                 chunks.append(chunk)
         return b''.join(chunks)
 
-    try:
-        return _once(False)
-    except urllib.error.HTTPError as e:
-        # 系统代理出口 IP 命中 GitHub 匿名 API 限流（403/429）时，改走直连重试一次；
-        # 直连也不通则把直连错误抛给上层（与原先的报错路径一致）。
-        if e.code in (403, 429):
-            try:
-                e.close()
-            except Exception:
-                pass
-            return _once(True)
-        raise
+    tries = max(1, int(attempts or 1))
+    for i in range(tries):
+        try:
+            return _once(False)
+        except urllib.error.HTTPError as e:
+            # 系统代理出口 IP 命中 GitHub 匿名 API 限流（403/429）时，改走直连重试一次；
+            # 直连也不通则把直连错误抛给上层（与原先的报错路径一致）。
+            if e.code in (403, 429):
+                try:
+                    e.close()
+                except Exception:
+                    pass
+                return _once(True)
+            raise
+        except (TimeoutError, OSError):
+            # 超时 / 网络瞬断：间隔后再试一次；次数用尽仍失败则照旧抛给上层
+            if i + 1 >= tries:
+                raise
+            time.sleep(APP_HTTP_RETRY_GAP)
 
 
 def _app_http_error_text(e):
@@ -5482,7 +5607,7 @@ def _win_latest_release(force=False):
             pass
     try:
         api_url = (os.environ.get('CLAUDE_HELM_WIN_RELEASES_API') or '').strip() if os.environ.get('CLAUDE_HELM_ALLOW_LOCAL_UPDATE_URL') == '1' else ''
-        raw = _app_http_get(api_url or _WIN_UPDATES_API, timeout=8)
+        raw = _app_http_get(api_url or _WIN_UPDATES_API, timeout=APP_HTTP_TIMEOUT)
         rel = _win_parse_releases(json.loads(raw.decode('utf-8')))
     except Exception as e:
         return None, _app_http_error_text(e)
@@ -5515,7 +5640,7 @@ def _win_asset_and_sha(rel):
     sha, sums_text, sums_err = '', '', ''
     if chk and _app_url_allowed(chk.get('url') or ''):
         try:
-            raw = _app_http_get(chk['url'], timeout=5, accept='text/plain', max_bytes=APP_JSON_MAX)
+            raw = _app_http_get(chk['url'], timeout=APP_HTTP_TIMEOUT, accept='text/plain', max_bytes=APP_JSON_MAX)
             sums_text = raw.decode('utf-8', 'replace')
             sha = _app_parse_sums_sha(sums_text, asset['name'])
         except Exception as e:

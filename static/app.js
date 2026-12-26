@@ -4093,7 +4093,7 @@
     state.appVerLoading = true;
     if (state.tab === 'contact') renderAppVersion();
     try {
-      const d = await fetchJsonTimeout('/api/app/version' + (force ? '?force=1' : ''), {}, 15000);
+      const d = await fetchJsonTimeout('/api/app/version' + (force ? '?force=1' : ''), {}, 200000);
       state.appVer = d;
       if (d && d.update) state.appUpd = d.update;
     } catch (e) {

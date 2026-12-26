@@ -889,6 +889,61 @@ class HttpProxyFallbackTests(unittest.TestCase):
                 server._app_http_get('https://api.github.com/x', timeout=3)
         self.assertEqual(calls, [False])
 
+    def test_http_get_retries_once_after_timeout(self):
+        calls = []
+
+        def fake_open(req, timeout=8, direct=False):
+            calls.append(timeout)
+            if len(calls) == 1:
+                raise TimeoutError('请求超时')
+            return _FakeResp(b'ok')
+
+        with mock.patch.object(server, '_app_open_url', side_effect=fake_open), \
+                mock.patch('time.sleep', return_value=None) as sl:
+            data = server._app_http_get('https://api.github.com/repos/Li-start363/claude-helm/releases/latest')
+        self.assertEqual(data, b'ok')
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], server.APP_HTTP_TIMEOUT)
+        self.assertTrue(sl.called)
+
+    def test_http_get_gives_up_after_last_retry(self):
+        calls = []
+
+        def fake_open(req, timeout=8, direct=False):
+            calls.append(1)
+            raise OSError('network unreachable')
+
+        with mock.patch.object(server, '_app_open_url', side_effect=fake_open), \
+                mock.patch('time.sleep', return_value=None):
+            with self.assertRaises(OSError):
+                server._app_http_get('https://api.github.com/x')
+        self.assertEqual(len(calls), server.APP_HTTP_ATTEMPTS)
+
+    def test_win_release_and_checksum_fetches_use_relaxed_timeout(self):
+        """Windows 通道：Release API 与 SHA256SUMS-windows.txt 都用 APP_HTTP_TIMEOUT（>=30s），且底层重试=2。"""
+        seen = []
+        sums = 'b' * 64 + '  Claude-Helm-99.0.0-win-x64.zip\n'
+
+        asset = {'name': 'Claude-Helm-99.0.0-win-x64.zip',
+                 'browser_download_url': 'https://github.com/Li-start363/claude-helm/releases/download/windows-v99.0.0/Claude-Helm-99.0.0-win-x64.zip',
+                 'url': 'https://api.github.com/repos/Li-start363/claude-helm/releases/assets/1',
+                 'digest': 'sha256:' + 'b' * 64}
+        rel = {'version': '99.0.0', 'assets': [asset]}
+        sums_url = 'https://api.github.com/repos/Li-start363/claude-helm/releases/assets/2'
+        chk_asset = dict(asset, name='SHA256SUMS-windows.txt', url=sums_url)
+        rel['assets'].append(chk_asset)
+
+        def spy2(url, timeout=server.APP_HTTP_TIMEOUT, **kw):
+            seen.append((url, timeout))
+            return sums.encode('utf-8')
+
+        with mock.patch.object(server, '_app_http_get', side_effect=spy2):
+            _a, sha, _s, err = server._win_asset_and_sha(rel)
+        self.assertTrue(sha, f'sha={sha} err={err}')
+        self.assertTrue(seen and all(t == server.APP_HTTP_TIMEOUT for _u, t in seen), seen)
+        self.assertGreaterEqual(server.APP_HTTP_TIMEOUT, 30)
+        self.assertEqual(server.APP_HTTP_ATTEMPTS, 2)
+
     def test_app_open_url_direct_disables_system_proxy(self):
         seen = []
 
