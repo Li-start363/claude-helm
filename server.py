@@ -6630,6 +6630,8 @@ def _custom_task_create(d):
     title = str(d.get('title') or '').strip()
     res = str(d.get('resources') or '').strip()
     inject = bool(d.get('inject_mechanism'))
+    auto_new = bool(d.get('autoNewWindow'))
+    auto_close = bool(d.get('autoClose', True)) if auto_new else False
     if not desc:
         return {'ok': False, 'error': '定时任务描述不能为空'}
     if not kind:
@@ -6685,24 +6687,31 @@ def _custom_task_create(d):
             return {'ok': False, 'error': '结束时间必须晚于开始时间'}
     else:
         return {'ok': False, 'error': '未知任务类型'}
-    if not sid:
-        return {'ok': False, 'error': '必须选择一个执行窗口'}
-    pid = d.get('windowPid')
-    pid_s = str(pid) if pid not in (None, '') else ''
-    wins = list_windows().get('windows') or []
-    matches = [x for x in wins if x.get('sessionId') == sid and (not pid_s or str(x.get('pid')) == pid_s)]
-    if len(matches) > 1:
-        return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，请从左栏重新选择具体窗口'}
-    w = matches[0] if matches else None
-    if not w:
-        return {'ok': False, 'error': '所选窗口当前不在运行'}
+    w = None
+    if auto_new:
+        sid = ''
+        pid = None
+    else:
+        if not sid:
+            return {'ok': False, 'error': '必须选择一个执行窗口'}
+        pid = d.get('windowPid')
+        pid_s = str(pid) if pid not in (None, '') else ''
+        wins = list_windows().get('windows') or []
+        matches = [x for x in wins if x.get('sessionId') == sid and (not pid_s or str(x.get('pid')) == pid_s)]
+        if len(matches) > 1:
+            return {'ok': False, 'code': 'ambiguous', 'error': '该会话有多个运行中的窗口进程，请从左栏重新选择具体窗口'}
+        w = matches[0] if matches else None
+        if not w:
+            return {'ok': False, 'error': '所选窗口当前不在运行'}
     task = {
         'id': 'c' + uuid.uuid4().hex[:8], 'title': title or desc.split('\n')[0][:40],
         'kind': kind, 'cron': cron, 'time': time_s, 'weekday': weekday,
         'description': desc, 'resources': res,
         'startAt': start_ms, 'endAt': end_ms,
         'inject_mechanism': inject,
-        'windowSessionId': sid, 'windowPid': w.get('pid'), 'windowLabel': w.get('label') or '',
+        'autoNewWindow': auto_new, 'autoClose': auto_close if auto_new else False,
+        'windowSessionId': sid, 'windowPid': (w.get('pid') if w else None),
+        'windowLabel': (w.get('label') or '') if w else ('自动新开窗口（跑完自动关闭）' if auto_new else ''),
         'createdAt': time.time(), 'enabled': True,
         'lastFiredAt': None, 'lastFiredKey': '', 'lastResult': None, 'lastError': None,
     }
@@ -6867,6 +6876,14 @@ def _custom_task_update(d):
             t['resources'] = str(d.get('resources') or '').strip()
         if 'inject_mechanism' in d:
             t['inject_mechanism'] = bool(d.get('inject_mechanism'))
+        if 'autoNewWindow' in d:
+            t['autoNewWindow'] = bool(d.get('autoNewWindow'))
+            if 'autoClose' in d:
+                t['autoClose'] = bool(d.get('autoClose'))
+            elif not t.get('autoNewWindow'):
+                t['autoClose'] = False
+        elif 'autoClose' in d:
+            t['autoClose'] = bool(d.get('autoClose'))
         _custom_tasks_save(tasks)
         composed = _compose_task_text(t)
     return {'ok': True, 'id': tid, 'composed': composed}
@@ -6925,9 +6942,12 @@ def _custom_task_run(task_id):
         return {'ok': False, 'error': '任务不存在'}
     text = _compose_task_text(t)
     sched_lbl = _task_short_label(t.get('title') or t.get('description') or t.get('id')) or '定时任务'
-    res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'),
-                          sched_label=sched_lbl)
-    _note_task_sent(t, res)
+    if t.get('autoNewWindow'):
+        res = _task_auto_new_window(t, text)
+    else:
+        res = send_to_session(t.get('windowSessionId') or '', text, pid=t.get('windowPid'),
+                              sched_label=sched_lbl)
+        _note_task_sent(t, res)
     fired = time.time()
     with CTASK_LOCK:
         tasks = _custom_tasks_load()
@@ -7154,13 +7174,17 @@ def _custom_scheduler_tick(now=None):
             _SCHED_FIRED_MEMO[tid] = claim_key
             text = _compose_task_text(task)
             sched_lbl = _task_short_label(task.get('title') or task.get('description') or task.get('id')) or '定时任务'
-            res = send_to_session(task.get('windowSessionId') or '', text, pid=task.get('windowPid'),
-                                  sched_label=sched_lbl)
+            if task.get('autoNewWindow'):
+                res = _task_auto_new_window(task, text)
+            else:
+                res = send_to_session(task.get('windowSessionId') or '', text, pid=task.get('windowPid'),
+                                      sched_label=sched_lbl)
             if not res.get('ok') and res.get('code') == 'auto_continuation_in_flight':
                 _custom_task_defer(tid, claim_key, res)
                 _SCHED_FIRED_MEMO.pop(tid, None)
                 continue
-            _note_task_sent(task, res)
+            if res.get('ok') and res.get('via') != 'auto_new_window':
+                _note_task_sent(task, res)
             _custom_task_finish(tid, claim_key, res)
         except Exception as e:
             _log_err(f'custom_scheduler task={tid}', e)
@@ -7172,6 +7196,115 @@ def _custom_scheduler_tick(now=None):
     if len(_SCHED_FIRED_MEMO) > 500:
         for k in list(_SCHED_FIRED_MEMO)[:200]:
             _SCHED_FIRED_MEMO.pop(k, None)
+
+TASK_AUTO_WINDOWS = HOME / '.config' / 'claude-local-view' / 'task_auto_windows.json'
+TASK_WINDOWS_LOCK = threading.Lock()
+TASK_WINDOW_AUTO_CLOSE_IDLE = 30.0      # 空闲连续多少秒算「执行结束」
+TASK_WINDOW_AUTO_CLOSE_START_GRACE = 90.0  # 启动宽限：未见 running 也按空闲判
+
+
+def _task_windows_load():
+    try:
+        d = json.loads(TASK_AUTO_WINDOWS.read_text(encoding='utf-8'))
+        return [x for x in (d.get('windows') or []) if isinstance(x, dict)]
+    except Exception:
+        return []
+
+
+def _task_windows_save(items):
+    try:
+        TASK_AUTO_WINDOWS.parent.mkdir(parents=True, exist_ok=True)
+        TASK_AUTO_WINDOWS.write_text(json.dumps({'windows': items}, ensure_ascii=False, indent=2), encoding='utf-8')
+    except Exception:
+        pass
+
+
+def _task_auto_new_window(task, text):
+    """2026-12-27 用户令：自动新开窗口模式——每次触发新建一个托管窗口执行任务。
+    · 不登记自动接续（_auto_register_new_window 不调用）→ 该窗口不参与上下文接续/阈值提醒（只跑这一轮）；
+    · 也不调用 send_to_session / 不占任何既有窗口（不改它们的忙/排队/定时标记）；
+    · 回执登记到 task_auto_windows.json，跑完由 _task_window_watch_tick 自动关闭。"""
+    ttl = str(task.get('title') or '定时任务').strip()[:20] or '定时任务'
+    name = str(task.get('autoWindowName') or '').strip() or (ttl + '-' + time.strftime('%Y%m%d'))
+    res = _spawn_managed(text=text, cwd=None, model=None, name=name, via_router=False, skip_perms=None)
+    if not res.get('ok'):
+        return {'ok': False, 'error': res.get('error') or '新开窗口失败', 'via': 'auto_new_window', 'spawn': res}
+    rec = {'taskId': task.get('id') or '', 'title': task.get('title') or '', 'sessionId': res.get('sessionId'),
+           'pid': res.get('pid'), 'name': name, 'spawnedAt': time.time(),
+           'autoClose': bool(task.get('autoClose', True)), 'seenRunning': False, 'idleSince': 0.0}
+    with TASK_WINDOWS_LOCK:
+        items = [x for x in _task_windows_load() if time.time() - float(x.get('spawnedAt') or 0) < 7 * 86400]
+        items.append(rec)
+        _task_windows_save(items)
+    return {'ok': True, 'via': 'auto_new_window', 'sessionId': rec['sessionId'], 'pid': rec['pid'], 'name': name}
+
+
+def _task_window_watch_tick(now=None):
+    """自动新窗口任务收尾看护（不调模型）：窗口跑完（空闲连续 TASK_WINDOW_AUTO_CLOSE_IDLE 秒）→ 自动关闭；
+    窗口消失（用户关了等）→ 结束跟踪；needs_user → 保留窗口、结束跟踪。返回变更条数。"""
+    now = time.time() if now is None else float(now)
+    with TASK_WINDOWS_LOCK:
+        items = _task_windows_load()
+    if not items:
+        return 0
+    try:
+        wins = list_windows().get('windows') or []
+    except Exception:
+        return 0
+    by_sid = {}
+    for w in wins:
+        if w.get('sessionId'):
+            by_sid.setdefault(str(w.get('sessionId')), w)
+    changed = 0
+    keep = []
+    for rec in items:
+        sid = str(rec.get('sessionId') or '')
+        w = by_sid.get(sid)
+        if not w:
+            changed += 1
+            continue
+        st = str(w.get('state') or '')
+        if st == 'running':
+            if not rec.get('seenRunning'):
+                rec['seenRunning'] = True
+                changed += 1
+            if rec.get('idleSince'):
+                rec['idleSince'] = 0.0
+                changed += 1
+            keep.append(rec)
+            continue
+        if st in ('waiting', 'done', 'unknown'):
+            try:
+                grace_ok = bool(rec.get('seenRunning')) or (now - float(rec.get('spawnedAt') or 0) > TASK_WINDOW_AUTO_CLOSE_START_GRACE)
+            except Exception:
+                grace_ok = True
+            if grace_ok:
+                if not rec.get('idleSince'):
+                    rec['idleSince'] = now
+                    changed += 1
+                elif now - float(rec.get('idleSince') or 0) >= TASK_WINDOW_AUTO_CLOSE_IDLE:
+                    if rec.get('autoClose', True):
+                        try:
+                            close_session(sid, pid=rec.get('pid'))
+                        except Exception as e:
+                            _log_err('task_window auto close', e)
+                            keep.append(rec)
+                            continue
+                    changed += 1
+                    continue
+        elif st == 'needs_user':
+            changed += 1
+            continue
+        else:
+            if rec.get('idleSince'):
+                rec['idleSince'] = 0.0
+                changed += 1
+        keep.append(rec)
+    if changed:
+        with TASK_WINDOWS_LOCK:
+            _task_windows_save(keep)
+    return changed
+
 
 def _start_custom_scheduler():
     global _SCHED_STARTED
@@ -7190,6 +7323,10 @@ def _start_custom_scheduler():
                 _custom_scheduler_tick()
             except Exception as e:
                 _log_err('custom_scheduler loop', e)
+            try:
+                _task_window_watch_tick()
+            except Exception as e:
+                _log_err('custom_scheduler task window watch', e)
             time.sleep(20)
     threading.Thread(target=loop, daemon=True).start()
 

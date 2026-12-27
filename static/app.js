@@ -2031,12 +2031,13 @@
         expired = hasE && Date.now() > Number(t.endAt);
       }
       const mechChip = t.inject_mechanism ? '<span class="state-chip">机制已注入</span>' : '';
+      const autoChips = t.autoNewWindow ? ('<span class="state-chip running">自动新开窗口</span>' + (t.autoClose ? '<span class="state-chip">跑完自动关</span>' : '<span class="state-chip">跑完保留</span>')) : '';
       return `<article class="task-card custom" data-ctask="${esc(t.id)}">
         <div class="task-head">
-          <div><b class="mono">${esc(ruleText)}</b><span class="task-id">#${esc(t.id || '')}</span>${kindChip}${mechChip}${expired ? '<span class="state-chip">已过期</span>' : ''}</div>
+          <div><b class="mono">${esc(ruleText)}</b><span class="task-id">#${esc(t.id || '')}</span>${kindChip}${mechChip}${autoChips}${expired ? '<span class="state-chip">已过期</span>' : ''}</div>
           <span class="task-ops"><button class="btn-ghost sm" type="button" data-edit-custom="${esc(t.id)}" title="编辑任务内容">✎ 编辑</button><button class="btn-ghost sm danger-line" type="button" data-del-custom="${esc(t.id)}" title="删除任务（需二次确认）">删除</button><button class="btn-primary" data-run-custom="${esc(t.id)}">立即执行</button></span>
         </div>
-        <div class="task-title">${esc(t.title || '')} <span class="task-id">→ ${esc(t.windowLabel || t.windowSessionId)}${t.window_alive ? '' : '（窗口未运行）'}</span></div>
+        <div class="task-title">${esc(t.title || '')} <span class="task-id">${t.autoNewWindow ? ('每次自动新开窗口' + (t.autoClose ? '（跑完自动关闭）' : '（跑完保留）')) : ('→ ' + esc(t.windowLabel || t.windowSessionId) + (t.window_alive ? '' : '（窗口未运行）'))}</span></div>
         <div class="task-last">${schedLine}</div>
         <div class="task-last">上次触发：${t.lastFiredAt ? esc(fmtTime(t.lastFiredAt)) : '未执行'}${t.lastResult ? ` · 结果：${esc(t.lastResult)}${t.lastError ? '（' + esc(t.lastError) + '）' : ''}` : ''}</div>
         <details class="task-prompt"><summary>组合内容</summary><pre>${esc(t.composed || '')}</pre></details>
@@ -2178,6 +2179,9 @@
     ['ct-title', 'ct-desc', 'ct-res'].forEach((id) => { const e = document.getElementById(id); if (e) e.value = ''; });
     const chk = document.getElementById('ct-inject-mech');
     if (chk) chk.checked = true;
+    const an = document.getElementById('ct-auto-new'); if (an) an.checked = false;
+    const ac = document.getElementById('ct-auto-close'); if (ac) ac.checked = true;
+    if (sel) sel.disabled = false;
     setScheduleDefaults(kind);
     updateScheduleSummary();
     updateTaskPreview();
@@ -2211,14 +2215,17 @@
     const winOpt = winSel && winSel.options ? winSel.options[winSel.selectedIndex] : null;
     const sr = scheduleFromModal();
     const chk = document.getElementById('ct-inject-mech');
+    const autoNew = !!(document.getElementById('ct-auto-new') || {}).checked;
+    const autoClose = !!(document.getElementById('ct-auto-close') || {}).checked;
     const payload = { kind: sr.kind, title: val('ct-title').trim(),
       description: val('ct-desc').trim(), resources: val('ct-res').trim(),
       inject_mechanism: !!(chk && chk.checked),
-      windowSessionId: val('ct-window'), windowPid: winOpt && winOpt.dataset ? (winOpt.dataset.pid || '') : '' };
+      autoNewWindow: autoNew, autoClose: autoNew ? autoClose : false,
+      windowSessionId: autoNew ? '' : val('ct-window'), windowPid: (autoNew || !winOpt || !winOpt.dataset) ? '' : (winOpt.dataset.pid || '') };
     if (sr.kind === 'once') { payload.startAt = sr.startAt; payload.endAt = sr.endAt; }
     else if (sr.kind === 'daily') { payload.time = sr.time; }
     else if (sr.kind === 'weekly') { payload.time = sr.time; payload.weekday = sr.weekday; }
-    if (!payload.windowSessionId) { alert('必须选择一个执行窗口'); return; }
+    if (!payload.autoNewWindow && !payload.windowSessionId) { alert('必须选择一个执行窗口（或勾选「每次自动新开窗口执行」）'); return; }
     if (sr.error) { alert(sr.error); return; }
     if (!payload.description) { alert('请填写定时任务描述'); return; }
     const res = await postJson('/api/tasks/custom/create', payload);
@@ -2229,7 +2236,7 @@
   }
   async function runCustomTask(id) {
     const t = state.tasks && (state.tasks.custom || []).find((x) => x.id === id);
-    if (!confirm(`立即执行「${(t && t.title) || id}」？将把组合内容发送到窗口 ${(t && t.windowLabel) || ''}`)) return;
+    if (!confirm((t && t.autoNewWindow) ? `立即执行「${(t && t.title) || id}」？将自动新开一个窗口执行` : `立即执行「${(t && t.title) || id}」？将把组合内容发送到窗口 ${(t && t.windowLabel) || ''}`)) return;
     const res = await postJson('/api/tasks/custom/run', { id });
     if (!res.ok) alert('发送失败：' + (res.error || ''));
     else alert('已发送到窗口');
@@ -2252,8 +2259,11 @@
       document.getElementById('te-ctitle').value = obj.title || '';
       document.getElementById('te-res').value = obj.resources || '';
       const ck = document.getElementById('te-inject'); if (ck) ck.checked = !!obj.inject_mechanism;
+      const tan = document.getElementById('te-autonew'); if (tan) tan.checked = !!obj.autoNewWindow;
+      const tac = document.getElementById('te-autoclose'); if (tac) tac.checked = obj.autoClose === undefined ? true : !!obj.autoClose;
       document.getElementById('te-note').textContent = '保存后立即生效：下次到点触发 / 点「立即执行」都会使用新内容；调度时间不变。';
       show('te-ctitle-wrap', true); show('te-res-wrap', true); show('te-inject-wrap', true);
+      show('te-autonew-wrap', true); show('te-autoclose-wrap', true);
     } else {
       document.getElementById('te-title').textContent = '编辑原生定时任务';
       document.getElementById('te-text-label').textContent = '任务内容（prompt，可编辑）';
@@ -2261,6 +2271,7 @@
       document.getElementById('te-ctitle').value = obj.title || '';
       document.getElementById('te-note').textContent = '保存会写入任务名（Claude Helm 显示）与 ~/.claude/scheduled_tasks.json 的 prompt（写前自动快照备份）；调度时间（cron）不变。';
       show('te-ctitle-wrap', true); show('te-res-wrap', false); show('te-inject-wrap', false);
+      show('te-autonew-wrap', false); show('te-autoclose-wrap', false);
     }
     m.classList.remove('hidden');
     setTimeout(() => { try { document.getElementById('te-text').focus(); } catch (e) {} }, 30);
@@ -2273,9 +2284,12 @@
     if (!text) { alert('任务内容不能为空'); return; }
     let payload;
     if (kind === 'custom') {
+      const _an = !!(document.getElementById('te-autonew') || {}).checked;
+      const _ac = !!(document.getElementById('te-autoclose') || {}).checked;
       payload = { id, title: (document.getElementById('te-ctitle').value || '').trim(), description: text,
                   resources: (document.getElementById('te-res').value || '').trim(),
-                  inject_mechanism: !!document.getElementById('te-inject').checked };
+                  inject_mechanism: !!document.getElementById('te-inject').checked,
+                  autoNewWindow: _an, autoClose: _an ? _ac : false };
     } else {
       payload = { id, title: (document.getElementById('te-ctitle').value || '').trim(), prompt: document.getElementById('te-text').value };
     }
@@ -4808,6 +4822,12 @@
     });
 
     document.addEventListener('input', (e) => { if (e.target && e.target.closest && e.target.closest('#task-modal')) updateTaskPreview(); });
+    document.addEventListener('change', (e) => {
+      if (e.target && e.target.id === 'ct-auto-new') {
+        const sel = document.getElementById('ct-window'); if (sel) sel.disabled = !!e.target.checked;
+        updateTaskPreview();
+      }
+    });
     els.composerSend.addEventListener('click', sendComposer);
     if (els.composerStop) els.composerStop.addEventListener('click', stopCurrentWork);
     els.composerInput.addEventListener('keydown', (e) => {

@@ -292,6 +292,11 @@
     <div class="prov-form">
       <label>任务名称<input id="ct-title" placeholder="如：每日情报汇总（可留空）"></label>
       <label>执行窗口（必选）<select id="ct-window"></select></label>
+      <div class="mech-inject-box" id="ct-autonew-box">
+        <label class="mech-inject-lbl" for="ct-auto-new"><input type="checkbox" id="ct-auto-new"><span><b>每次自动新开窗口执行</b>（不占用现有窗口）</span></label>
+        <label class="mech-inject-lbl" for="ct-auto-close"><input type="checkbox" id="ct-auto-close" checked><span>跑完自动关闭该窗口（空闲 30 秒即关）</span></label>
+        <div class="mech-inject-desc">勾选后每次到点自动新建一个窗口执行该任务（无需选执行窗口）；不勾选则仍投递到上面所选的固定窗口。自动新开的窗口不参与自动接续 / 阈值提醒。</div>
+      </div>
       <div id="sched-once" class="cron-picker">
         <div class="cron-picker-row">
           <span class="cpl">开始</span><input type="datetime-local" id="once-start" step="60">
@@ -367,6 +372,8 @@
       <label><span id="te-text-label">任务内容（可编辑）</span><textarea id="te-text" rows="12" placeholder="任务内容…"></textarea></label>
       <label id="te-res-wrap" class="hidden">可用资源 / 环境（可选）<textarea id="te-res" rows="2"></textarea></label>
       <label id="te-inject-wrap" class="chk hidden"><input type="checkbox" id="te-inject"> 注入「定时/自动任务自行推进守则」</label>
+      <label id="te-autonew-wrap" class="chk hidden"><input type="checkbox" id="te-autonew"> 每次自动新开窗口执行</label>
+      <label id="te-autoclose-wrap" class="chk hidden"><input type="checkbox" id="te-autoclose" checked> 跑完自动关闭该窗口（空闲 30 秒即关）</label>
       <div class="inj-hint" id="te-note" style="font-size:11px"></div>
       <div class="pf-actions"><button class="btn-primary" id="te-save">保存修改</button><button class="btn-ghost" id="te-cancel">取消</button></div>
     </div>
