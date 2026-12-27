@@ -44,7 +44,7 @@
     routeMode: 'direct', providers: null, provEditing: null, provMsg: '', injectMsg: '', routerPrefInit: false,
     memMode: 'memory', skillName: '', skillBody: '', memOpt: null, memOptTimer: null, onboard: null, onboardTimer: null, onboardLastPrereqs: [], mcpRefreshing: false, mcpMsg: '',
     routeModels: { dec: [], exe: [] }, routeModelsLoaded: false, routeKeyCache: {}, routeKeyLoaded: false, routeKeyLoading: false, injectBusy: false, openGrp: new Set(), diag: null, diagSig: '', ovMinute: 0, nwStage: '', skipPerms: null, flash: '',
-    ctxMenu: null, contTarget: null, contPrompt: '', contLoading: false, contSource: '', contPref: '', pfModels: [], openWinMenus: new Set(), hiddenJobs: (() => { try { const a = JSON.parse(localStorage.getItem('helm_hidden_jobs_v1') || '[]'); return new Set(Array.isArray(a) ? a.map(String) : []); } catch (e) { return new Set(); } })(), sessSig: '', sessionsPointerDown: false, sessionsDirty: false, winListPointerDown: false, winPendingRender: false, mcpCatalog: null, mcpCatalogLoading: false, mcpCatalogMsg: '', mcpAdding: '', dirPath: '', dirParent: '', dirDirs: [], dirLoading: false, dirErr: '', dirHome: '', dirDesktop: '', dirTarget: '', newCwd: '', nwModels: [], nwModelsTs: 0, nwModelsLoading: false, nwModelsErr: '', nwModelsSeq: 0, nwProviderName: '', nwProviderBase: '',
+    ctxMenu: null, contTarget: null, contPrompt: '', contLoading: false, contSource: '', contPref: '', pfModels: [], openWinMenus: new Set(), hiddenJobs: (() => { try { const a = JSON.parse(localStorage.getItem('helm_hidden_jobs_v1') || '[]'); return new Set(Array.isArray(a) ? a.map(String) : []); } catch (e) { return new Set(); } })(), foldedWins: (() => { try { const a = JSON.parse(localStorage.getItem('helm_folded_wins_v1') || '[]'); return new Set(Array.isArray(a) ? a.map(String) : []); } catch (e) { return new Set(); } })(), foldGroupOpen: false, sessSig: '', sessionsPointerDown: false, sessionsDirty: false, winListPointerDown: false, winPendingRender: false, mcpCatalog: null, mcpCatalogLoading: false, mcpCatalogMsg: '', mcpAdding: '', dirPath: '', dirParent: '', dirDirs: [], dirLoading: false, dirErr: '', dirHome: '', dirDesktop: '', dirTarget: '', newCwd: '', nwModels: [], nwModelsTs: 0, nwModelsLoading: false, nwModelsErr: '', nwModelsSeq: 0, nwProviderName: '', nwProviderBase: '',
     userEmoji: (() => { try { return localStorage.getItem('ccview_user_emoji') || '🧑'; } catch (e) { return '🧑'; } })(),
     stopping: false, composerNoteSeq: 0,
     cliVer: null, cliVerLoading: false, cliVerCheckedAt: 0, cliUpdating: false, cliVerMsg: '', cliVerMsgErr: false, cliUpdOut: '',
@@ -997,6 +997,20 @@
   }
 
   function isHiddenJob(id) { return !!(id && state.hiddenJobs && state.hiddenJobs.has(String(id))); }
+  /* 2026-12-27 用户令：窗口折叠——折叠后从左侧主列表收拢进「已折叠窗口」分组；localStorage 持久化 */
+  function isFoldedWin(key) { return !!(key && state.foldedWins && state.foldedWins.has(String(key))); }
+  function _saveFoldedWins() {
+    try { localStorage.setItem('helm_folded_wins_v1', JSON.stringify(Array.from(state.foldedWins || []))); return true; }
+    catch (e) { return false; }
+  }
+  function setFoldWin(key, folded) {
+    const k = String(key || ''); if (!k) return;
+    if (folded) state.foldedWins.add(k); else state.foldedWins.delete(k);
+    const saved = _saveFoldedWins();
+    state.winSig = '';
+    renderWindows();
+    try { flash(folded ? ('已折叠：收拢进左侧「已折叠窗口」分组（点分组可展开；点 ▴ 取消折叠）' + (saved ? '' : '；注意：折叠状态未能保存')) : '已取消折叠，放回主列表'); } catch (e) {}
+  }
   function _saveHiddenJobs() {
     try { localStorage.setItem('helm_hidden_jobs_v1', JSON.stringify(Array.from(state.hiddenJobs || []))); return true; }
     catch (e) { return false; }
@@ -1074,11 +1088,19 @@
   function renderWindows() {
     const wins = state.windows;
     const mode = state.dataMode;
-    const inter = wins.filter((w) => w.kind !== 'background');
+    const interAll = wins.filter((w) => w.kind !== 'background');
+    if (state.foldedWins && state.foldedWins.size) {
+      const live = new Set(interAll.map(winKey));
+      let pruned = false;
+      for (const k of Array.from(state.foldedWins)) { if (!live.has(k)) { state.foldedWins.delete(k); pruned = true; } }
+      if (pruned) _saveFoldedWins();
+    }
+    const inter = interAll.filter((w) => !isFoldedWin(winKey(w)));
+    const interFolded = interAll.filter((w) => isFoldedWin(winKey(w)));
     const bgAll = wins.filter((w) => w.kind === 'background');
     const bgHidden = bgAll.filter((w) => isHiddenJob(w.id));
     const bg = bgAll.filter((w) => !isHiddenJob(w.id));
-    els.winCount.textContent = mode === 'err' ? '—' : inter.length;
+    els.winCount.textContent = mode === 'err' ? '—' : interAll.length;
     const prev = els.winList.scrollTop;
     if (mode === 'err') {
       els.winList.innerHTML = `<div class="side-empty">读取失败：${esc(state.lastErr || '未知错误')}<br><span>保留上次数据</span></div>`;
@@ -1116,6 +1138,7 @@
           <span class="state-dot ${esc(w.state)}"></span>
           <span class="witem-label">${esc(w.label)}${shell}</span>
           ${close}
+          ${isBg ? '' : `<button class="wfold" data-fold-win="${esc(key)}" title="${isFoldedWin(key) ? '取消折叠（放回主列表）' : '折叠：收拢到「已折叠窗口」分组'}">${isFoldedWin(key) ? '▴' : '▾'}</button>`}
           <span class="state-chip ${esc(w.state)}">${esc(smLabel(w))}</span>
         </div>
         <div class="witem-resp">${esc(isBg && String(w.status || '') === 'stopped' ? 'Claude Code 后台任务记录（已停止）' : title)}</div>
@@ -1126,7 +1149,12 @@
       </div>`;
     };
     let html = inter.map(itemHtml).join('');
-    if (!inter.length) html += `<div class="side-empty">没有打开的窗口</div>`;
+    if (!inter.length && !interFolded.length) html += `<div class="side-empty">没有打开的窗口</div>`;
+    if (interFolded.length) {
+      html += `<div class="wfold-group ${state.foldGroupOpen ? 'open' : ''}">` +
+        `<button type="button" class="wfold-head" data-fold-toggle="1"><span class="wfold-caret">${state.foldGroupOpen ? '\u25be' : '\u25b8'}</span> 已折叠窗口 <span class="wfold-count">${interFolded.length}</span></button>` +
+        `<div class="wfold-items">${interFolded.map(itemHtml).join('')}</div></div>`;
+    }
     // 左侧列表不展示后台任务记录（2026-12-21 用户令：左边不需要展示任何后台任务）；
     // 交互窗口照常列出；后台任务记录仅在总览页出现，可在总览里「移除（归档）」。
     els.winList.innerHTML = html;
@@ -4408,6 +4436,10 @@
       });
     };
     els.winList.addEventListener('click', (e) => {
+      const foldToggle = e.target.closest('[data-fold-toggle]');
+      if (foldToggle) { e.preventDefault(); e.stopPropagation(); state.foldGroupOpen = !state.foldGroupOpen; state.winSig = ''; renderWindows(); return; }
+      const foldBtn = e.target.closest('[data-fold-win]');
+      if (foldBtn) { e.preventDefault(); e.stopPropagation(); const fk = foldBtn.dataset.foldWin; setFoldWin(fk, !isFoldedWin(fk)); return; }
       if (e.target.closest('[data-hide-job], #bg-restore-all')) return;
       const closeBtn = e.target.closest('[data-close-sid]');
       if (closeBtn) { e.stopPropagation(); closeWindow(closeBtn.dataset.closeSid); return; }
@@ -4432,7 +4464,7 @@
       toggleWinMenu(item.dataset.win);
     });
     els.winList.addEventListener('dblclick', (e) => {
-      if (e.target.closest('.sub-block') || e.target.closest('[data-ctx-menu]') || e.target.closest('[data-close-sid]') || e.target.closest('[data-win-action]')) return;
+      if (e.target.closest('.sub-block') || e.target.closest('[data-ctx-menu]') || e.target.closest('[data-close-sid]') || e.target.closest('[data-win-action]') || e.target.closest('[data-fold-win]') || e.target.closest('.wfold-head')) return;
       const item = e.target.closest('.witem');
       const key = item ? item.dataset.win
         : (state.lastWinClickKey && (Date.now() - (state.lastWinClickAt || 0) < 900) ? state.lastWinClickKey : null);

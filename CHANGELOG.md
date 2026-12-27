@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.3.15（2026-12-27 · 窗口折叠：左侧窗口可折叠收拢进「已折叠窗口」分组）
+
+- 新增：**左侧窗口列表每项新增折叠按钮（▾）**——点 ▾ 把该窗口从主列表收拢进列表底部的「已折叠窗口 (N)」分组（分组默认收起，点分组头 ▸/▾ 展开/收起；分组内每项点 ▴ 取消折叠放回主列表）。折叠状态存在 `localStorage`（`helm_folded_wins_v1`，跨刷新保留；窗口关闭后自动清理失效项）。单点击/双击/菜单/关闭/上下文徽章逻辑不变。仅影响左侧窗口列表（总览页不改）。
+- 落点：`static/app.js`（state.foldedWins/foldGroupOpen、isFoldedWin/_saveFoldedWins/setFoldWin、renderWindows 分组、click/dblclick 处理）＋ `static/style.css`（.wfold/.wfold-group/.wfold-head/.wfold-items）。本机已热补到已安装 App 的 `_internal/static`（备份 `~/.claude/snapshot-20261227-helm-fold/`）；正式发版需 build_release 重新打包。
+- 测试：Playwright 真身冒烟（127.0.0.1:8765）：2 个窗口项各有折叠按钮 → 点 ▾ 出现「已折叠窗口」分组且 localStorage 写入 → 点分组头展开 → 点 ▴ 取消折叠回主列表、localStorage 清空。
+
 ## v1.3.14（2026-12-26 · MCP 开关 + 更新可延迟到下次退出：不打断当前窗口）
 
 - 新增：**MCP 页每项增加开启/关闭开关**——关闭 = 从 `~/.claude.json` 的 `mcpServers`（或项目节点）摘除该 MCP 配置，并暂存完整定义到 `~/.config/claude-local-view/mcp_disabled.json`（改动前在 `~/.claude/snapshot-*-mcp-toggle/` 留备份）；开启 = 按原作用域（user / project）写回原位置并清掉停用记录。Claude Code 在会话启动时读取 MCP 配置，因此**只对新开窗口生效**：关闭后新开窗口不再加载该 MCP，已打开的窗口保持原样；页面提示文案写明这点。已停用的条目仍列在 MCP 页（标“已停用”），可随时再开启。

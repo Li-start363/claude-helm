@@ -1774,3 +1774,12 @@ body[data-theme="paper"] {
 
 
 /* 定时任务只在执行中由 .state-chip.scheduled 显示（常驻绑定标记已于 2026-12-23 移除） */
+.wfold { border: none; background: transparent; color: var(--muted); font-size: 12px; line-height: 1; padding: 0 3px; cursor: pointer; border-radius: 4px; flex: none; }
+.wfold:hover { background: var(--c-e9e4da); color: var(--text); }
+.wfold-group { margin-top: 8px; border-top: 1px dashed var(--line); padding-top: 6px; }
+.wfold-head { display: flex; align-items: center; gap: 5px; width: 100%; border: none; background: transparent; color: var(--muted); font-size: 11.5px; padding: 4px 4px; cursor: pointer; border-radius: 6px; text-align: left; }
+.wfold-head:hover { background: var(--c-e9e4da); color: var(--text); }
+.wfold-caret { font-size: 11px; }
+.wfold-count { background: var(--c-e9e4da); color: var(--muted); border-radius: 8px; padding: 0 6px; font-size: 10px; }
+.wfold-items { display: none; margin-top: 4px; }
+.wfold-group.open .wfold-items { display: block; }
