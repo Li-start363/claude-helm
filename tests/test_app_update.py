@@ -127,6 +127,7 @@ class _UpdateBase(unittest.TestCase):
             })
         with server._APP_LOCK:
             server._APP_RELEASE_CACHE.update({'rel': None, 'ts': 0.0})
+            server._APP_SIG_CACHE.update({'path': '', 'ts': 0.0, 'ok': True, 'error': ''})
         server._APP_CHECKSUM_CACHE.clear()
         self.env = mock.patch.dict(os.environ, {
             'CLAUDE_HELM_APP_VERSION': '1.0.0',
@@ -154,6 +155,7 @@ class _UpdateBase(unittest.TestCase):
         server.APP_RELEASE_API = self._orig_api
         with server._APP_LOCK:
             server._APP_RELEASE_CACHE.update({'rel': None, 'ts': 0.0})
+            server._APP_SIG_CACHE.update({'path': '', 'ts': 0.0, 'ok': True, 'error': ''})
         server._APP_CHECKSUM_CACHE.clear()
         shutil.rmtree(self.tmp, ignore_errors=True)
 
@@ -675,7 +677,8 @@ class DownloadAndStageTests(_UpdateBase):
 
 
 class UpdaterHelperTests(_UpdateBase):
-    def _run_helper(self, curl_mode, health_tries='2', health_ver='1.1.0', with_swap=True, defer=False):
+    def _run_helper(self, curl_mode, health_tries='2', health_ver='1.1.0', with_swap=True, defer=False,
+                    seal_broken=False, new_seal_broken=False):
         shim = self.tmp / 'shim'
         shim.mkdir(parents=True, exist_ok=True)
         open_log = self.tmp / 'open.log'
@@ -687,7 +690,18 @@ class UpdaterHelperTests(_UpdateBase):
                 '#!/bin/sh\ncat <<\'JSON\'\n' + body + '\nJSON\nexit 0\n', encoding='utf-8')
         else:
             (shim / 'curl').write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
-        (shim / 'codesign').write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+        if seal_broken and new_seal_broken:
+            cs_body = '#!/bin/sh\necho "a sealed resource is missing or invalid" >&2\nexit 1\n'
+        elif seal_broken:
+            # 旧 App（安装位置/备份副本）签名坏；新包（helm-new 兄弟副本、staged）签名好
+            cs_body = ('#!/bin/sh\ncase "$*" in *helm-new*|*staged*) exit 0;; esac\n'
+                       'echo "file modified: static/style.css" >&2\nexit 1\n')
+        elif new_seal_broken:
+            cs_body = ('#!/bin/sh\ncase "$*" in *helm-new*) echo "invalid signature" >&2; exit 1;; esac\n'
+                       'exit 0\n')
+        else:
+            cs_body = '#!/bin/sh\nexit 0\n'
+        (shim / 'codesign').write_text(cs_body, encoding='utf-8')
         for n in ('open', 'curl', 'codesign'):
             os.chmod(shim / n, 0o755)
         installed_root = self.tmp / 'installed'
@@ -784,6 +798,37 @@ class UpdaterHelperTests(_UpdateBase):
         self.assertIn('deferred update: waiting', (self.updates / 'update.log').read_text()
                       if (self.updates / 'update.log').exists() else 'deferred update: waiting')
 
+    def test_helper_updates_when_installed_app_signature_invalid(self):
+        # 本机 App 被热修改动过 → 旧 App/备份副本签名失效，仍应完成更新（旧版按身份+内容校验）
+        r, app, staged, backup, result, open_log = self._run_helper(curl_mode='ok', seal_broken=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('ok=1', result)
+        self.assertIn('rollback=none', result)
+        self.assertIn('new', (app / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+        self.assertTrue(backup.is_dir())
+        self.assertIn('old', (backup / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+        self.assertFalse(staged.exists())
+        log = (self.updates / 'update.log').read_text(encoding='utf-8')
+        self.assertIn('code signature invalid', log)
+        self.assertIn('update success', log)
+
+    def test_helper_rolls_back_when_installed_app_signature_invalid(self):
+        r, app, staged, backup, result, open_log = self._run_helper(curl_mode=False, seal_broken=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('health_check_failed', result)
+        self.assertIn('rollback=ok', result)
+        self.assertIn('old', (app / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+        self.assertTrue(backup.is_dir())
+        self.assertIn('old', (backup / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+
+    def test_helper_still_rejects_new_app_bad_signature(self):
+        # 放宽只针对旧版；新包签名坏了仍必须拒绝（不换包）
+        r, app, staged, backup, result, open_log = self._run_helper(curl_mode='ok', new_seal_broken=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('staged_signature_invalid', result)
+        self.assertIn('old', (app / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+        self.assertFalse(backup.exists())
+
     def test_helper_refuses_without_atomic_swap_tool(self):
         r, app, staged, backup, result, open_log = self._run_helper(curl_mode='ok', with_swap=False)
         self.assertNotEqual(r.returncode, 0)
@@ -809,6 +854,90 @@ class UpdaterHelperTests(_UpdateBase):
         self.assertEqual(r2.returncode, 0, r2.stderr)
         self.assertEqual((a / 'mark').read_text(), 'new')
         self.assertEqual((b / 'mark').read_text(), 'old')
+
+
+class RestoreScriptTests(_UpdateBase):
+    def test_restore_script_works_with_broken_seal_backup(self):
+        # 备份的旧 App 签名坏（本机热修过）：恢复脚本不得依赖 codesign，应凭身份+内容校验完成恢复
+        inst_root = self.tmp / 'restore-inst'
+        app = _make_app(inst_root, '1.1.0', 'new')
+        bak_root = self.tmp / 'restore-bak'
+        bak = _make_app(bak_root, '1.0.0', 'old')
+        swap = self.tmp / 'restore-swap'
+        swap.write_text(
+            '#!/bin/sh\nset -eu\nif [ "$1" = "swap" ]; then\n'
+            '  A="$2"; B="$3"; T="${A}.swap.$$"; mv "$A" "$T"; mv "$B" "$A"; mv "$T" "$B"; exit 0\n'
+            'fi\nexit 1\n', encoding='utf-8')
+        os.chmod(swap, 0o755)
+        shim = self.tmp / 'restore-shim'
+        shim.mkdir(parents=True, exist_ok=True)
+        open_log = self.tmp / 'restore-open.log'
+        (shim / 'open').write_text(f'#!/bin/sh\necho "$@" >> "{open_log}"\nexit 0\n', encoding='utf-8')
+        (shim / 'codesign').write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')  # 永远失败：脚本不该调用它
+        for n in ('open', 'codesign'):
+            os.chmod(shim / n, 0o755)
+        body = server._app_restore_script_text(swap, app, bak, '1.0.0')
+        script = self.tmp / 'restore.sh'
+        script.write_text(body, encoding='utf-8')
+        syn = subprocess.run(['/bin/sh', '-n', str(script)], capture_output=True, text=True)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+        env = os.environ.copy()
+        env['PATH'] = str(shim) + ':' + env.get('PATH', '')
+        r = subprocess.run(['/bin/sh', str(script)], env=env, capture_output=True, text=True, timeout=20)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('old', (app / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+        self.assertTrue(bak.is_dir())
+        self.assertIn(str(app), open_log.read_text())
+
+    def test_restore_script_refuses_version_mismatch(self):
+        inst_root = self.tmp / 'restore-inst2'
+        app = _make_app(inst_root, '1.1.0', 'new')
+        bak_root = self.tmp / 'restore-bak2'
+        bak = _make_app(bak_root, '1.0.0', 'old')
+        swap = self.tmp / 'restore-swap2'
+        swap.write_text('#!/bin/sh\nexit 1\n', encoding='utf-8')
+        os.chmod(swap, 0o755)
+        body = server._app_restore_script_text(swap, app, bak, '0.9.0')
+        script = self.tmp / 'restore2.sh'
+        script.write_text(body, encoding='utf-8')
+        r = subprocess.run(['/bin/sh', str(script)], capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('new', (app / 'Contents' / 'MacOS' / 'ccview-desktop').read_text())
+
+
+class AppSignatureStatusTests(_UpdateBase):
+    def _shim(self, rc):
+        shim = self.tmp / 'sigshim'
+        shim.mkdir(parents=True, exist_ok=True)
+        (shim / 'codesign').write_text(
+            f'#!/bin/sh\necho "file modified: static/style.css" >&2\nexit {rc}\n', encoding='utf-8')
+        os.chmod(shim / 'codesign', 0o755)
+        return shim
+
+    def test_signature_invalid_detected(self):
+        shim = self._shim(1)
+        with mock.patch.dict(os.environ, {'PATH': str(shim) + ':' + os.environ.get('PATH', '')}):
+            st = server._app_signature_status(force=True)
+        self.assertFalse(st['ok'])
+        self.assertTrue(st['checked'])
+        self.assertIn('file modified', st['error'])
+
+    def test_signature_valid_reports_ok(self):
+        shim = self._shim(0)
+        with mock.patch.dict(os.environ, {'PATH': str(shim) + ':' + os.environ.get('PATH', '')}):
+            st = server._app_signature_status(force=True)
+        self.assertTrue(st['ok'])
+        self.assertEqual(st['error'], '')
+
+    def test_version_state_surfaces_broken_signature_without_blocking_update(self):
+        with mock.patch.object(server, '_app_signature_status',
+                               return_value={'ok': False, 'error': 'sealed resource invalid', 'checked': True}):
+            with mock.patch.object(server, '_app_http_get', side_effect=_http_mock(_release_payload('1.1.0'))):
+                st = server._app_version_state(force=True)
+        self.assertIs(st['signature_ok'], False)
+        self.assertEqual(st['signature_error'], 'sealed resource invalid')
+        # 签名坏只是提示，不阻断自动更新（can_install 与签名无关）
+        self.assertTrue(st['can_install'])
 
 
 class OriginValidationTests(unittest.TestCase):

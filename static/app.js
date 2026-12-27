@@ -4209,16 +4209,33 @@
       if (!lat && v.error) line = `${cur ? `当前版本 <b>v${esc(cur)}</b> · ` : ''}<span class="err">检查更新失败：${esc(v.error)}</span>`;
       if (v.error) extra += `<div class="cli-ver-time">${esc(v.error)}</div>`;
       if (v.mode === 'source') extra += `<div class="cli-ver-time">源码运行模式：不支持应用内整包更新；可到发布页下载 DMG 或 git pull。</div>`;
+      if (v.signature_ok === false) extra += `<div class="cli-ver-time err">本机 App 文件被本地改动过（代码签名失效）：自动更新仍可用（旧版按内容校验备份）；建议更新后以官方安装包覆盖，或重新下载 DMG 重装。</div>`;
       if (v.disabled_reason && /Windows/.test(v.disabled_reason)) extra += `<div class="cli-ver-time">${esc(v.disabled_reason)}</div>`;
       if (v.last_apply && v.last_apply.ok === '0' && v.last_apply.error) {
         const la = v.last_apply;
         const rb = la.rollback || '';
+        const errText = {
+          backup_failed: '旧版备份校验失败（当前版本未改动）',
+          staged_signature_invalid: '新包代码签名校验失败（当前版本未改动）',
+          staged_identity_invalid: '新包版本/应用标识不符（当前版本未改动）',
+          prepare_sibling_failed: '准备新版本失败（当前版本未改动）',
+          swap_failed: '原子换包失败（当前版本未改动）',
+          swap_unavailable: '缺少原子换包工具（当前版本未改动）',
+          staged_missing: '暂存的新版本不见了，请重新检查更新',
+          old_app_not_stopped: '旧版 App 未退出，更新未执行',
+          old_server_not_stopped: '旧版服务未退出，更新未执行',
+          deferred_expired: '延迟更新已过期（超过 3 天未退出 App）',
+          health_check_failed: '新版本健康检查失败（已回滚旧版）',
+          launch_failed: '新版本启动失败（已回滚旧版）',
+          verify_failed: '新版本校验失败（已回滚旧版）',
+        }[la.error] || '';
+        const errShow = errText ? `${errText}（${la.error}）` : la.error;
         if (rb === 'failed' || /rollback_failed/.test(la.error || '')) {
-          extra += `<div class="cli-ver-time err">上次更新失败且自动回滚未完成：${esc(la.error)}${la.backup ? '；旧版备份在 ' + esc(la.backup) : ''}</div>`;
-        } else if (rb === 'ok' || /backup_failed|install_failed/.test(la.error || '')) {
-          extra += `<div class="cli-ver-time err">上次更新失败，已回到旧版本（${esc(la.error)}）</div>`;
+          extra += `<div class="cli-ver-time err">上次更新失败且自动回滚未完成：${esc(errShow)}${la.backup ? '；旧版备份在 ' + esc(la.backup) : ''}</div>`;
+        } else if (rb === 'ok' || /^(backup_failed|install_failed|staged_|prepare_sibling_failed|swap_)/.test(la.error || '')) {
+          extra += `<div class="cli-ver-time err">上次更新失败，已回到旧版本：${esc(errShow)}</div>`;
         } else {
-          extra += `<div class="cli-ver-time err">上次更新未执行完成（${esc(la.error)}）</div>`;
+          extra += `<div class="cli-ver-time err">上次更新未执行完成：${esc(errShow)}</div>`;
         }
       }
       const busy = phase === 'downloading' || phase === 'staging' || phase === 'applying';

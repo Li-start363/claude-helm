@@ -4263,6 +4263,8 @@ APP_UPDATE = {
 _APP_LOCK = threading.Lock()
 _APP_RELEASE_CACHE = {'rel': None, 'ts': 0.0}
 _APP_CHECKSUM_CACHE = {}
+_APP_SIG_CACHE = {'path': '', 'ts': 0.0, 'ok': True, 'error': ''}
+APP_SIG_CHECK_TTL = 300
 _APP_UPDATE_THREAD = None
 
 UPDATER_SH = r'''#!/bin/sh
@@ -4333,7 +4335,8 @@ rollback_new() {
   if [ "$ATOMIC" = "1" ] && [ -n "$SWAP_TOOL" ] && [ -x "$SWAP_TOOL" ] \
      && "$SWAP_TOOL" swap "$APP_PATH" "$SIBLING" >/dev/null 2>&1; then
     # 换回后：APP_PATH=旧 App，SIBLING=失败的新 App
-    if verify_app "$APP_PATH" "$OLD_VER"; then
+    # 旧 App 允许本机被热修改动过（签名失效），用「身份+内容与独立备份一致」校验
+    if verify_old_app "$APP_PATH" "$OLD_VER" "$BACKUP_APP"; then
       rm -rf "$SIBLING" 2>/dev/null || true
       return 0
     fi
@@ -4344,12 +4347,33 @@ rollback_new() {
   return 1
 }
 verify_app() {
+  # 新 App 专用：代码签名必须完好（--deep --strict）
   _va="$1"; _vwant="$2"
   [ -d "$_va" ] || return 1
   codesign --verify --deep --strict "$_va" >/dev/null 2>&1 || return 1
   _gv="$(defaults read "$_va/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
   _gi="$(defaults read "$_va/Contents/Info" CFBundleIdentifier 2>/dev/null || true)"
   [ "$_gv" = "$_vwant" ] && [ "$_gi" = "com.li-start363.claude-helm" ]
+}
+verify_identity() {
+  # 旧 App / 备份副本：只核对身份（版本号 + bundle id），不要求代码签名
+  # （本机热修过静态文件会让旧 App 签名失效，签名不该成为拦截更新的条件）
+  _va="$1"; _vwant="$2"
+  [ -d "$_va" ] || return 1
+  [ -d "$_va/Contents/MacOS" ] || return 1
+  _gv="$(defaults read "$_va/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"
+  _gi="$(defaults read "$_va/Contents/Info" CFBundleIdentifier 2>/dev/null || true)"
+  [ "$_gv" = "$_vwant" ] && [ "$_gi" = "com.li-start363.claude-helm" ]
+}
+verify_old_app() {
+  # 旧版 App：身份对，且（给了参照副本时）内容逐文件与参照一致
+  _va="$1"; _vwant="$2"; _vref="${3:-}"
+  verify_identity "$_va" "$_vwant" || return 1
+  if [ -n "$_vref" ]; then
+    [ -d "$_vref" ] || return 1
+    diff -rq "$_vref" "$_va" >/dev/null 2>&1 || return 1
+  fi
+  return 0
 }
 log "updater start old=$OLD_VER new=$NEW_VER app_pid=$APP_PID server_pid=$SERVER_PID"
 log "app=$APP_PATH staged=$STAGED_APP backup=$BACKUP_APP swap_tool=$SWAP_TOOL"
@@ -4444,7 +4468,10 @@ log "new app prepared and validated at $SIBLING"
 write_txn "phase=backing_up_old"
 mkdir -p "$(dirname "$BACKUP_APP")" 2>/dev/null || true
 rm -rf "$BACKUP_APP" 2>/dev/null || true
-if ! ditto "$APP_PATH" "$BACKUP_APP" 2>/dev/null || ! verify_app "$BACKUP_APP" "$OLD_VER"; then
+if ! codesign --verify --deep --strict "$APP_PATH" >/dev/null 2>&1; then
+  log "installed app code signature invalid (locally modified?); old-app checks use identity+content match"
+fi
+if ! ditto "$APP_PATH" "$BACKUP_APP" 2>/dev/null || ! verify_old_app "$BACKUP_APP" "$OLD_VER" "$APP_PATH"; then
   log "independent backup of old app failed or invalid; abort"
   cleanup_sibling
   write_result 0 "backup_failed" none
@@ -4502,7 +4529,7 @@ case "$NEW_PID" in
     else
       write_txn "phase=rollback_failed"
       write_result 0 "launch_failed_rollback_failed" failed
-      if verify_app "$BACKUP_APP" "$OLD_VER"; then open "$BACKUP_APP" >/dev/null 2>&1 || true; fi
+      if verify_identity "$BACKUP_APP" "$OLD_VER"; then open "$BACKUP_APP" >/dev/null 2>&1 || true; fi
     fi
     exit 1
     ;;
@@ -4551,7 +4578,7 @@ if rollback_new; then
 else
   write_txn "phase=rollback_failed"
   write_result 0 "health_check_failed_rollback_failed" failed
-  if verify_app "$BACKUP_APP" "$OLD_VER"; then open "$BACKUP_APP" >/dev/null 2>&1 || true; fi
+  if verify_identity "$BACKUP_APP" "$OLD_VER"; then open "$BACKUP_APP" >/dev/null 2>&1 || true; fi
 fi
 exit 1
 '''
@@ -4620,6 +4647,32 @@ def _app_bundle_path():
     except Exception:
         pass
     return ''
+
+
+def _app_signature_status(force=False):
+    """自检当前运行 App 的代码签名是否完好（本机热修静态文件等会破坏签名）。
+    只用于界面提示，不阻断更新：更新器的旧版备份改按「身份+内容一致」校验。"""
+    bundle = _app_bundle_path()
+    if not bundle:
+        return {'ok': True, 'error': '', 'checked': False}
+    now = time.time()
+    with _APP_LOCK:
+        c = dict(_APP_SIG_CACHE)
+    if (not force) and c.get('path') == bundle and (now - float(c.get('ts') or 0.0)) < APP_SIG_CHECK_TTL:
+        return {'ok': bool(c.get('ok')), 'error': str(c.get('error') or ''), 'checked': True}
+    codesign = shutil.which('codesign') or '/usr/bin/codesign'
+    if not os.path.isfile(codesign):
+        return {'ok': True, 'error': '', 'checked': False}
+    try:
+        rc = subprocess.run([codesign, '--verify', '--deep', '--strict', bundle],
+                            capture_output=True, text=True, timeout=30)
+    except Exception:
+        return {'ok': True, 'error': '', 'checked': False}
+    ok = rc.returncode == 0
+    err = '' if ok else (((rc.stderr or '') + (rc.stdout or '')).strip()[:240] or f'退出码 {rc.returncode}')
+    with _APP_LOCK:
+        _APP_SIG_CACHE.update({'path': bundle, 'ts': now, 'ok': ok, 'error': err})
+    return {'ok': ok, 'error': err, 'checked': True}
 
 
 def _app_pid():
@@ -5078,6 +5131,7 @@ def _app_version_state(force=False):
         _APP_CHECKSUM_CACHE.clear()
     cur = _app_version()
     mode = 'app' if _app_bundle_path() else 'source'
+    sig = _app_signature_status(force=force)
     if IS_WIN:
         # Windows 版与 macOS 版独立发布：不读 macOS 发布通道（避免两边更新互相串台），不提供应用内自动更新
         return {
@@ -5092,6 +5146,7 @@ def _app_version_state(force=False):
             'can_install': False,
             'disabled_reason': 'Windows 版独立发布，不支持应用内自动更新；请到 Windows 专用发布页下载新版本',
             'error': '', 'checked_at': time.time(), 'checked_now': time.time(),
+            'signature_ok': True, 'signature_error': '',
             'update': _app_update_state(),
             'last_apply': None,
             'active_work': _app_active_work_summary(),
@@ -5141,6 +5196,8 @@ def _app_version_state(force=False):
         'error': err or '',
         'checked_at': fetched_ts or time.time(),
         'checked_now': time.time(),
+        'signature_ok': sig['ok'],
+        'signature_error': sig['error'],
         'update': _app_update_state(),
         'last_apply': _app_read_last_apply(),
         'active_work': _app_active_work_summary(),
@@ -5700,27 +5757,31 @@ def _app_restore_script_text(swap_tool, app_path, backup_app, old_ver):
         f'APP={shlex.quote(str(app_path))}\n'
         f'BAK={shlex.quote(str(backup_app))}\n'
         f'OLD_VER={shlex.quote(str(old_ver))}\n'
-        'verify_app() {\n'
-        '  _va="$1"; _vwant="$2"\n'
-        '  [ -d "$_va" ] || return 1\n'
-        '  codesign --verify --deep --strict "$_va" >/dev/null 2>&1 || return 1\n'
+        'verify_old() {\n'
+        '  # 旧版 App 允许本机被热修改动过（签名失效），核对身份 + 有参照时内容一致\n'
+        '  _va="$1"; _vwant="$2"; _vref="${3:-}"\n'
+        '  [ -d "$_va" ] && [ -d "$_va/Contents/MacOS" ] || return 1\n'
         '  _gv="$(defaults read "$_va/Contents/Info" CFBundleShortVersionString 2>/dev/null || true)"\n'
         '  _gi="$(defaults read "$_va/Contents/Info" CFBundleIdentifier 2>/dev/null || true)"\n'
-        '  [ "$_gv" = "$_vwant" ] && [ "$_gi" = "com.li-start363.claude-helm" ]\n'
+        '  [ "$_gv" = "$_vwant" ] && [ "$_gi" = "com.li-start363.claude-helm" ] || return 1\n'
+        '  if [ -n "$_vref" ]; then\n'
+        '    [ -d "$_vref" ] && diff -rq "$_vref" "$_va" >/dev/null 2>&1 || return 1\n'
+        '  fi\n'
+        '  return 0\n'
         '}\n'
-        'if ! verify_app "$BAK" "$OLD_VER"; then echo "备份缺失、损坏或版本不符，拒绝恢复" >&2; exit 1; fi\n'
-        'if verify_app "$APP" "$OLD_VER"; then echo "当前已为旧版本，无需恢复"; open "$APP" >/dev/null 2>&1 || true; exit 0; fi\n'
+        'if ! verify_old "$BAK" "$OLD_VER"; then echo "备份缺失、损坏或版本不符，拒绝恢复" >&2; exit 1; fi\n'
+        'if verify_old "$APP" "$OLD_VER"; then echo "当前已为旧版本，无需恢复"; open "$APP" >/dev/null 2>&1 || true; exit 0; fi\n'
         'PARENT="$(dirname "$APP")"; BASE="$(basename "$APP")"; TMP="$PARENT/.$BASE.restore-$$"\n'
         'rm -rf "$TMP" 2>/dev/null || true\n'
-        'if ! ditto "$BAK" "$TMP" 2>/dev/null || ! verify_app "$TMP" "$OLD_VER"; then rm -rf "$TMP" 2>/dev/null || true; echo "恢复副本创建或校验失败" >&2; exit 1; fi\n'
+        'if ! ditto "$BAK" "$TMP" 2>/dev/null || ! verify_old "$TMP" "$OLD_VER" "$BAK"; then rm -rf "$TMP" 2>/dev/null || true; echo "恢复副本创建或校验失败" >&2; exit 1; fi\n'
         'if [ -d "$APP" ]; then\n'
         '  if [ -x "$SWAP" ] && "$SWAP" swap "$TMP" "$APP" >/dev/null 2>&1; then\n'
-        '    if ! verify_app "$APP" "$OLD_VER"; then echo "换回后校验失败" >&2; exit 1; fi\n'
+        '    if ! verify_old "$APP" "$OLD_VER" "$BAK"; then echo "换回后校验失败" >&2; exit 1; fi\n'
         '    rm -rf "$TMP" 2>/dev/null || true\n'
         '  else rm -rf "$TMP" 2>/dev/null || true; echo "原子恢复失败（缺少 helm-swap 或换位失败）" >&2; exit 1; fi\n'
         'else\n'
         '  if ! mv "$TMP" "$APP" 2>/dev/null; then ditto "$TMP" "$APP" 2>/dev/null || { rm -rf "$TMP" 2>/dev/null || true; echo "恢复旧版失败" >&2; exit 1; }; rm -rf "$TMP" 2>/dev/null || true; fi\n'
-        '  if ! verify_app "$APP" "$OLD_VER"; then echo "恢复后校验失败" >&2; exit 1; fi\n'
+        '  if ! verify_old "$APP" "$OLD_VER" "$BAK"; then echo "恢复后校验失败" >&2; exit 1; fi\n'
         'fi\n'
         'open "$APP" >/dev/null 2>&1 || true\n'
         'exit 0\n'
